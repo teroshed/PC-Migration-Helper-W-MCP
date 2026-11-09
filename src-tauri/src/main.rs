@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod assistance;
 mod adaptive_review;
+mod ez_tdsh;
 mod background;
 mod audit;
 mod bulk_mark;
@@ -521,6 +522,7 @@ async fn get_details(state: State<'_, Shared>, path: String) -> Result<Value, St
 #[derive(Clone)]
 enum MutationOrigin {
     ManualUi,
+    NativeTdsh { model: String },
     Agent { basis: String, reason: String },
 }
 impl MutationOrigin {
@@ -538,12 +540,16 @@ impl MutationOrigin {
             Self::ManualUi => {
                 json!({"kind":"manual-ui","actor":if fixture{"fixture-test"}else{"local user"},"at":now()})
             }
+            Self::NativeTdsh { model } => json!({"kind":"native-tdsh","model":model,"at":now()}),
             Self::Agent { basis, reason } => {
                 json!({"kind":"agent-mcp","actor":"MCP agent","basis":basis,"reason":reason,"at":now()})
             }
         }
     }
     fn validate(&self, operation: &str) -> Result<(), String> {
+        if matches!(self, Self::NativeTdsh { .. }) && operation != "adaptiveProposal" {
+            return Err("The native tdsh connection may only propose a question.".into());
+        }
         if let Self::Agent { basis, reason } = self {
             if operation == "view" {
                 return Ok(());
@@ -721,9 +727,9 @@ fn run_mutation_as(
     let _admission = s.background.edit_guard()?;
     let operation_type = op["type"].as_str().ok_or("Missing operation type")?;
     origin.validate(operation_type)?;
-    if operation_type == "adaptiveProposal"
-        && !matches!(&origin,MutationOrigin::Agent{basis,..} if basis=="assistant_suggestion") {
-        return Err("An external model proposal must use the proposal-only MCP route.".into());
+    if operation_type == "adaptiveProposal" && !matches!(&origin, MutationOrigin::NativeTdsh { .. })
+        && !matches!(&origin, MutationOrigin::Agent{basis,..} if basis=="assistant_suggestion") {
+        return Err("An external model proposal must use an authorized proposal-only route.".into());
     }
     if operation_id.len() > 200 || operation_id.is_empty() {
         return Err("Invalid operation identifier".into());
@@ -1626,6 +1632,9 @@ fn main() {
             get_boot,
             assistance::get_assisted_review,
             adaptive_review::get_adaptive_question_packet,
+            ez_tdsh::ez_tdsh_status,
+            ez_tdsh::ez_tdsh_question,
+            ez_tdsh::ez_tdsh_cancel,
             mirror_service::preview_mirror_binding,
             mirror_service::mirror_comparison_status,
             mirror_service::start_mirror_comparison,

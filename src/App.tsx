@@ -27,6 +27,7 @@ import { AuditControls, AuditCoverageDetails, AuditDetails, useAuditStatus } fro
 import { NotificationBell } from './NotificationBell';
 import { CopyQueue } from './CopyQueue';
 import { AssistanceInterview } from './Assistance';
+import { EzAssistance } from './EzAssistance';
 import { ResizeGrip, ReviewSidebar } from './ReviewLayout';
 import { FolderReadCache } from './folder-read-cache';
 import { centerOpenFolder, keepFolderOnBack } from './folder-column-navigation';
@@ -144,6 +145,8 @@ export default function App() {
   const [lifecycleSnapshot, setLifecycleSnapshot] = useState<Record<string, unknown> | null>(null);
   const [gatewayDetailsOpen, setGatewayDetailsOpen] = useState(false);
   const [showAssistance, setShowAssistance] = useState(false);
+  const [showEz, setShowEz] = useState(false);
+  const [ezWorking, setEzWorking] = useState(false);
   const [startingScanAssistance, setStartingScanAssistance] = useState(false);
   const [assistanceFooter, setAssistanceFooter] = useState<HTMLDivElement | null>(null);
   const [showMirror, setShowMirror] = useState(false);
@@ -197,6 +200,7 @@ export default function App() {
   const copyControl = useRef<UiParticipant | null>(null);
   const notificationControl = useRef<UiParticipant | null>(null);
   const assistanceControl = useRef<UiParticipant | null>(null);
+  const ezControl = useRef<UiParticipant | null>(null);
   const mirrorControl = useRef<UiParticipant | null>(null);
   const documentRef = useRef<Document | null>(null);
   const conflictReviewOpen = useRef(false);
@@ -1282,10 +1286,11 @@ export default function App() {
     } finally { setLoading(false); }
   }
   function closePanels(): void {
+    if (ezControl.current?.read().working) throw new Error('Wait for the EZ review action to finish.');
     if (submittingGroup.current || attemptedGroup.current) throw new Error('Reconcile the submitted group before closing its review.');
     closeGroupReview();
     setShowGaps(false); setShowHistory(false); setShowDecisionPicker(false); setShowContext(false);
-    setShowMcp(false); setShowAssistance(false); setShowMirror(false); setMirrorReviewPath(null); setShowSaved(false); closeConflictReview(); dismissRowMenu(true);
+    setShowMcp(false); setShowAssistance(false); setShowEz(false); setShowMirror(false); setMirrorReviewPath(null); setShowSaved(false); closeConflictReview(); dismissRowMenu(true);
     void notificationControl.current?.execute({ action: 'setNotifications', mode: 'closed' }, { command: { action: 'setNotifications' } });
     void copyControl.current?.execute({ action: 'setCopyDetails', open: false }, { command: { action: 'setCopyDetails' } });
   }
@@ -1297,7 +1302,7 @@ export default function App() {
     return {
       revision: documentRef.current?.revision, readOnly, followAi, close: { ...closeState, nativeAtRequest: lifecycleSnapshot },
       panels: { gaps: showGaps, history: showHistory, decision: showDecisionPicker, context: showContext,
-        gateway: showMcp, assistance: showAssistance, saved: showSaved, conflict: showConflict, mirror: showMirror, selection: groupReview?.mode ?? null },
+        gateway: showMcp, assistance: showAssistance, ez: showEz, saved: showSaved, conflict: showConflict, mirror: showMirror, selection: groupReview?.mode ?? null },
       selection: { rootId: selectionRoot?.id ?? null, total: groupTargets.length, visible: visibleGroupCount,
         hidden: groupTargets.length - visibleGroupCount, targets: groupTargets.map(reportSelectionTarget),
         review: groupReview ? { mode: groupReview.mode, revision: groupReview.revision, operationId: groupReview.operationId,
@@ -1318,6 +1323,7 @@ export default function App() {
       notifications: notificationControl.current?.read() ?? null,
       copy: copyControl.current?.read() ?? null,
       assistance: assistanceControl.current?.read() ?? null,
+      ez: ezControl.current?.read() ?? null,
       mirror: mirrorControl.current?.read() ?? null,
       feedback: { status: message, error, saveError: saveState.error },
     };
@@ -1374,7 +1380,9 @@ export default function App() {
     }
     if (closeState.phase !== 'idle' && action !== 'dismissFeedback') throw new Error('The app is finishing Exit. Pending work remains inspectable; wait or cancel Exit before changing controls.');
     const retainedWorkflow = ['compareConflict', 'retryReviewed', 'retryPending', 'flushPending', 'closePanels', 'dismissFeedback'].includes(action) || action === 'openPanel' && command.panel === 'conflict';
-    if (!retainedWorkflow && request.expectedRevision !== documentRef.current?.revision) throw new Error('The displayed revision changed before this UI command could apply. Read the current UI state again.');
+    const displayedRevision = action === 'ezReview' && showEz
+      ? ezControl.current?.read().revision : documentRef.current?.revision;
+    if (!retainedWorkflow && request.expectedRevision !== displayedRevision) throw new Error('The displayed revision changed before this UI command could apply. Read the current UI state again.');
     if (action === 'setEntrySelection' || action === 'clearEntrySelection' || action === 'openSelectionReview') {
       assertSelectionEditable();
       const expected = command.expectedSelectionFingerprint;
@@ -1414,8 +1422,18 @@ export default function App() {
       await notificationControl.current.execute(command, request); return;
     }
     if (action === 'setAssistanceOverride' || action === 'setAssistanceScanDetails' || action === 'setAssistanceDetails' || action === 'navigateAssistance') {
+      if (showEz) throw new Error('Close EZ mode before controlling inline assistance.');
       if (!showAssistance || !assistanceControl.current) throw new Error('Open AI Assistance first.');
       await assistanceControl.current.execute(command, request); return;
+    }
+    if (action === 'ezReview') {
+      if (!showEz || !ezControl.current) throw new Error('Open EZ mode first.');
+      if (command.mode === 'close') {
+        if (ezControl.current.read().working) throw new Error('Wait for the EZ review action to finish.');
+        setShowEz(false);
+        return;
+      }
+      return ezControl.current.execute(command, request);
     }
     if (action === 'closePanels') { closePanels(); return; }
     if (action === 'openPanel') {
@@ -1424,7 +1442,10 @@ export default function App() {
         await beginConflictReview(true); return;
       }
       if (command.panel === 'decision' && (readOnly || !selectedPath || detailsLoading || !details || !details.exists)) throw new Error('The selected decision is not available for editing.');
-      const setters: Record<string, (open: boolean) => void> = { assistance: changeAssistance, decision: setShowDecisionPicker,
+      if (command.panel === 'ez' && !showEz && window.document.querySelector('dialog[open]')) {
+        throw new Error('Close the open dialog before opening EZ mode.');
+      }
+      const setters: Record<string, (open: boolean) => void> = { assistance: changeAssistance, ez: setShowEz, decision: setShowDecisionPicker,
         context: setShowContext, history: setShowHistory, saved: setShowSaved, gaps: setShowGaps, gateway: setShowMcp, mirror: setShowMirror };
       const setter = setters[String(command.panel)];
       if (!setter) throw new Error('Unsupported panel');
@@ -1705,6 +1726,9 @@ export default function App() {
             <button className="assistance-trigger" aria-expanded={showAssistance} aria-controls="inline-assistance" onClick={() => changeAssistance(!showAssistance)}>
               <Sparkles size={16} aria-hidden="true"/> AI Assistance
             </button>
+            <button className="assistance-trigger ez-trigger" aria-haspopup="dialog" onClick={() => setShowEz(true)}>
+              <Sparkles size={16} aria-hidden="true"/> EZ mode
+            </button>
             <button className="primary next-button" aria-disabled={loading} onClick={() => { if (!loading) void nextAttention(); }}>
               <span>Next needing attention</span><ArrowRight size={16}/>
             </button>
@@ -1746,6 +1770,7 @@ export default function App() {
             onCommit={resizeToolbar}/>
         </div>
         {showAssistance && <AssistanceInterview currentPath={view.path} revision={Math.max(document.revision, observedRevision)}
+          suspended={showEz}
           scanSignal={`${appStatus.scan.status}:${appStatus.mirrorEvidenceStamp}`}
           readOnly={readOnly} onEdit={editAssistance} controlRef={assistanceControl}
           footerHost={assistanceFooter} inspectQuestion={inspectAssistanceQuestion} browser={assistanceBrowser}
@@ -1848,6 +1873,14 @@ export default function App() {
       </p><p className="modal-intro">This list shows up to 200 entries, including a sample of skipped generated folders and the latest filesystem gaps.</p>{appStatus.scan.error && <div className="context-box warning"><TriangleAlert size={16}/><p>Inventory error: {appStatus.scan.error}</p></div>}{appStatus.scan.currentPath && <p className="context-path">Current or most recent inventory path: {appStatus.scan.currentPath}</p>}{appStatus.gaps.length ? appStatus.gaps.map((gap, index) => <article className="gap-row" key={`${gap.path}-${index}`}><TriangleAlert size={17}/><div><strong>{gap.path}</strong><p>{gap.problem}</p><small>{gap.observedAt ? new Date(gap.observedAt).toLocaleString() : 'Observation time unavailable'}</small></div><button onClick={() => { setShowGaps(false); const parent = parentPath(gap.path); navigate(parent ?? gap.path, parent ? gap.path : null); }}>Review</button></article>) : <div className="empty-state"><ShieldCheck size={28}/><h3>No gaps recorded yet</h3><p>This does not establish complete coverage. Inventory the drives to discover what can and cannot be read.</p></div>}</Modal>}
     {showHistory && <Modal title="Decision history" onClose={() => setShowHistory(false)}><p className="modal-intro">Changes for {selectedPath}. Earlier decisions stay in the saved journal, including undo events.</p>{details?.history.length ? details.history.slice(0, 100).map((item, index) => <HistoryEntry key={index} value={item} onGroupUndo={readOnly ? undefined : groupId => { void prepareGroupUndo(groupId, true).catch(report); }}/>) : <div className="empty-state"><History size={28}/><h3>No changes recorded for this path</h3></div>}</Modal>}
     {showSaved && <Modal title="Saved decisions & notes" onClose={() => setShowSaved(false)}><p className="modal-intro">Every saved record remains here, including paths that were moved, removed or belong to a previous volume. Availability is checked when you open a path. A previous disk’s decision is never applied to a different disk using the same drive letter.</p><div className="saved-tools"><input aria-label="Search saved decisions and notes" placeholder="Search saved paths and notes…" value={savedSearch} onChange={event => { setSavedSearch(event.target.value); setSavedPage(0); }}/><select aria-label="Filter saved records" value={savedFilter} onChange={event => { setSavedFilter(event.target.value); setSavedPage(0); }}><option value="all">All saved records</option>{STATUSES.map(status => <option value={status} key={status}>{LABELS[status]}</option>)}</select></div><p className="saved-result-count">{savedDecisions.length.toLocaleString()} matching saved records · current availability not yet checked</p>{savedDecisions.slice(savedPage * 100, (savedPage + 1) * 100).map((decision, index) => { const location = resolveDecisionPath(decision, boot.volumes); return <article className="saved-record" key={`${decision.path}-${index}`}><div><strong>{decision.path}</strong><StatusBadge effective={{ ...EMPTY_EFFECTIVE, status: decision.status, own: true }}/>{decision.noteOnly === true && <small>Note only · classification not set</small>}{decision.notes && <p>{decision.notes}</p>}{decision.decidedAt && <small>Recorded {new Date(decision.decidedAt).toLocaleString()}</small>}</div><div className="saved-review-action"><button disabled={!location.path} onClick={() => { if (!location.path) return; setShowSaved(false); const parent = parentPath(location.path); navigate(parent ?? location.path, parent ? location.path : null); }}>Review path</button>{location.explanation && <p className="unavailable-record">{location.explanation}</p>}{location.path && location.path.toLowerCase() !== decision.path.toLowerCase() && <small>Current location: {location.path}</small>}</div></article>; })}{!savedDecisions.length && <div className="empty-state"><Database size={28}/><h3>No matching saved records</h3><p>New decisions and notes are captured as you review folders.</p></div>}<div className="saved-pagination"><button disabled={savedPage === 0} onClick={() => setSavedPage(page => page - 1)}>Previous 100</button><span>Page {savedPage + 1} / {Math.max(1, Math.ceil(savedDecisions.length / 100))}</span><button disabled={(savedPage + 1) * 100 >= savedDecisions.length} onClick={() => setSavedPage(page => page + 1)}>Next 100</button></div></Modal>}
+    {showEz && <Modal title="EZ mode" className="ez-modal" closeDisabled={ezWorking} onClose={() => setShowEz(false)}
+      fallbackFocus={() => window.document.querySelector<HTMLButtonElement>('.ez-trigger')?.focus()}>
+      <EzAssistance currentPath={view.path} revision={Math.max(document.revision, observedRevision)}
+        scanSignal={appStatus.scan.status + ':' + appStatus.mirrorEvidenceStamp} readOnly={readOnly}
+        onEdit={editAssistance} control={ezControl} onWorking={setEzWorking} cache={folderReads}
+        cacheContext={{ derived: folderReadScope, source: folderSourceScope }}
+        onOpenMirror={path => { setShowEz(false); setMirrorReviewPath(path); setShowMirror(true); }}/>
+    </Modal>}
     {showMirror && <Modal title="Manual mirror comparison" onClose={() => { setShowMirror(false); setMirrorReviewPath(null); }}>
       <MirrorReview currentPath={mirrorReviewPath ?? view.path} instanceId={gateway.instanceId} enabled={!readOnly}
         controlRef={mirrorControl} onNativeWrite={runNativeWrite} onSave={saveMirror}/>
@@ -1891,9 +1924,10 @@ function ReviewedUndoTarget({ document }: { document: Document }) {
   return <div className="conflict-saved-summary"><h3>Undo latest saved change</h3><p>Applying pending Undo targets this reviewed change, which may be from another reviewer. A later saved change stops the request for another review.</p><strong>{typeof event.path === 'string' ? event.path : 'Path not recorded'}</strong><p>{event.type === 'note' ? 'Notes update' : 'Classification change'}{typeof event.at === 'string' ? ` · ${new Date(event.at).toLocaleString()}` : ''}{typeof event.id === 'string' ? ` · event ${event.id}` : ''}</p>{event.type === 'note' ? <p>Restore notes to: {typeof previous?.notes === 'string' ? previous.notes || '(empty)' : '(no earlier notes)'}</p> : <p>{isStatus(current?.status) ? LABELS[current.status] : 'No explicit decision'} → {isStatus(previous?.status) ? LABELS[previous.status] : 'No explicit decision'}</p>}</div>;
 }
 
-function Modal({ title, onClose, children, compact = false, closeDisabled = false, fallbackFocus }: {
+function Modal({ title, onClose, children, compact = false, closeDisabled = false, fallbackFocus, className = '' }: {
   title: string; onClose: () => void; children: React.ReactNode; compact?: boolean;
   closeDisabled?: boolean; fallbackFocus?: () => void;
+  className?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -1906,5 +1940,5 @@ function Modal({ title, onClose, children, compact = false, closeDisabled = fals
       else fallbackFocus?.();
     };
   }, []);
-  return <dialog ref={ref} aria-label={title} className={`modal${compact ? ' compact-modal' : ''}`} onCancel={event => { event.preventDefault(); if (!closeDisabled) onClose(); }}><div className="modal-header"><h2>{title}</h2><button className="icon-button" aria-label={`Close ${title}`} disabled={closeDisabled} onClick={onClose}><X size={19}/></button></div><div className="modal-body">{children}</div></dialog>;
+  return <dialog ref={ref} aria-label={title} className={`modal${compact ? ' compact-modal' : ''}${className ? ' ' + className : ''}`} onCancel={event => { event.preventDefault(); if (!closeDisabled) onClose(); }}><div className="modal-header"><h2>{title}</h2><button className="icon-button" aria-label={`Close ${title}`} disabled={closeDisabled} onClick={onClose}><X size={19}/></button></div><div className="modal-body">{children}</div></dialog>;
 }

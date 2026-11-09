@@ -345,6 +345,7 @@ fn control_inner(
         .remove("expectedInstanceId");
     let actor = match &origin {
         MutationOrigin::ManualUi => json!({"kind":"manual-ui"}),
+        MutationOrigin::NativeTdsh { .. } => return Err("The tdsh connection cannot control copies.".into()),
         MutationOrigin::Agent { basis, reason } => {
             json!({"kind":"agent-mcp","basis":basis,"reason":reason})
         }

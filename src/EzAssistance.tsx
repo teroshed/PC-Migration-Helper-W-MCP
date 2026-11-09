@@ -1,0 +1,345 @@
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { ArrowLeft, ArrowRight, ChevronDown, File, Folder, LoaderCircle, Sparkles } from 'lucide-react';
+import { reviewStage, useAssistedInterview } from './Assistance';
+import type { Question } from './Assistance';
+import { inventoryProgressLabel } from './assistance-progress';
+import { DECISION_CHOICES, decisionChoiceLabel } from './classifications';
+import type { FolderReadCache, FolderReadContext } from './folder-read-cache';
+import { baseName, parentPath, readableBytes, record } from './model';
+import type { Operation, Status } from './model';
+import type { UiCommand, UiControlRef } from './UIBridge';
+import { EzPreview } from './EzPreview';
+import './ez-assistance.css';
+
+type Choice = Status | 'children';
+type PastQuestion = { question: Question; outcome: string; choice?: Choice };
+type Connection = { available: boolean; model: string | null };
+const QUESTION_LIMIT = 12;
+
+function choicesFor(question: Question): Choice[] {
+  if (question.manualConfirmation) return [];
+  const choices: Choice[] = DECISION_CHOICES.filter(status => {
+    if (status === 'attention') return false;
+    if (question.early) return status === 'migrate-now' || status === 'last-moment' || status === 'manual-pending';
+    return !(question.adaptive && question.kind === 'folder' && (status === 'redownload' || status === 'erase'));
+  });
+  if (question.kind === 'folder') choices.push('children');
+  return choices;
+}
+
+function choiceLabel(choice: Choice): string {
+  return choice === 'children' ? 'Review children' : decisionChoiceLabel(choice);
+}
+
+export function EzAssistance({
+  currentPath, revision, scanSignal, readOnly, onEdit, onOpenMirror, onWorking, control,
+  cache, cacheContext,
+}: {
+  currentPath: string; revision: number; scanSignal: string; readOnly: boolean;
+  onEdit: (operation: Operation, reviewedRevision: number) => Promise<void>;
+  onOpenMirror: (path: string) => void;
+  onWorking: (working: boolean) => void;
+  control: UiControlRef; cache: FolderReadCache; cacheContext: FolderReadContext;
+}) {
+  const { interview, reading, problem, refresh } = useAssistedInterview(revision, scanSignal);
+  const [working, setWorking] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [history, setHistory] = useState<PastQuestion[]>([]);
+  const [position, setPosition] = useState<number | null>(null);
+  const [draft, setDraft] = useState<{ questionId: string; choice: Choice } | null>(null);
+  const [scanDetails, setScanDetails] = useState(() => {
+    try { return localStorage.getItem('pcmh.ez-scan-details') === 'true'; }
+    catch { return false; }
+  });
+  const [connection, setConnection] = useState<Connection | null>(null);
+  const [provider, setProvider] = useState<'tdsh' | 'manual' | null>(null);
+  const [armed, setArmed] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const inFlight = useRef(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const preview = useRef<UiControlRef['current']>(null);
+  const past = position === null ? null : history[position];
+  const live = interview?.question;
+  const question = past?.question ?? live;
+  const questionId = question?.id;
+  const choices = question ? choicesFor(question) : [];
+  const suggested = question?.recommendation === 'review-children' ? 'children' : question?.status;
+  const selected = past?.choice ?? (draft && draft.questionId === questionId ? draft.choice : suggested);
+  const nextEffect = past ? 'history' : live?.manualConfirmation ? 'compare' : selected ?? null;
+  const scope = interview?.scope;
+  const adaptive = interview?.adaptive;
+  const scanPhase = interview?.scanPhase;
+  const progress = interview?.progress;
+  const locked = working || reading || readOnly || Boolean(problem);
+  const canScan = Boolean(scope && (interview?.phase === 'needs-scan' || scanPhase === 'error')
+    && scanPhase !== 'running' && scanPhase !== 'paused');
+  const waitingModel = adaptive?.phase === 'waiting-model';
+  const providerOptions = !past && Boolean(scope) && (!live || !live.adaptive);
+
+  useEffect(() => {
+    let active = true;
+    void invoke<unknown>('ez_tdsh_status').then(value => {
+      if (!active) return;
+      const result = record(value);
+      setConnection({ available: result.available === true, model: typeof result.model === 'string' ? result.model : null });
+    }).catch(() => { if (active) setConnection({ available: false, model: null }); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => { if (questionId) heading.current?.focus({ preventScroll: true }); }, [questionId]);
+  useEffect(() => () => { control.current = null; }, [control]);
+
+  async function perform(work: () => Promise<void>): Promise<void> {
+    if (inFlight.current || locked) throw new Error('Wait for the current review action to finish.');
+    inFlight.current = true;
+    setWorking(true);
+    onWorking(true);
+    setActionError(null);
+    try {
+      await work();
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setActionError(message);
+      throw new Error(message);
+    } finally {
+      refresh();
+      inFlight.current = false;
+      setWorking(false);
+      onWorking(false);
+    }
+  }
+
+  function edit(operation: Operation): Promise<void> {
+    return onEdit(operation, interview?.revision ?? revision);
+  }
+
+  async function connect(route: 'tdsh' | 'manual'): Promise<void> {
+    if (locked || inFlight.current || past) throw new Error('The connection cannot change during the current action.');
+    if (route === 'tdsh' && !connection?.available) throw new Error('The tdsh connection is unavailable.');
+    if (!scope) throw new Error('Choose a review folder first.');
+    if (adaptive?.mode !== 'external') {
+      await perform(() => edit({ type: 'adaptiveControl', action: 'external', questionLimit: QUESTION_LIMIT }));
+    }
+    setProvider(route);
+    setArmed(route === 'tdsh');
+    setActionError(null);
+  }
+
+  useEffect(() => {
+    if (provider !== 'tdsh' || !armed || !waitingModel || locked || !connection?.model) return;
+    const expectedModel = connection.model;
+    setArmed(false);
+    setGenerating(true);
+    void perform(async () => { await invoke('ez_tdsh_question', { expectedModel }); })
+      .catch(() => {}).finally(() => setGenerating(false));
+  }, [provider, armed, waitingModel, locked, connection?.model]);
+
+  function stepBack(): void {
+    if (working || !history.length || position === 0) throw new Error('No earlier question is available.');
+    setPosition(position === null ? history.length - 1 : position - 1);
+  }
+
+  function choose(choice: Choice): void {
+    if (past || locked || !live || !choices.includes(choice)) throw new Error('That choice is unavailable for the current question.');
+    setDraft({ questionId: live.id, choice });
+  }
+
+  async function advance(mode: 'next' | 'skip', expectedId?: string, expectedChoice?: unknown): Promise<void> {
+    if (working || inFlight.current) throw new Error('Wait for the current review action to finish.');
+    if (mode === 'next' && expectedId !== undefined && expectedChoice !== nextEffect) {
+      throw new Error('The selected decision changed. Read the displayed question again.');
+    }
+    if (past && mode === 'next') {
+      if (position === null || (expectedId !== undefined && expectedId !== past.question.id)) {
+        throw new Error('The displayed question changed.');
+      }
+      setPosition(position + 1 === history.length ? null : position + 1);
+      return;
+    }
+    if (past || !live || (expectedId !== undefined && live.id !== expectedId)) {
+      throw new Error('The current question changed. Review it again.');
+    }
+    if (mode === 'next' && live.manualConfirmation) {
+      if (locked) throw new Error('The backup question is unavailable.');
+      onOpenMirror(live.kind === 'file' ? parentPath(live.path) ?? live.path : live.path);
+      return;
+    }
+    if (mode === 'next' && (!selected || !choices.includes(selected))) {
+      throw new Error('Choose an available decision first.');
+    }
+    const target = { path: live.path, questionId: live.id };
+    await perform(async () => {
+      let outcome: string;
+      if (mode === 'skip' || selected === 'children') {
+        const action = mode === 'skip' ? 'defer' : 'split';
+        await edit({ type: 'assist', action, ...target });
+        outcome = mode === 'skip' ? 'Skipped for now' : 'Children queued for review';
+      } else if (selected) {
+        await edit({ type: 'assistAnswer', status: selected, ...target,
+          ...(live.adaptive && selected !== live.status ? { overrideConfirmed: true } : {}) });
+        outcome = 'Saved ' + choiceLabel(selected);
+      } else {
+        throw new Error('Choose a decision first.');
+      }
+      setHistory(items => [...items.slice(-127), { question: live, outcome, choice: mode === 'next' ? selected : undefined }]);
+      setDraft(null);
+      if (provider === 'tdsh') setArmed(true);
+    });
+  }
+
+  function changeScanDetails(open: boolean): void {
+    setScanDetails(open);
+    try { localStorage.setItem('pcmh.ez-scan-details', String(open)); }
+    catch { setActionError('The scan details preference could not be saved.'); }
+  }
+
+  async function scan(mode: 'current' | 'pause' | 'resume'): Promise<void> {
+    if ((mode === 'current' && !canScan) || (mode === 'pause' && scanPhase !== 'running')
+      || (mode === 'resume' && (scanPhase !== 'paused' || !progress?.pending))) {
+      throw new Error('That inventory action is unavailable.');
+    }
+    await perform(async () => { await invoke('scan', { mode, path: scope ?? currentPath, includeGenerated: false }); });
+  }
+
+  async function execute(command: UiCommand): Promise<unknown> {
+    const mode = command.mode;
+    if (mode === 'back') return stepBack();
+    if ((mode === 'next' || mode === 'skip') && typeof command.questionId === 'string') {
+      return advance(mode, command.questionId, command.choice);
+    }
+    if (mode === 'choose' && command.questionId === live?.id) {
+      const choice = choices.find(item => item === command.choice);
+      if (!choice) throw new Error('Choose an available decision.');
+      return choose(choice);
+    }
+    if (mode === 'scanDetails' && typeof command.open === 'boolean') return changeScanDetails(command.open);
+    if (mode === 'tdsh' || mode === 'manual') return connect(mode);
+    if (mode === 'cancelTdsh' && generating) return invoke('ez_tdsh_cancel');
+    if (mode === 'current' || mode === 'pause' || mode === 'resume') return scan(mode);
+    if (mode === 'retry') return refresh();
+    if (mode === 'scope' && !scope) return perform(() => edit({ type: 'assist', action: 'scope', path: currentPath }));
+    if (mode === 'local' && adaptive?.mode === 'external' && !live) {
+      setArmed(false);
+      setProvider(null);
+      return perform(() => edit({ type: 'adaptiveControl', action: 'local' }));
+    }
+    if (mode === 'revalidate' && adaptive?.phase === 'revalidate') {
+      return perform(() => edit({ type: 'adaptiveControl', action: 'resume' }));
+    }
+    if (preview.current && (mode === 'preview' || mode === 'closePreview' || mode === 'refreshPreview' || mode === 'page')) {
+      return preview.current.execute(command, { command });
+    }
+    throw new Error('That EZ mode action is unavailable.');
+  }
+
+  control.current = {
+    read: () => ({ scope, revision: interview?.revision ?? revision, working, reading,
+      problem: actionError ?? problem, question, past: Boolean(past),
+      position, handled: history.length, choices, selected, nextEffect, scanPhase, scanDetails, provider, tdsh: connection, generating,
+      preview: preview.current?.read() ?? null }),
+    execute,
+  };
+
+  function act(mode: string): void {
+    void execute({ action: 'ezReview', mode }).catch(() => {});
+  }
+  const canBack = !working && history.length > 0 && position !== 0;
+  const phaseLabel = generating ? 'Asking tdsh…' : working ? 'Saving…' : past ? 'Earlier question' : reviewStage(interview);
+  const nextLabel = past ? 'Next question' : live?.manualConfirmation ? 'Compare backup' : 'Next';
+  const Spotlight = question?.kind === 'folder' ? Folder : File;
+
+  return <div className="ez-review">
+    <div className="ez-status" role="status"><strong>{phaseLabel}</strong>
+      <span>{history.length ? history.length.toLocaleString() + ' handled' : 'One question at a time'}
+        {adaptive?.mode === 'external' && ' · ' + adaptive.remainingQuestions.toLocaleString() + ' external questions left'}</span>
+    </div>
+    {(problem || actionError) && <div className="ez-feedback" role="alert">{actionError ?? problem}
+      {problem && <button onClick={() => act('retry')}>Try again</button>}</div>}
+    {question ? <>
+      <div className="ez-subject">
+        <div className="ez-identity">
+          <span className="ez-kicker" title={scope ?? undefined}>{scope ?? 'Current review'}</span>
+          <Spotlight size={48} aria-hidden="true"/>
+          <h3 ref={heading} tabIndex={-1} title={question.path}>{baseName(question.path)}</h3>
+          <span>{question.kind === 'folder' ? question.files.toLocaleString() + ' inventoried files' : readableBytes(question.bytes)}</span>
+        </div>
+        {question.kind === 'folder' && <EzPreview key={question.id} path={question.path} cache={cache}
+          context={cacheContext} control={preview}/>}
+      </div>
+      <section className="ez-summary" aria-label={question.source === 'codex' ? 'AI summary' : 'Review summary'}>
+        <strong className="ez-summary-label"><Sparkles size={15} aria-hidden="true"/>
+          {question.source === 'codex' ? 'AI summary' : 'Review summary'}
+          {question.providerModel && <span>· tdsh · {question.providerModel}</span>}</strong>
+        <p className="ez-prompt">{question.prompt}</p>
+        <p className="ez-reason">{question.reason}</p>
+        {past ? <p className="ez-outcome">{past.outcome}</p>
+          : choices.length > 0 && <fieldset className="ez-choices" disabled={locked}>
+            <legend className="ez-visually-hidden">Choose what to do</legend>
+            {choices.map(choice => <label key={choice}
+              className={'ez-choice ' + (choice === 'children' ? '' : 'status-' + choice)}
+              data-recommended={suggested === choice && question.recommendation !== 'defer'}>
+              <input type="radio" name="ez-decision" checked={selected === choice}
+                onChange={() => choose(choice)}/>
+              <span>{choiceLabel(choice)}</span>
+              {suggested === choice && question.recommendation !== 'defer' &&
+                <small>{question.source === 'codex' ? 'AI suggestion' : 'Suggested'}</small>}
+            </label>)}
+          </fieldset>}
+      </section>
+    </> : <div className="ez-wait">
+      <Folder size={37} aria-hidden="true"/>
+      <h3>{scope ? baseName(scope) : baseName(currentPath)}</h3>
+      {reading ? <p>Loading the current review…</p> : waitingModel
+        ? <p>{provider === 'tdsh' ? 'Ready for a tdsh question.' : 'A branch is ready for an external question.'}</p>
+        : <p>{scope ? reviewStage(interview) : 'Start with the folder open in the explorer.'}</p>}
+      {!scope && !reading && <button disabled={locked} onClick={() => act('scope')}>Review this folder</button>}
+      {adaptive?.phase === 'revalidate' && <button disabled={locked} onClick={() => act('revalidate')}>Revalidate question</button>}
+    </div>}
+    {providerOptions && <div className="ez-connection" aria-label="Question source">
+      {connection?.available && <button className={waitingModel ? 'primary' : undefined}
+        disabled={locked || (provider === 'tdsh' && armed)} onClick={() => act('tdsh')}>
+        {provider === 'tdsh' && armed ? 'tdsh connected' : 'Use tdsh'}{connection.model && ' · ' + connection.model}
+      </button>}
+      {generating && <button onClick={() => act('cancelTdsh')}>Cancel request</button>}
+      <button disabled={locked || provider === 'manual'} onClick={() => act('manual')}>Manual MCP</button>
+      {adaptive?.mode === 'external' && !live && <button disabled={locked} onClick={() => act('local')}>Use local questions</button>}
+      {provider === 'manual' && !live && <span>Request a proposal in the connected AI chat.</span>}
+    </div>}
+    <section className="ez-scan" aria-label="Background inventory">
+      <div className="ez-scan-row">
+        <div><strong>{scanPhase === 'running' ? 'Discovering folders' : scanPhase === 'paused' ? 'Inventory paused'
+          : scanPhase === 'complete' ? 'Inventory finished' : scanPhase === 'error' ? 'Inventory needs attention' : 'Inventory idle'}</strong>
+          {progress && scanPhase && <span>{progress.processed.toLocaleString()} folders{scanPhase === 'running' && ' · ' + progress.workers + ' workers'}</span>}</div>
+        <button aria-expanded={scanDetails} aria-controls="ez-scan-details" onClick={() => changeScanDetails(!scanDetails)}>
+          Details <ChevronDown size={14} aria-hidden="true"/>
+        </button>
+        {scanPhase === 'running' && <button disabled={locked} onClick={() => act('pause')}>Pause scan</button>}
+        {scanPhase === 'paused' && Boolean(progress?.pending) && <button disabled={locked} onClick={() => act('resume')}>Resume scan</button>}
+        {canScan && <button disabled={locked} onClick={() => act('current')}>{scanPhase === 'complete' ? 'Full rescan' : 'Start scan'}</button>}
+      </div>
+      {scanPhase === 'running' && progress && <progress className="assistance-progress-bar"
+        aria-label="Background inventory" aria-valuetext={inventoryProgressLabel(progress)}/>}
+      {scanPhase === 'complete' && <progress className="assistance-progress-bar" max={1} value={1} aria-label="Inventory finished"/>}
+      <div id="ez-scan-details" className="ez-scan-details" hidden={!scanDetails}>
+        {progress && scanPhase ? <p>{progress.files.toLocaleString()} files · {readableBytes(progress.bytes)}
+          {progress.pending !== null && ' · ' + progress.pending.toLocaleString() + ' queued'}
+          {' · ' + progress.gaps.toLocaleString() + ' gaps'}
+          {' · ' + interview.scanSkippedGenerated.toLocaleString() + ' generated folders skipped'}</p> : <p>Start a scan to see inventory counts.</p>}
+        {interview?.scanProblem && <p>{interview.scanProblem}</p>}
+      </div>
+    </section>
+    <div className="ez-actions">
+      <button disabled={!canBack} onClick={() => { if (canBack) stepBack(); }}><ArrowLeft size={16} aria-hidden="true"/>Back</button>
+      <span>{working ? <><LoaderCircle className="spin" size={14} aria-hidden="true"/> Working…</>
+        : !past && live && selected && !live.manualConfirmation ? 'Next · ' + choiceLabel(selected) : ''}</span>
+      <button disabled={locked || Boolean(past) || !live} onClick={() => { void advance('skip').catch(() => {}); }}>
+        {live?.recommendation === 'defer' && !past ? 'Skip · Suggested' : 'Skip'}
+      </button>
+      <button className="primary" disabled={working || (!past && (!live || locked || (!selected && !live.manualConfirmation)))}
+        onClick={() => { void advance('next').catch(() => {}); }}>
+        {nextLabel}<ArrowRight size={16} aria-hidden="true"/>
+      </button>
+    </div>
+  </div>;
+}

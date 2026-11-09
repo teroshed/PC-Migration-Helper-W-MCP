@@ -124,6 +124,7 @@ fn validate_command_structure(command: &Value) -> Result<(), String> {
         "setNotifications" => &["action", "mode", "offset"],
         "setAssistanceOverride" => &["action", "open", "questionId"],
         "navigateAssistance" => &["action", "mode", "path", "depth", "value"],
+        "ezReview" => &["action", "mode", "questionId", "choice", "open", "path", "depth", "page"],
         "setCopyDetails" | "setGatewayDetails" | "setAssistanceScanDetails" | "setAssistanceDetails" => &["action", "open"],
         "setRowMenu" => &["action", "path"],
         "setEntrySelection" => &["action", "path", "selected", "expectedSelectionFingerprint"],
@@ -169,6 +170,7 @@ fn validate_command_structure(command: &Value) -> Result<(), String> {
                 command["panel"].as_str(),
                 Some(
                     "assistance"
+                        | "ez"
                         | "decision"
                         | "context"
                         | "history"
@@ -299,11 +301,34 @@ fn validate_command_structure(command: &Value) -> Result<(), String> {
             return Err("Invalid assistance navigation command.".into());
         }
     }
+    if action == "ezReview" {
+        let mode = text(command, "mode")?;
+        let question = command["questionId"].as_str().is_some_and(|id|
+            id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let depth = command["depth"].as_u64().filter(|depth| *depth < 48);
+        let choice = command["choice"].as_str();
+        let decision = matches!(choice, Some("migrate-now" | "last-moment" | "redownload" | "erase"
+            | "on-external" | "manual-pending" | "children"));
+        let valid = match mode {
+            "close" | "back" | "retry" | "scope" | "tdsh" | "manual" | "cancelTdsh" | "local"
+            | "revalidate" | "current" | "pause" | "resume" => fields.len() == 2,
+            "skip" => fields.len() == 3 && question,
+            "next" => fields.len() == 4 && question && (decision || matches!(choice, Some("compare" | "history"))),
+            "choose" => fields.len() == 4 && question && decision,
+            "scanDetails" => fields.len() == 3 && command["open"].is_boolean(),
+            "preview" => fields.len() == 4 && depth.is_some() && command["path"].as_str().is_some(),
+            "closePreview" => fields.len() == 3 && depth.is_some_and(|depth| depth > 0),
+            "refreshPreview" => fields.len() == 3 && depth.is_some(),
+            "page" => fields.len() == 4 && depth.is_some() && command["page"].as_u64().is_some_and(|page| page <= 1_000_000),
+            _ => false,
+        };
+        if !valid { return Err("Invalid EZ mode command.".into()); }
+    }
     Ok(())
 }
 fn validate_command(s: &AppState, command: &Value) -> Result<(), String> {
     validate_command_structure(command)?;
-    if matches!(command["action"].as_str(), Some("setRowMenu" | "setEntrySelection" | "navigateAssistance")) {
+    if matches!(command["action"].as_str(), Some("setRowMenu" | "setEntrySelection" | "navigateAssistance" | "ezReview")) {
         if let Some(path) = command["path"].as_str() {
             crate::filesystem::safe(path, &s.volumes, false)?;
         }

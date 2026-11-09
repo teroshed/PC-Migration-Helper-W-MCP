@@ -3,7 +3,7 @@
 use crate::{assistance, filesystem, mirror, store, AppState, Shared};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::{Path,PathBuf}, sync::{atomic::{AtomicBool,Ordering},Mutex}};
+use std::{path::{Path,PathBuf}, sync::{atomic::{AtomicBool,AtomicU64,Ordering},Mutex}};
 
 const SLATE_LIMIT: usize = 12;
 const MAX_QUESTIONS: u64 = 128;
@@ -15,11 +15,14 @@ pub(crate) struct Runtime {
     exchange: Mutex<Option<Exchange>>,
     preparation: Mutex<()>,
     canceled: AtomicBool,
+    pub(crate) tdsh: Mutex<()>,
+    pub(crate) tdsh_cancel: AtomicU64,
 }
 
 impl Runtime {
     pub(crate) fn interrupt(&self) { self.canceled.store(true,Ordering::SeqCst); }
     pub(crate) fn reopen(&self) { self.canceled.store(false,Ordering::SeqCst); }
+    pub(crate) fn interrupted(&self) -> bool { self.canceled.load(Ordering::SeqCst) }
 }
 
 #[derive(Clone)]
@@ -256,6 +259,10 @@ fn apply_proposal(runtime: &Runtime, doc: &mut Value, instance: &str, expected_r
     question["manualConfirmation"] = json!(false);
     question["adaptive"] = json!(true);
     question["recommendation"] = json!(recommendation);
+    if provenance["kind"] == "native-tdsh" {
+        question["provider"] = json!("tdsh");
+        question["model"] = provenance["model"].clone();
+    }
     let count = doc["adaptiveInterview"]["proposals"].as_u64().unwrap_or(0);
     doc["adaptiveInterview"]["proposals"] = json!(count + 1);
     doc["adaptiveInterview"]["connectedAt"] = json!(store::now());

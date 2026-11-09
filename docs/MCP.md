@@ -171,6 +171,37 @@ or centering a displayed folder and returning to the current question.
 Centering a folder changes the displayed view. Use the separate assisted
 review scope action to change which folder the interview covers.
 
+### EZ mode
+
+Open the modal with `control_ui` and `{"action":"openPanel","panel":"ez"}`.
+`get_ui_state.state.ez` reports the displayed question, current choice,
+whether it is an earlier question, preview paths and pages, and tdsh status.
+Send `{"action":"ezReview","mode":"choose","questionId":"…","choice":"last-moment"}`
+to select a decision. For `mode:"next"`, echo the displayed question ID and
+the reported `nextEffect` as `choice`. This also covers stepping forward
+through history or opening a backup comparison. `mode:"skip"` takes the
+current question ID. Back and forward through earlier questions inspect this
+modal session's history. Saved choices stay in the journal.
+
+Other `ezReview` modes are `back`, `close`, `retry`, `scope`, `current`,
+`pause`, `resume`, `local`, `revalidate`, `tdsh`, `cancelTdsh`, and
+`manual`. `scanDetails` takes `open`. `preview` takes the open parent
+`depth` and a displayed child folder `path`. `closePreview` and
+`refreshPreview` take a `depth`. `page` takes a `depth` and zero-based
+`page`. Follow the standard UI-command confirmation and receipt contract.
+
+For in-app tdsh, place a private `ez-tdsh.json` beside the native runtime
+gateway descriptor. Use trusted local absolute paths for `node` (the Node
+executable), `sdk` (the built SDK client entry), `cli` (the matching built
+CLI entry), and `credentialsFile` (the existing DeepSeek Harness account
+file). Set `model` to the exact model identifier configured for that account.
+The app displays that identifier before starting. This file references an
+existing DeepSeek account and contains no API key fields. Keep it outside the
+repository. **Use tdsh** opts into one request at a time in the open modal.
+The app sends the sanitized packet through the local SDK with a bounded
+reply. **Manual MCP** uses the same packet and proposal validation if tdsh
+is unavailable or the user prefers to connect a separate client.
+
 ## Manual mirror evidence
 
 Review the exact source and mirror roots with `preview_mirror_binding`.

@@ -66,6 +66,7 @@ pub fn control(s: &Shared, request: &Value, origin: MutationOrigin) -> Result<Va
     let backup = fingerprint(&request["expectedBackupSha256"], false)?.unwrap();
     let identity = match &origin {
         MutationOrigin::ManualUi => json!({"kind":"manual-ui"}),
+        MutationOrigin::NativeTdsh { .. } => return Err("The tdsh connection cannot recover the journal.".into()),
         MutationOrigin::Agent{basis,reason} => json!({"kind":"agent-mcp","basis":basis,"reason":reason}),
     };
     let payload = json!({"originalSha256":original,"backupSha256":backup,"confirmed":true,"actor":identity});

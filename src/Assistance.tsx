@@ -13,7 +13,7 @@ import { reviewPathKey } from './ReviewActivity';
 import { ResizeGrip } from './ReviewLayout';
 import './assistance.css';
 
-interface Question {
+export interface Question {
   id: string;
   path: string;
   kind: 'file' | 'folder';
@@ -23,6 +23,7 @@ interface Question {
   status: Status;
   reason: string;
   source: 'codex' | 'local';
+  providerModel: string | null;
   agentStatus: Status | null;
   manualConfirmation: boolean;
   early: boolean;
@@ -117,6 +118,7 @@ function parseInterview(input: unknown): Interview {
       throw new Error('The app returned an invalid external retention proposal.');
     }
     question = { id, path, kind, prompt, status, reason, source, files: count(item.files), bytes: count(item.bytes),
+      providerModel: item.provider === 'tdsh' && typeof item.model === 'string' ? item.model : null,
       agentStatus: isStatus(item.agentStatus) ? item.agentStatus : null,
       manualConfirmation: item.manualConfirmation === true, early: typeof item.earlyBranch === 'string', adaptive: item.adaptive === true,
       recommendation: RECOMMENDATIONS.find(value => value === item.recommendation) ?? null };
@@ -133,8 +135,47 @@ function parseInterview(input: unknown): Interview {
   };
 }
 
+export function useAssistedInterview(revision: number, scanSignal?: string, enabled = true) {
+  const [interview, setInterview] = useState<Interview | null>(null);
+  const [reading, setReading] = useState(true);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let external = false;
+    setReading(true);
+    async function read(): Promise<void> {
+      try {
+        const result = parseInterview(await invoke<unknown>('get_assisted_review'));
+        if (!active) return;
+        setInterview(result);
+        setProblem(null);
+        external = result.adaptive.mode === 'external';
+        if (external || result.scanPhase === 'running' || result.phase === 'scanning' || result.phase === 'other-scan') {
+          timer = setTimeout(read, external ? 1600 : 1200);
+        }
+      } catch (error) {
+        if (active) setProblem(String(error));
+        if (active && external) timer = setTimeout(read, 2200);
+      } finally {
+        if (active) setReading(false);
+      }
+    }
+    void read();
+    return () => { active = false; clearTimeout(timer); };
+  }, [revision, reload, scanSignal, enabled]);
+
+  function refresh(): void {
+    setReading(true);
+    setReload(value => value + 1);
+  }
+  return { interview, reading, problem, refresh };
+}
+
 export function AssistanceInterview({ currentPath, revision, scanSignal, readOnly, onEdit, controlRef,
-  footerHost, inspectQuestion, browser, deferMarked, onOpenMirror, onResizeScanDetails, inventoryReview }: {
+  footerHost, inspectQuestion, browser, deferMarked, onOpenMirror, onResizeScanDetails, inventoryReview, suspended }: {
   currentPath: string;
   revision: number;
   scanSignal: string | undefined;
@@ -147,14 +188,12 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   deferMarked: boolean;
   onOpenMirror: (path: string) => void;
   onResizeScanDetails: (height: number) => void;
+  suspended?: boolean;
   inventoryReview?: { scope: string; pending: boolean; start: () => void };
 }) {
-  const [interview, setInterview] = useState<Interview | null>(null);
-  const [reading, setReading] = useState(true);
+  const { interview, reading, problem, refresh } = useAssistedInterview(revision, scanSignal, !suspended);
   const [working, setWorking] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
   const [actionProblem, setActionProblem] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
   const [overrideQuestion, setOverrideQuestion] = useState<string | null>(null);
   const [overrideDraft, setOverrideDraft] = useState<{ questionId: string; status: Status } | null>(null);
   const [questionLimit, setQuestionLimit] = useState('12');
@@ -211,33 +250,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   useEffect(() => () => { controlRef.current = null; }, [controlRef]);
 
   useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let external = false;
-    setReading(true);
-    async function read(): Promise<void> {
-      try {
-        const result = parseInterview(await invoke<unknown>('get_assisted_review'));
-        if (!active) return;
-        setInterview(result);
-        setProblem(null);
-        external = result.adaptive.mode === 'external';
-        if (external || result.scanPhase === 'running' || result.phase === 'scanning' || result.phase === 'other-scan') {
-          timer = setTimeout(read, external ? 1600 : 1200);
-        }
-      } catch (error) {
-        if (active) setProblem(String(error));
-        if (active && external) timer = setTimeout(read, 2200);
-      } finally {
-        if (active) setReading(false);
-      }
-    }
-    void read();
-    return () => { active = false; clearTimeout(timer); };
-  }, [revision, reload, scanSignal]);
-
-  useEffect(() => {
-    if (questionId) {
+    if (questionId && !suspended) {
       reviewScroll.current?.scrollTo({ top: 0 });
       heading.current?.focus({ preventScroll: true });
       if (question) inspectQuestion(question.path, question.kind);
@@ -265,8 +278,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     } finally {
       inFlight.current = false;
       setWorking(false);
-      setReading(true);
-      setReload(value => value + 1);
+      refresh();
     }
   }
 
@@ -337,7 +349,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     {Boolean(interview?.deferred) && <button disabled={locked} onClick={() => edit({ type: 'assist', action: 'restore' })}>
       Review deferred items
     </button>}
-    {problem && <button disabled={reading || working} onClick={() => setReload(value => value + 1)}>Refresh interview</button>}
+    {problem && <button disabled={reading || working} onClick={refresh}>Refresh interview</button>}
   </div>;
 
   return <section id="inline-assistance" className="assistance-interview inline-assistance" aria-label="AI Assistance" aria-busy={reading || working}>
@@ -486,7 +498,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   </section>;
 }
 
-function reviewStage(interview: Interview | null): string {
+export function reviewStage(interview: Interview | null): string {
   if (!interview) return 'Preparing review';
   if (interview.question) return 'Question ready';
   if (interview.phase === 'idle') {
