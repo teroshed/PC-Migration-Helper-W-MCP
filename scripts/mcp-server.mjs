@@ -149,9 +149,11 @@ register('control_assisted_review', 'Update the migration interview', 'Only on e
     : { type: 'assist', ...command };
   return { ...metadata, basis: 'user_instruction', operation };
 }, false);
-register('get_adaptive_question_packet', 'Read one sanitized external interview request', 'After the user starts External model in AI Assistance, wait for the chosen inventory to finish. Return bounded opaque candidate IDs and prior answer categories; send only the packet to the questioning model. Do not inspect actual paths, notes or file contents for a provider request. The packet and submission fence do not authorize a mark or copy.', {}, 'get_adaptive_question_packet', () => ({}), false);
+register('get_adaptive_question_packet', 'Read one sanitized external interview request', 'After the user starts External model in AI Assistance, request a question from an eligible inventoried branch. The app can recheck a small branch in place after the inventory completes. Send only packet to the questioning model. Keep submission metadata, paths, notes and file contents local. This request has no authority to mark or copy.', {}, 'get_adaptive_question_packet', () => ({}), false);
 register('propose_adaptive_question', 'Submit one proposal-only external model question', 'Echo the exact request ID and choose one eligible opaque candidate. The saved proposal contains question text only and has no decision, manual confirmation, destination or copy authority. One question can be outstanding. Read a new packet after a stale result.', {
-  ...write, proposal: z.strictObject({ version: z.literal(1), requestId: sha256, candidateId: sha256,
+  ...write,
+  expectedRevision: z.number().int().min(0).describe('Echo submission.expectedRevision from this exact packet.'),
+  proposal: z.strictObject({ version: z.literal(1), requestId: sha256, candidateId: sha256,
     question: z.string().min(1).max(600), reason: z.string().min(1).max(1200),
     recommendation: z.enum(['keep','review-children','defer','ask-rebuildability']) }),
 }, 'mutate', ({ proposal, ...metadata }) => ({ ...metadata, basis:'assistant_suggestion',

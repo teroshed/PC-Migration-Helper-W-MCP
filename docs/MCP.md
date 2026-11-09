@@ -143,16 +143,20 @@ a decision. Use the exact grouped operation to save a reviewed selection.
 ## External AI Assistance
 
 In AI Assistance, choose the review scope, run inventory, and choose
-**External model** with a question limit. The app waits for the selected scope.
+**External model** with a question limit. The app can prepare a question from
+a finished branch while inventory continues. After the inventory completes,
+it can refresh a small branch in place if observations are stale.
 It does not make provider calls or open a chat. A connected MCP client calls
 `get_adaptive_question_packet` and passes only its `packet` to its model.
 The packet contains opaque IDs, bounded candidate statistics and choice
 categories. It does not contain paths, names, notes or file contents. The
 separate submission fence is for local validation.
 
-Call `propose_adaptive_question` with one eligible candidate and the exact
-request ID. A proposal does not mark, confirm or copy anything. A stale
-packet or a changed source requires fresh evidence. The user can approve
+Call `propose_adaptive_question` with the exact request ID, one candidate's
+allowed recommendation, and the instance and revision from the packet's
+separate submission fence. Navigation saves leave the packet valid. A
+review edit or changed source evidence requires a fresh packet. A proposal
+does not mark, confirm or copy anything. The user can approve
 retention, explicitly override an allowed decision, review children, or
 defer. Review children before excluding an adaptive folder scope. A
 saved question reopened in a new app session needs a fresh inventory and

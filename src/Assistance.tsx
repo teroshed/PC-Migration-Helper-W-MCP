@@ -307,6 +307,8 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const questionFolder = question?.kind === 'file' ? parentPath(question.path) : question?.path;
   const browsingElsewhere = questionFolder && reviewPathKey(questionFolder) !== reviewPathKey(currentPath);
   const scanRunning = interview?.scanPhase === 'running';
+  const hasCompletedInventory = interview?.scanPhase === 'complete' &&
+    (phase === 'complete' || Boolean(interview.scanProblem));
   const canScan = Boolean(scope) && !scanRunning && (phase === 'needs-scan' || phase === 'complete' || Boolean(problem));
   const canIncludeGenerated = Boolean(scope) && !scanRunning &&
     (phase === 'needs-scan' || phase === 'complete' || (phase === 'question' && Boolean(interview?.skippedGenerated)));
@@ -327,7 +329,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
       {scope ? 'Use current folder' : 'Review this folder'}
     </button>}
     {canScan && <button disabled={locked} onClick={() => scan('current')}>
-      <ScanSearch size={16} aria-hidden="true"/>{phase === 'needs-scan' ? 'Scan this folder' : 'Scan again'}
+      <ScanSearch size={16} aria-hidden="true"/>{hasCompletedInventory ? 'Force full rescan' : 'Scan this folder'}
     </button>}
     {canIncludeGenerated && <button disabled={locked} onClick={() => scan('current', true)}>
       Scan including generated folders
@@ -363,7 +365,9 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     {problem && <p role="alert" className="assistance-error">{problem}</p>}
     {actionProblem && <p role="alert" className="assistance-error">{actionProblem}</p>}
     {(phase === 'idle' || problem) && <p>Choose a folder to review. The interview uses inventoried metadata to ask one question at a time.</p>}
-    {phase === 'needs-scan' && <p>The interview starts after the folder inventory finishes. The standard scan skips known generated folders.</p>}
+    {phase === 'needs-scan' && <p>{external && hasCompletedInventory
+      ? 'AI Assistance can recheck small branches from the saved inventory. Force full rescan to crawl the entire scope again.'
+      : 'Questions can start when a branch is ready. The standard scan skips known generated folders.'}</p>}
     {phase === 'needs-scan' && interview?.scanProblem && <p role="alert" className="assistance-error">{interview.scanProblem}</p>}
     {phase === 'scanning' && <p className="assistance-waiting">Questions appear as soon as a finished branch has enough coverage to review.</p>}
     {phase === 'other-scan' && <p>Another folder is being inventoried. You can start this scope when that scan stops.</p>}

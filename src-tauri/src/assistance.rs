@@ -2,13 +2,24 @@ use crate::{filesystem, store::error, AppState, Shared};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{atomic::Ordering, Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
-pub struct Cache(Mutex<Option<Arc<Inventory>>>, Mutex<Option<(String, String)>>);
+pub struct Cache(
+    Mutex<Option<Arc<Inventory>>>,
+    Mutex<Option<(String, String)>>,
+    Mutex<Option<BranchRefresh>>,
+);
+
+struct BranchRefresh {
+    scope: String,
+    scan: String,
+    attempted_at: Instant,
+}
 
 struct Inventory {
     scope: String,
@@ -214,6 +225,9 @@ impl Inventory {
 
 const EARLY_DIRECTORY_LIMIT: usize = 256;
 const EARLY_FILE_LIMIT: u64 = 25_000;
+const AUTO_REFRESH_ENTRY_LIMIT: usize = 2_000;
+const AUTO_REFRESH_ATTEMPT_LIMIT: usize = 4;
+const BRANCH_SEARCH_LIMIT: usize = 128;
 
 fn subtree_range(scope: &str) -> (String, String) {
     let scope = scope.trim_end_matches('\\');
@@ -326,6 +340,107 @@ fn early_children(s: &AppState, scope: &str) -> Result<Vec<String>, String> {
     rows.collect::<Result<_, _>>().map_err(error)
 }
 
+fn branch_search_ranges(s: &AppState, doc: &Value, scope: &str, split: &HashSet<String>,
+    deferred: &HashSet<String>) -> Vec<(String, String)> {
+    let marks: Vec<_> = doc["decisions"].as_object().into_iter().flatten()
+        .filter(|(_, mark)| mark["noteOnly"] != true)
+        .filter_map(|(key, mark)| Some((key, mark["path"].as_str()?, mark["status"].as_str()?)))
+        .collect();
+    let overrides: BTreeSet<_> = marks.iter().map(|(_, path, _)| path.to_ascii_lowercase())
+        .chain(split.iter().cloned()).collect();
+    let inherited = marks.into_iter().filter_map(|(key, path, status)| {
+        if !path.is_ascii() || !matches!(status, "migrate-now" | "last-moment" | "redownload" | "erase" | "manual-pending")
+            || !filesystem::locate(path, &s.volumes).is_ok_and(|(_, _, located)| located == *key) {
+            return None;
+        }
+        let (low, high) = subtree_range(&path.to_ascii_lowercase());
+        overrides.range(low.clone()..high.clone()).next().is_none().then_some((low, high))
+    });
+    let mut blocked: Vec<_> = inherited.chain(
+        deferred.iter().filter(|path| path.is_ascii()).map(|path| subtree_range(path))
+    ).collect();
+    blocked.sort_unstable();
+    let (mut start, end) = subtree_range(&scope.to_ascii_lowercase());
+    let mut ranges = Vec::new();
+    for (low, high) in blocked {
+        if high <= start { continue; }
+        if low >= end { break; }
+        if start < low { ranges.push((start, low)); }
+        start = high;
+        if start >= end { break; }
+    }
+    if start < end { ranges.push((start, end)); }
+    ranges
+}
+
+fn completed_leaf_branches(s: &AppState, doc: &Value, scope: &str, split: &HashSet<String>,
+    deferred: &HashSet<String>) -> Result<Vec<String>, String> {
+    let db = s.index.connect()?;
+    let entry_limit = AUTO_REFRESH_ENTRY_LIMIT as i64;
+    let mut candidates = Vec::new();
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directories WHERE path=?1 AND problem IS NULL
+         AND folders=0 AND files BETWEEN 1 AND ?2)",
+        params![scope, entry_limit], |row| row.get::<_, bool>(0),
+    ).map_err(error)? {
+        candidates.push(scope.to_owned());
+    }
+    // Seek on the path index. The queue's state index would sort the entire
+    // completed queue before applying LIMIT, even for a small candidate batch.
+    let mut query = db.prepare(
+        "SELECT q.path FROM queue q INDEXED BY sqlite_autoindex_queue_1
+         CROSS JOIN directories d ON d.path=q.path
+         WHERE q.path>=?1 AND q.path<?2 AND q.state='done'
+         AND d.problem IS NULL AND d.folders=0 AND d.files BETWEEN 1 AND ?3
+         ORDER BY q.path LIMIT ?4"
+    ).map_err(error)?;
+    for (low, high) in branch_search_ranges(s, doc, scope, split, deferred) {
+        let remaining = (BRANCH_SEARCH_LIMIT - candidates.len()) as i64;
+        let rows = query.query_map(params![low, high, entry_limit, remaining], |row|
+            row.get::<_, String>(0)).map_err(error)?;
+        for row in rows { candidates.push(row.map_err(error)?); }
+        if candidates.len() == BRANCH_SEARCH_LIMIT { break; }
+    }
+    Ok(candidates)
+}
+
+fn branch_eligible(s: &AppState, doc: &Value, path: &str, confirmations: &crate::manual_backup::ConfirmationCache,
+    split: &HashSet<String>, deferred: &HashSet<String>) -> bool {
+    if crate::adaptive_review::active(doc) && s.runtime.to_str().is_some_and(|runtime|
+        filesystem::under(runtime, path) || filesystem::under(path, runtime)) {
+        return false;
+    }
+    if deferred.iter().any(|ancestor| filesystem::under(path, ancestor)) {
+        return false;
+    }
+    !resolved(s, doc, path, confirmations) || split.contains(&path.to_lowercase())
+}
+
+fn offer_early_branch(s: &AppState, doc: &Value, scope: &str, path: &str, scan: &Value,
+    slate: &mut Vec<Value>, limit: usize, view: &mut Value) -> Result<bool, String> {
+    let Some(basis) = current_early_basis(s, path)? else { return Ok(false) };
+    let inventory = Inventory::load(s, path, scan, &basis.stamp)?;
+    if inventory.directories[0].gap_below || inventory.gaps != 0 { return Ok(false); }
+    let (questions, unavailable) = pick_question(s, doc, &inventory, limit)?;
+    if questions.is_empty() || unavailable != 0 || !early_branch_current(s, path, &basis.stamp)? {
+        return Ok(false);
+    }
+    slate.extend(questions.into_iter().map(|question| {
+        let mut displayed = question.display(s, doc, scope, &basis.stamp, &inventory.observed_after);
+        displayed["earlyBranch"] = json!(path);
+        displayed
+    }));
+    *s.assistance.1.lock().map_err(error)? = Some((scope.to_owned(), path.to_owned()));
+    view["phase"] = json!("question");
+    view["question"] = slate[0].clone();
+    view["earlyBranch"] = json!(path);
+    view["earlyStamp"] = json!(basis.stamp);
+    view["files"] = json!(inventory.directories[0].leaves);
+    view["skippedGenerated"] = json!(0);
+    view["scan"]["error"] = Value::Null;
+    Ok(true)
+}
+
 fn early_questions(s: &AppState, doc: &Value, scope: &str, scan: &Value,
     slate: &mut Vec<Value>, limit: usize, view: &mut Value) -> Result<(), String> {
     let pinned = s.assistance.1.lock().map_err(error)?.clone();
@@ -339,35 +454,54 @@ fn early_questions(s: &AppState, doc: &Value, scope: &str, scan: &Value,
     }
     let confirmations = crate::manual_backup::ConfirmationCache::default();
     let overrides = saved_paths(doc, "split");
+    let deferred = saved_paths(doc, "deferred");
     for path in candidates {
-        if crate::adaptive_review::active(doc)
-            && s.runtime.to_str().is_some_and(|runtime| filesystem::under(runtime, &path))
-        {
+        if branch_eligible(s, doc, &path, &confirmations, &overrides, &deferred)
+            && offer_early_branch(s, doc, scope, &path, scan, slate, limit, view)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn completed_branch_questions(s: &AppState, doc: &Value, scope: &str, scan: &Value,
+    slate: &mut Vec<Value>, limit: usize, view: &mut Value, refresh: bool) -> Result<(), String> {
+    if s.watcher_fault.lock().map_err(error)?.is_some() {
+        return Ok(());
+    }
+    let confirmations = crate::manual_backup::ConfirmationCache::default();
+    let split = saved_paths(doc, "split");
+    let deferred = saved_paths(doc, "deferred");
+    let candidates = completed_leaf_branches(s, doc, scope, &split, &deferred)?;
+    let db = s.index.connect()?;
+    let mut stale = Vec::new();
+    for path in candidates {
+        if !branch_eligible(s, doc, &path, &confirmations, &split, &deferred) {
             continue;
         }
-        if resolved(s, doc, &path, &confirmations) && !overrides.contains(&path.to_lowercase()) {
-            continue;
+        if offer_early_branch(s, doc, scope, &path, scan, slate, limit, view)? {
+            return Ok(());
         }
-        let Some(basis) = current_early_basis(s, &path)? else { continue };
-        let inventory = Inventory::load(s, &path, scan, &basis.stamp)?;
-        if inventory.directories[0].gap_below || inventory.gaps != 0 { continue; }
-        let (questions, unavailable) = pick_question(s, doc, &inventory, limit)?;
-        if questions.is_empty() || unavailable != 0 || !early_branch_current(s, &path, &basis.stamp)? {
-            continue;
+        if refresh && stale.len() < AUTO_REFRESH_ATTEMPT_LIMIT && early_basis(&db, &path, scan)?.is_some() {
+            stale.push(path);
         }
-        slate.extend(questions.into_iter().map(|question| {
-            let mut displayed = question.display(s, doc, scope, &basis.stamp, &inventory.observed_after);
-            displayed["earlyBranch"] = json!(path);
-            displayed
-        }));
-        *s.assistance.1.lock().map_err(error)? = Some((scope.to_owned(), path.clone()));
-        view["phase"] = json!("question");
-        view["question"] = slate[0].clone();
-        view["earlyBranch"] = json!(path);
-        view["earlyStamp"] = json!(basis.stamp);
-        view["files"] = json!(inventory.directories[0].leaves);
-        view["skippedGenerated"] = json!(0);
-        break;
+    }
+    if stale.is_empty() { return Ok(()); }
+
+    let scan_id = scan["startedAt"].as_str().ok_or("Inventory start time is missing")?;
+    let Ok(mut attempt) = s.assistance.2.try_lock() else { return Ok(()) };
+    if attempt.as_ref().is_some_and(|last| last.scope == scope && last.scan == scan_id
+        && last.attempted_at.elapsed() < Duration::from_secs(15)) {
+        return Ok(());
+    }
+    *attempt = Some(BranchRefresh {
+        scope: scope.to_owned(), scan: scan_id.to_owned(), attempted_at: Instant::now(),
+    });
+    for path in stale {
+        if s.index.refresh_interview_branch(&path, &s.volumes, AUTO_REFRESH_ENTRY_LIMIT).is_ok()
+            && offer_early_branch(s, doc, scope, &path, scan, slate, limit, view)? {
+            break;
+        }
     }
     Ok(())
 }
@@ -798,7 +932,8 @@ fn pending_question(
     None
 }
 
-fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usize) -> Result<Value, String> {
+fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usize,
+    refresh_completed: bool) -> Result<Value, String> {
     let Some(scope) = doc["assistance"]["scope"].as_str() else {
         return Ok(json!({"phase":"idle","revision":doc["revision"],"scan":scan_state(s)?}));
     };
@@ -824,11 +959,8 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
     if !scoped || scan["status"] != "complete" {
         return Ok(view);
     }
-    if crate::adaptive_review::active(doc) && scan["skippedGenerated"].as_u64().unwrap_or(0) > 0 {
-        early_questions(s, doc, scope, &scan, slate, limit, &mut view)?;
-        if !slate.is_empty() { return Ok(view); }
-    }
-    if scan["skippedGenerated"].as_u64().unwrap_or(0) > 0 && s.index.skipped_ancestor(scope)? {
+    let skipped_generated = scan["skippedGenerated"].as_u64().unwrap_or(0) > 0;
+    if skipped_generated && s.index.skipped_ancestor(scope)? {
         view["scan"]["error"] = json!("This folder was skipped as generated. Scan including generated folders to review it.");
         return Ok(view);
     }
@@ -840,10 +972,17 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         .lock()
         .map(|fault| fault.is_some())
         .unwrap_or(true);
-    if monitoring_failed
+    let stale = monitoring_failed
         || s.index.changed_below(scope, stamp)?
-        || s.audit.changed_below(scope, stamp)?
-    {
+        || s.audit.changed_below(scope, stamp)?;
+    if crate::adaptive_review::active(doc) && !monitoring_failed && (skipped_generated || stale) {
+        early_questions(s, doc, scope, &scan, slate, limit, &mut view)?;
+        if slate.is_empty() {
+            completed_branch_questions(s, doc, scope, &scan, slate, limit, &mut view, refresh_completed)?;
+        }
+        if !slate.is_empty() { return Ok(view); }
+    }
+    if stale {
         view["scan"]["error"] = json!("Source observations changed or monitoring was interrupted after this inventory. Scan this folder again before continuing the interview.");
         return Ok(view);
     }
@@ -878,13 +1017,22 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
 }
 
 pub(crate) fn local_slate(s: &AppState, doc: &Value, limit: usize) -> Result<(Value,Vec<Value>), String> {
+    interview_slate(s, doc, limit, false)
+}
+
+pub(crate) fn external_slate(s: &AppState, doc: &Value, limit: usize) -> Result<(Value,Vec<Value>), String> {
+    interview_slate(s, doc, limit, true)
+}
+
+fn interview_slate(s: &AppState, doc: &Value, limit: usize, refresh_completed: bool) -> Result<(Value,Vec<Value>), String> {
     let mut slate = Vec::new();
-    let view = snapshot_inner(s, doc, &mut slate, limit.clamp(1,12))?;
+    let view = snapshot_inner(s, doc, &mut slate, limit.clamp(1,12), refresh_completed)?;
     Ok((view,slate))
 }
 
 pub fn snapshot(s: &AppState, doc: &Value) -> Result<Value, String> {
-    let (mut view, _) = local_slate(s, doc, 1)?;
+    let refresh_completed = crate::adaptive_review::can_prepare_question(doc);
+    let (mut view, _) = interview_slate(s, doc, 1, refresh_completed)?;
     view["deferMarked"] = json!(doc["inventoryDeferMarked"] != false);
     crate::adaptive_review::decorate(s, doc, &mut view)?;
     Ok(view)

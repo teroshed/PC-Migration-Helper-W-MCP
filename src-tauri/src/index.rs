@@ -301,6 +301,30 @@ impl Index {
         cancel: Option<&AtomicBool>,
         cache_files: bool,
     ) -> Result<(), String> {
+        self.refresh_with_limit(path, volumes, cancel, cache_files, None)
+    }
+
+    pub(crate) fn refresh_interview_branch(
+        &self,
+        path: &str,
+        volumes: &[Volume],
+        entry_limit: usize,
+    ) -> Result<(), String> {
+        let _coordinator = self.worker_handle.lock().map_err(error)?;
+        if self.running.load(Ordering::SeqCst) {
+            return Err("The running inventory owns branch enumeration.".into());
+        }
+        self.refresh_with_limit(path, volumes, None, true, Some(entry_limit))
+    }
+
+    fn refresh_with_limit(
+        &self,
+        path: &str,
+        volumes: &[Volume],
+        cancel: Option<&AtomicBool>,
+        cache_files: bool,
+        entry_limit: Option<usize>,
+    ) -> Result<(), String> {
         // Fixed lock stripes serialize generations of the same directory without retaining a
         // growing map of every visited path. Different directories usually proceed concurrently.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -308,7 +332,7 @@ impl Index {
         let _guard = self.refresh_locks[hasher.finish() as usize % 64]
             .lock()
             .map_err(|_| "Folder refresh lock failed")?;
-        let result = self.refresh_inner(path, volumes, cancel, cache_files);
+        let result = self.refresh_observing(path, volumes, cancel, cache_files, entry_limit, || {});
         if let Err(e) = &result {
             if e != "Paused" {
                 self.record_gap(path, e)?;
@@ -319,22 +343,13 @@ impl Index {
         }
         result
     }
-    fn refresh_inner(
-        &self,
-        path: &str,
-        volumes: &[Volume],
-        cancel: Option<&AtomicBool>,
-        cache_files: bool,
-    ) -> Result<(), String> {
-        self.refresh_observing(path, volumes, cancel, cache_files, || {})
-    }
-
     fn refresh_observing(
         &self,
         path: &str,
         volumes: &[Volume],
         cancel: Option<&AtomicBool>,
         cache_files: bool,
+        entry_limit: Option<usize>,
         before_publication: impl FnOnce(),
     ) -> Result<(), String> {
         let (p, _path_guards) = filesystem::guard_path(path, volumes, false)?;
@@ -359,9 +374,12 @@ impl Index {
         let scanning = self.running.load(Ordering::Relaxed) && cancel.is_some();
         let mut db = self.connect()?;
         let mut chunk = Vec::with_capacity(500);
-        for item in listing {
+        for (offset, item) in listing.enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err("Paused".into());
+            }
+            if entry_limit.is_some_and(|limit| offset >= limit) {
+                return Err("Folder exceeded the automatic interview refresh limit.".into());
             }
             let item = match item {
                 Ok(i) => i,
@@ -1066,7 +1084,7 @@ mod membership_tests {
         let before = fs::metadata(&dir).unwrap().modified().unwrap();
         let failure = s
             .index
-            .refresh_observing(&path, &s.volumes, None, false, || {
+            .refresh_observing(&path, &s.volumes, None, false, None, || {
                 fs::write(dir.join("added-during-enumeration.txt"), b"new member").unwrap();
                 OpenOptions::new()
                     .access_mode(FILE_WRITE_ATTRIBUTES)

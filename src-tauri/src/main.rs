@@ -843,7 +843,8 @@ fn run_mutation_as(
     {
         return Ok(store.doc.clone());
     }
-    if expected_revision != store.revision() {
+    // A proposal binds the packet revision and current review evidence in submit.
+    if operation_type != "adaptiveProposal" && expected_revision != store.revision() {
         return Err(
             "The app has newer saved state. Reload before editing; your edit was not applied."
                 .into(),
@@ -897,7 +898,7 @@ fn run_mutation_as(
                 let defer = op["deferMarked"].as_bool().ok_or("Choose an inventory priority.")?;
                 doc["inventoryDeferMarked"] = json!(defer);
             }
-            "adaptiveProposal" => adaptive_review::submit(s, &mut doc, &op, &provenance)?,
+            "adaptiveProposal" => adaptive_review::submit(s, &mut doc, expected_revision, &op, &provenance)?,
             "mirrorBind" => mirror_service::apply_binding(s, &mut doc, &op)?,
             "mirrorConfirm" => {
                 mirror_guard = Some(mirror_service::apply_confirmation(
