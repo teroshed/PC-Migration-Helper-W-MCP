@@ -145,7 +145,9 @@ fn ensure_watcher(state: &AppState) {
             })
         });
     state.monitoring.starting();
-    match watcher::start(roots.clone(), state.exclusions.clone(), callback) {
+    // Throwaway folders are filtered at the source too; their events are never recorded.
+    let unwatched = state.exclusions.iter().cloned().chain(state.audit.change_log_exclusions()).collect();
+    match watcher::start(roots.clone(), unwatched, callback) {
         Ok(handle) => {
             *running = Some(handle);
             if prior_observations {
@@ -1610,6 +1612,9 @@ fn main() {
     audit
         .set_volumes(roots.clone())
         .expect("Cannot configure source volume identities");
+    let (change_log, change_log_problem) =
+        audit::change_log_exclusions(&cache_runtime.join(audit::CHANGE_LOG_SETTINGS), &roots);
+    audit.set_change_log_exclusions(change_log, change_log_problem);
     let copy_queue = copy_queue::CopyQueue::new(
         cache_runtime.join("copy-receipts.sqlite"),
         exclusions.clone(),
@@ -2172,6 +2177,22 @@ mod tests {
             assert_eq!(effective_status(&s, &work), "attention",
                 "{status}: while monitoring is down the unobserved interval is still open");
             s.monitoring.starting();
+            assert_eq!(effective_status(&s, &work), status, "{status}");
+        }
+    }
+
+    #[test]
+    fn backup_assertions_and_change_log_exclusions() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            let scratch = work.join("Child");
+            s.audit.set_change_log_exclusions(vec![scratch.to_string_lossy().into()], None);
+            apply(&s, &format!("assert-excluded-{status}"), json!({"type":"classify","path":scratch.to_string_lossy(),"status":status}));
+            assert_eq!(effective_status(&s, &scratch), "attention",
+                "{status}: a folder whose changes are not logged is never treated as monitored");
+            assert_eq!(document(&s).unwrap()["decisions"][filesystem::identify(&scratch.to_string_lossy(), &s.volumes).unwrap().2]["status"], status);
+            // The accepted consequence: a change inside the excluded folder does not flag its parent.
+            s.audit.record_watch_change(&scratch.join("kept.txt").to_string_lossy(), "modified").unwrap();
             assert_eq!(effective_status(&s, &work), status, "{status}");
         }
     }

@@ -113,6 +113,8 @@ Agent suggestions are stored separately. User-directed changes retain their prov
 
 The app data directory holds the review journal, recovery copy, inventory, audit, copy receipts and private gateway descriptor. Include the journal and independent copy effect history in your backup plan. To use another writable location, launch the executable with `--data-dir` and an absolute directory path, then point the MCP server at that directory’s descriptor.
 
+Live change events are not logged inside throwaway folders: your temporary folders (`TEMP`/`TMP` at launch) and the Windows `Temp` folder, plus any folders listed in `change-log-exclusions.json` in the runtime directory, for example `{"folders": ["E:\\Temp", "E:\\Caches"]}`. Each listed folder must be an absolute path inside C:\ or E:\; other entries are ignored and reported. A change inside these folders does not flag a confirmation above them, and a confirmation on a path inside one always shows **Needs attention**. Inventory, checksums, listing, marking and copying still include them. The checksum status shows the effective list as a stated limit.
+
 Use `--journal-file` with an existing absolute journal filename to retain a journal stored separately from the runtime directory. Fixture runs use their own journal and reject regular-run journal overrides.
 
 The audit checks readable unnamed file streams. Allocation totals count hard-linked entries individually. Access failures, skipped links, unsupported streams, and unavailable paths can leave coverage gaps. A green **Already on F:** mark records your manual assertion. Copy receipts and source checksums cover the reported files and byte streams. Confirm the files and application state you need by testing a restore before retiring a source drive.

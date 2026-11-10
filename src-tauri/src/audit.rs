@@ -34,6 +34,7 @@ pub struct Audit {
     cancel: AtomicBool,
     stats_cache: Mutex<HashMap<String, (i64, Value)>>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    change_log: Mutex<(Vec<String>, Option<String>)>,
 }
 #[derive(Clone)]
 struct Observation {
@@ -110,6 +111,7 @@ impl Audit {
             cancel: AtomicBool::new(false),
             stats_cache: Mutex::new(HashMap::new()),
             worker_handle: Mutex::new(None),
+            change_log: Mutex::new((Vec::new(), None)),
         });
         let db = audit.connect()?;
         db.execute_batch("PRAGMA journal_mode=WAL;
@@ -203,6 +205,21 @@ impl Audit {
     }
     fn volumes(&self) -> Result<Vec<Volume>, String> {
         Ok(self.volumes.lock().map_err(error)?.clone())
+    }
+    /// Folders whose live change events are not recorded, and a problem to show about
+    /// that list. Separate from the app-file exclusions; see `change_log_exclusions`.
+    pub fn set_change_log_exclusions(&self, folders: Vec<String>, problem: Option<String>) {
+        if let Ok(mut change_log) = self.change_log.lock() {
+            *change_log = (folders, problem);
+        }
+    }
+    pub fn change_log_exclusions(&self) -> Vec<String> {
+        self.change_log.lock().map(|c| c.0.clone()).unwrap_or_default()
+    }
+    /// Whether live change events at `path` are not recorded.
+    pub(crate) fn change_log_excluded(&self, path: &str) -> bool {
+        let change_log = self.change_log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        change_log.0.iter().any(|folder| filesystem::under(path, folder))
     }
     pub fn pause(&self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -1012,6 +1029,9 @@ impl Audit {
         value["gapSamples"] = json!(samples);
         value["scopeNotes"] = json!(SCOPE_NOTE);
         value["exclusions"] = json!(self.exclusions);
+        let (change_log, change_log_problem) = self.change_log.lock().map_err(error)?.clone();
+        value["changeLogExclusions"] = json!(change_log);
+        value["changeLogExclusionsProblem"] = json!(change_log_problem);
         value["watcherVerification"]=json!("Filesystem events signal pending changes; only a full source audit establishes recorded checksums.");
         Ok(value)
     }
@@ -1194,7 +1214,7 @@ impl Audit {
         Ok(())
     }
     pub fn record_watch_change(&self, path: &str, kind: &str) -> Result<(), String> {
-        if self.excluded(path) {
+        if self.excluded(path) || self.change_log_excluded(path) {
             return Ok(());
         }
         let volumes = self.volumes()?;
@@ -1348,6 +1368,76 @@ fn parent_path(path: &str) -> String {
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+/// Optional settings file in the runtime folder listing extra throwaway folders whose
+/// live change events are not recorded, e.g. `{"folders": ["E:\\Temp", "E:\\Caches"]}`.
+pub const CHANGE_LOG_SETTINGS: &str = "change-log-exclusions.json";
+
+/// Throwaway folders whose live change events are not recorded or notified: the
+/// current user's temporary folders (TEMP/TMP at startup) and the Windows temporary
+/// folder, plus the folders listed in `settings`. Inventory, checksum, listing,
+/// marking and copying still include them. Returns the effective folders and a
+/// problem to show: a missing file means the built-in folders only; an unreadable or
+/// malformed file is reported and also falls back to them.
+pub fn change_log_exclusions(settings: &Path, volumes: &[Volume]) -> (Vec<String>, Option<String>) {
+    let mut defaults: Vec<String> = ["TEMP", "TMP"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect();
+    defaults.push(format!(
+        "{}\\Temp",
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+    ));
+    change_log_exclusions_from(defaults, settings, volumes)
+}
+
+fn change_log_exclusions_from(
+    defaults: Vec<String>,
+    settings: &Path,
+    volumes: &[Volume],
+) -> (Vec<String>, Option<String>) {
+    let mut problems = Vec::new();
+    let listed = match fs::read(settings) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            problems.push(format!("{} could not be read: {e}. Only the built-in temporary folders are excluded from the change log.", settings.display()));
+            Vec::new()
+        }
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(fields)) if fields.get("folders").is_some_and(Value::is_array) => {
+                fields["folders"].as_array().cloned().unwrap_or_default()
+            }
+            _ => {
+                problems.push(format!("{} is not valid: expected {{\"folders\": [\"E:\\\\Temp\"]}}. Only the built-in temporary folders are excluded from the change log.", settings.display()));
+                Vec::new()
+            }
+        },
+    };
+    // Strictly inside a review root: excluding a whole drive is not a throwaway folder.
+    let inside = |path: &str| {
+        filesystem::normalize(path).ok().filter(|path| {
+            volumes.iter().any(|v| filesystem::under(path, &v.root) && !filesystem::under(&v.root, path))
+        })
+    };
+    let mut folders: Vec<String> = Vec::new();
+    let mut add = |folder: String| {
+        if !folders.iter().any(|known| known.eq_ignore_ascii_case(&folder)) {
+            folders.push(folder);
+        }
+    };
+    // A built-in folder outside the review roots has nothing to exclude.
+    defaults.iter().filter_map(|folder| inside(folder)).for_each(&mut add);
+    let mut ignored = Vec::new();
+    for entry in listed {
+        match entry.as_str().and_then(|folder| inside(folder)) {
+            Some(folder) => add(folder),
+            None => ignored.push(entry.as_str().map_or_else(|| entry.to_string(), String::from)),
+        }
+    }
+    if !ignored.is_empty() {
+        problems.push(format!("Ignored change-log exclusions that are not absolute folders inside a review root: {}.", ignored.join(", ")));
+    }
+    (folders, (!problems.is_empty()).then(|| problems.join(" ")))
 }
 fn excluded(path: &str, exclusions: &[String]) -> bool {
     let path = path.to_lowercase();
@@ -1926,6 +2016,62 @@ mod tests {
             "missing"
         );
     }
+    #[test]
+    fn change_log_exclusions_drop_events_in_throwaway_folders_only() {
+        let (a, p, _v) = fixture();
+        let temp = p.join("Temp");
+        let beside = p.join("Temp2");
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir_all(&beside).unwrap();
+        a.set_change_log_exclusions(vec![temp.to_string_lossy().into()], None);
+        let rows = |a: &Audit| -> i64 {
+            a.connect().unwrap().query_row("SELECT count(*) FROM watch_changes", [], |r| r.get(0)).unwrap()
+        };
+        for path in [temp.clone(), temp.join("scratch.tmp"), temp.join("nested").join("cache.bin"),
+            p.join("TEMP").join("Upper.tmp")]
+        {
+            a.record_watch_change(&path.to_string_lossy(), "modified").unwrap();
+        }
+        assert_eq!(rows(&a), 0, "no change row inside the excluded folder");
+        assert_eq!(a.notifications(100, 0).unwrap()["total"], 0, "and no notification");
+        a.record_watch_change(&beside.join("kept.txt").to_string_lossy(), "modified").unwrap();
+        assert_eq!(rows(&a), 1, "a folder with a similar prefix is still recorded");
+        assert_eq!(a.notifications(100, 0).unwrap()["total"], 1);
+        let status = a.status().unwrap();
+        assert_eq!(status["changeLogExclusions"], json!([temp.to_string_lossy()]));
+        assert!(status["changeLogExclusionsProblem"].is_null());
+    }
+
+    #[test]
+    fn change_log_settings_default_to_built_in_folders_and_report_bad_entries() {
+        let (_a, p, v) = fixture();
+        let settings = p.parent().unwrap().join(CHANGE_LOG_SETTINGS);
+        let user_temp = p.join("UserTemp").to_string_lossy().to_string();
+        let defaults = vec![user_temp.clone(), r"Z:\Elsewhere\Temp".to_string()];
+
+        let (folders, problem) = change_log_exclusions_from(defaults.clone(), &settings, &v);
+        assert_eq!(folders, vec![user_temp.clone()], "no file: built-in folders inside the roots");
+        assert!(problem.is_none());
+
+        for malformed in [&b"{not json"[..], &br#"{"folder":["E:\\Temp"]}"#[..], &br#"["E:\\Temp"]"#[..]] {
+            fs::write(&settings, malformed).unwrap();
+            let (folders, problem) = change_log_exclusions_from(defaults.clone(), &settings, &v);
+            assert_eq!(folders, vec![user_temp.clone()], "a malformed file falls back to the built-in folders");
+            assert!(problem.unwrap().contains("is not valid"));
+        }
+
+        let caches = p.join("Caches").to_string_lossy().to_string();
+        let root = p.to_string_lossy().to_string();
+        fs::write(&settings, json!({"folders":[caches, r"Z:\Other", r"relative\dir", root, 7,
+            user_temp.to_uppercase()]}).to_string()).unwrap();
+        let (folders, problem) = change_log_exclusions_from(defaults, &settings, &v);
+        assert_eq!(folders, vec![user_temp, caches]);
+        let problem = problem.unwrap();
+        for ignored in [r"Z:\Other", r"relative\dir", root.as_str(), "7"] {
+            assert!(problem.contains(ignored), "{ignored} should be reported: {problem}");
+        }
+    }
+
     #[test]
     fn excluded_self_paths_and_watcher_changes_are_explicit() {
         let (a, p, v) = fixture();

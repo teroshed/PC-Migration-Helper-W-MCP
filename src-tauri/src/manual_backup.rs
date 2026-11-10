@@ -45,8 +45,11 @@ impl Monitoring {
 /// fingerprint comparison is that evidence.
 pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_at: &str) -> bool {
     (|| -> Result<bool, String> {
+        // Changes inside a folder excluded from the change log are not observed, so an
+        // assertion on such a path is never treated as covered by live monitoring.
         if s.watcher_fault.lock().map_err(error)?.is_some()
             || !s.monitoring.covers(path)
+            || s.audit.change_log_excluded(path)
             || s.index.changed_below(path, asserted_at)?
             || s.audit.changed_since(path, asserted_at)?
         {
