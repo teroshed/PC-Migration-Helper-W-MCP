@@ -349,3 +349,30 @@
   .review-layout .review-reopen-sidebar,
   .review-layout .review-restore-columns { border-inline: 1px solid ButtonText; }
 }
+
+/* ==========================================================================
+   Layout density fixes (UI audit 20261110)
+   Selectors repeat .app-shell.review-layout so they outrank the dense rules in
+   styles.css, which the bundler emits after this file. Block-axis spacing only
+   unless a comment says otherwise.
+   ========================================================================== */
+
+/* Problem 1: at short heights the browser heading is a one-row strip. Let it
+   grow with its content so the action buttons can never sit on top of the
+   path row, and trim the button spacing so all four fit on one row at 940px. */
+@media (max-height: 740px) {
+  .app-shell.review-layout .browser-heading {
+    height: auto;
+    min-height: 33px;
+    padding-inline: 8px;
+  }
+
+  .app-shell.review-layout .review-heading-actions {
+    min-width: 0;
+    gap: 4px;
+  }
+
+  .app-shell.review-layout .review-heading-actions > .assistance-trigger {
+    padding-inline: 7px;
+  }
+}
