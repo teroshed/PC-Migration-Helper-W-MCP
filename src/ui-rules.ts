@@ -16,3 +16,12 @@ export function noteEditState(input: { readOnly: boolean; selectedPath: string |
 export function isUndoShortcut(event: { ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean; repeat: boolean; key: string }): boolean {
   return event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && !event.repeat && event.key.toLowerCase() === 'z';
 }
+
+// Toast messages are either a confirmation (`success`, auto-dismissed) or something the
+// user must read (`notice`: did not happen, needs action, or failed; stays until dismissed).
+export type MessageKind = 'success' | 'notice';
+export const SUCCESS_TOAST_MS = 6000;
+// Delay before a toast dismisses itself, or null when it must not (notice, or hovered/focused).
+export function toastDismissDelay(kind: MessageKind, held: boolean): number | null {
+  return kind === 'success' && !held ? SUCCESS_TOAST_MS : null;
+}

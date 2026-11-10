@@ -56,7 +56,8 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { isUndoShortcut, noteEditState } from './ui-rules';
+import { isUndoShortcut, noteEditState, toastDismissDelay } from './ui-rules';
+import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
 const FOLLOW_PREFERENCE = 'migration-master.follow-ai';
@@ -165,7 +166,21 @@ export default function App() {
   const [savedPage, setSavedPage] = useState(0);
   const [knownSearch, setKnownSearch] = useState(false);
   const [knownResults, setKnownResults] = useState<string[] | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [message, setMessageText] = useState<string | null>(null);
+  const [messageMeta, setMessageMeta] = useState<{ kind: MessageKind; seq: number }>({ kind: 'success', seq: 0 });
+  const [toastHover, setToastHover] = useState(false);
+  const [toastFocus, setToastFocus] = useState(false);
+  function setMessage(text: string | null, kind: MessageKind = 'success'): void {
+    setMessageMeta(meta => ({ kind, seq: meta.seq + 1 }));
+    setMessageText(text);
+    if (text === null) { setToastHover(false); setToastFocus(false); }
+  }
+  useEffect(() => {
+    const delay = message === null ? null : toastDismissDelay(messageMeta.kind, toastHover || toastFocus);
+    if (delay === null) return;
+    const timer = setTimeout(() => setMessage(null), delay);
+    return () => clearTimeout(timer);
+  }, [message, messageMeta, toastHover, toastFocus]);
   const [markFeedback, setMarkFeedback] = useState<ReadonlyMap<string, TrackedMark>>(() => new Map());
   const [markAnnouncement, setMarkAnnouncement] = useState('');
   const marksInFlight = useRef(new Set<string>());
@@ -397,7 +412,7 @@ export default function App() {
     } catch {
       if (followPending.current === item) {
         followPending.current = null;
-        if (mounted.current && followEnabled.current) setMessage(`AI activity could not reveal ${baseName(item.path)}.`);
+        if (mounted.current && followEnabled.current) setMessage(`AI activity could not reveal ${baseName(item.path)}.`, 'notice');
       }
     } finally { followPlanning.current = false; }
   }
@@ -664,7 +679,7 @@ export default function App() {
     selectionSets.current = next;
     setSelections(next);
     try { localStorage.setItem(SELECTION_PREFERENCE, JSON.stringify(Object.fromEntries(next))); }
-    catch { setMessage('Selection updated for this session. Restoring it after restart is unavailable.'); }
+    catch { setMessage('Selection updated for this session. Restoring it after restart is unavailable.', 'notice'); }
   }
   function assertSelectionEditable(): void {
     if (readOnly || closeSession.current?.snapshot().phase !== 'idle') throw new Error('Group selection is unavailable while the review is read-only.');
@@ -935,7 +950,7 @@ export default function App() {
       if (!valid()) return;
       const target = first ?? fallback;
       if (!target) {
-        setMessage('No entries need attention. This folder has no available rows.');
+        setMessage('No entries need attention. This folder has no available rows.', 'notice');
         return;
       }
       await queue.current?.flush();
@@ -946,7 +961,7 @@ export default function App() {
         throw new Error('The review plan returned a different path.');
       }
       if (typeof response.revision === 'number' && response.revision !== queue.current?.revision) {
-        setMessage('The review changed while locating this row. Press Down again.');
+        setMessage('The review changed while locating this row. Press Down again.', 'notice');
         return;
       }
       const displayed = viewRef.current;
@@ -964,7 +979,7 @@ export default function App() {
       const targetDepth = reviewPathKey(next.path) === reviewPathKey(folder) ? 0
         : next.previewColumns.findIndex(column => reviewPathKey(column.path) === reviewPathKey(folder)) + 1;
       keyboard.requestFocus({ depth: targetDepth, folder, target: 'row', path: target.path });
-      if (!first) setMessage('No entries need attention. Focused the first available row.');
+      if (!first) setMessage('No entries need attention. Focused the first available row.', 'notice');
     } catch (cause) {
       if (valid() && !isStaleRead(cause)) report(cause);
     }
@@ -1169,7 +1184,7 @@ export default function App() {
         report(cause);
         setMessage(session.snapshot().phase === 'waiting'
           ? 'The window stays open while Exit awaits a safe checkpoint. Retry Exit or explicitly cancel it.'
-          : 'The window stays open because closing could not finish. Pending edits remain here.');
+          : 'The window stays open because closing could not finish. Pending edits remain here.', 'notice');
       });
     };
     void getCurrentWindow().onCloseRequested(event => { event.preventDefault(); request(); })
@@ -1242,7 +1257,7 @@ export default function App() {
     if (!view) return;
     try {
       const response = await invoke<unknown>('next_attention', { path: view.path, after: view.selectedPath });
-      if (response === null) { setMessage('No other known item needs attention. Inventory more folders to extend coverage.'); return; }
+      if (response === null) { setMessage('No other known item needs attention. Inventory more folders to extend coverage.', 'notice'); return; }
       const next = record(response);
       if (typeof next.path !== 'string') throw new Error('Invalid next-folder response.');
       const selection = typeof next.selectedPath === 'string' ? next.selectedPath : null;
@@ -1264,7 +1279,7 @@ export default function App() {
     }
   }
   async function searchKnown(throwFailure = false): Promise<void> {
-    if (!view?.search.trim()) { const problem = 'Type a folder name in Search, then search known folders.'; setMessage(problem); if (throwFailure) throw new Error(problem); return; }
+    if (!view?.search.trim()) { const problem = 'Type a folder name in Search, then search known folders.'; setMessage(problem, 'notice'); if (throwFailure) throw new Error(problem); return; }
     const searchView = viewRef.current;
     try {
       const response = await invoke<unknown>('search_dirs', { search: view.search });
@@ -1852,7 +1867,7 @@ export default function App() {
           }
         });
       }}/>}
-    {message && <div className="toast" role="status"><CheckCircle2 size={16}/><span>{message}</span><button onClick={() => setMessage(null)} aria-label="Dismiss status"><X size={14}/></button></div>}
+    {message && <div className={messageMeta.kind === 'notice' ? 'toast notice' : 'toast'} role="status" onMouseEnter={() => setToastHover(true)} onMouseLeave={() => setToastHover(false)} onFocus={() => setToastFocus(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setToastFocus(false); }}>{messageMeta.kind === 'notice' ? <Info size={16}/> : <CheckCircle2 size={16}/>}<span>{message}</span><button onClick={() => setMessage(null)} aria-label="Dismiss status"><X size={14}/></button></div>}
     <span className="mark-save-announcement" role="status" aria-atomic="true">{markAnnouncement}</span>
     {showMcp && <Modal title="Local MCP gateway" compact onClose={() => setShowMcp(false)}><div className={`mcp-state-line mcp-${gateway.state}`}><Link2 size={19}/><strong>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'Gateway needs attention' : 'Gateway unavailable'}</strong></div><p className="modal-intro">Keep the native app open while using an MCP client. This indicator shows the local gateway’s readiness.</p>{gateway.problem && <div className="context-box warning"><TriangleAlert size={16}/><p>{gateway.problem}</p></div>}{gateway.endpoint && <label className="gateway-endpoint">Local endpoint<input aria-label="Local MCP gateway endpoint" readOnly value={gateway.endpoint}/></label>}<p className="modal-intro gateway-instructions">Register the included local stdio server with your MCP client. The bridge shares the app’s saved decisions and revision checks. Agent proposals remain separate from decisions; accepted edits retain their provenance.</p><details className="gateway-diagnostics" open={gatewayDetailsOpen} onToggle={event => setGatewayDetailsOpen(event.currentTarget.open)}><summary>Session details</summary>{gateway.startedAt && <p>Gateway started: {new Date(gateway.startedAt).toLocaleString()}</p>}{gateway.instanceId && <p>Instance: {gateway.instanceId}</p>}<p>Authentication credentials are never displayed here.</p></details></Modal>}
     {showConflict && <Modal title="Saved-state conflict" onClose={closeConflictReview}><p className="modal-intro">Another reviewer saved a newer version while your edit was pending. The newer file was not overwritten. Your pending requests below remain in this window and will not be replayed automatically. Compare both versions, then explicitly choose whether to apply your pending edits to the displayed revision.</p><div className="context-box warning"><TriangleAlert size={17}/><p>Keep this window open while resolving the conflict. Pending edits are still held in memory. You can select and copy this text to preserve a separate record before any manual recovery.</p></div><p className="conflict-revisions">This window last acknowledged revision {queue.current?.revision ?? document.revision}.{externalDocument ? ` The newer saved version is revision ${externalDocument.revision}.` : ' The latest saved revision will be read on the next status check.'}</p><label className="conflict-draft-label">Retained pending requests<textarea aria-label="Retained pending requests" readOnly value={JSON.stringify(queue.current?.retainedOperations ?? [], null, 2)}/></label>{externalDocument && <div className="conflict-saved-summary"><h3>Newer saved decisions for pending paths</h3>{Array.from(new Set((queue.current?.retainedOperations ?? []).flatMap(operation => 'path' in operation ? [operation.path] : []))).map(path => { const decision = Object.values(externalDocument.decisions).find(decision => resolveDecisionPath(decision, boot.volumes).path?.toLowerCase() === path.toLowerCase()); return <article key={path}><strong>{path}</strong><p>{decision ? LABELS[decision.status] : 'No explicit saved decision'}</p>{decision?.notes && <p>{decision.notes}</p>}</article>; })}</div>}{externalDocument && (queue.current?.retainedOperations ?? []).some(operation => operation.type === 'view') && <div className="conflict-saved-summary"><h3>Saved review position in this revision</h3><p>{externalDocument.view.path}</p><p>Selection: {externalDocument.view.selectedPath ?? 'folder itself'} · filter: {externalDocument.view.filter} · search: {externalDocument.view.search || '(empty)'}</p></div>}{externalDocument && (queue.current?.retainedOperations ?? []).some(operation => operation.type === 'undo') && <ReviewedUndoTarget document={externalDocument}/>}<div className="conflict-recovery-actions"><button disabled={conflictLoading || !queue.current?.state.error} onClick={() => void loadConflictComparison()}><RefreshCw size={14}/>{conflictLoading ? 'Reading saved version…' : 'Refresh comparison'}</button><button className="primary" disabled={conflictLoading || !externalDocument || !queue.current?.state.error || (externalDocument?.revision ?? 0) < (queue.current?.revision ?? 0)} onClick={() => { void applyReviewedPending().catch(() => {}); }}>Apply my pending edits{(queue.current?.retainedOperations ?? []).some(operation => operation.type === 'undo') ? ' + reviewed Undo' : ''} to revision {externalDocument?.revision ?? '…'}</button></div>{conflictProblem && <div className="context-box warning" role="alert"><TriangleAlert size={17}/><p>{conflictProblem}</p></div>}<p className="modal-intro conflict-footnote">Applying uses the displayed revision and the original request identifiers. Unrelated saved fields stay intact. For fields changed in both versions, this action deliberately chooses your pending edit. If the saved file changes again, the revision check stops the edit for another review.</p><p className="modal-intro">No pending request is discarded and no revision fence is bypassed by closing this panel.</p></Modal>}
