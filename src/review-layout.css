@@ -546,3 +546,21 @@
     scrollbar-width: thin;
   }
 }
+
+/* Problem 6: in narrow columns the status badge kept its full text width while
+   its box was capped at the cell width, so the text spilled out under the
+   row's action buttons. Let the label shrink and end in an ellipsis instead.
+   The badge element itself carries no title for plain statuses (see report). */
+.app-shell.review-layout .column-entry-list .status-badge {
+  min-width: 0;
+}
+
+.app-shell.review-layout .column-entry-list .status-badge > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-shell.review-layout .column-entry-list .status-badge > .mixed-tag {
+  flex: none;
+}
