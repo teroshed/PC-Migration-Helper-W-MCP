@@ -15,7 +15,7 @@ import { ResizeGrip } from './ReviewLayout';
 import { allocatedLabel, auditDescription, AuditProgress } from './Audit';
 import { isRestoredScroll, restoreReviewScroll, reviewActivityLabel, reviewPathKey, showReviewRow } from './ReviewActivity';
 import type { ActivityRow, ReviewActivitySnapshot } from './ReviewActivity';
-import { knownResultsFooter, plural } from './ui-rules';
+import { clampedPage, knownResultsFooter, plural } from './ui-rules';
 
 const AUTO_COLUMN_MAX = 520;
 let nameMeasure: CanvasRenderingContext2D | null | undefined;
@@ -293,7 +293,11 @@ export function PreviewFolderColumn(props: PreviewFolderProps) {
     const query = { path: props.column.path, search: '', filter: 'all', page: props.column.page };
     const force = forceRefresh.current;
     const cached = !force ? props.cache.peekListing(query) : undefined;
-    if (cached) { loadedContext.current = contextKey; setListing(cached); setLoading(false); setError(null); return; }
+    const clampStalePage = (result: Listing): void => {
+      const target = clampedPage(props.column.page, result.entries.length, result.total);
+      if (target !== null) props.onChange({ page: target, scrollTop: 0 });
+    };
+    if (cached) { loadedContext.current = contextKey; setListing(cached); setLoading(false); setError(null); clampStalePage(cached); return; }
     const recent = !force ? props.cache.peekRecentListing(query) : undefined;
     if (recent) { setListing(recent); setLoading(false); setError(null); }
     else if (foreground) { setLoading(true); setError(null); }
@@ -302,6 +306,7 @@ export function PreviewFolderColumn(props: PreviewFolderProps) {
     void props.cache.listing(query, force).then(result => {
       if (!active) return;
       loadedContext.current = contextKey; setListing(result); setLoading(false); setError(null);
+      clampStalePage(result);
     }).catch(cause => { if (active) { if (!isStaleRead(cause)) { if (foreground) setListing(null); setError(String(cause)); } setLoading(false); } }).finally(() => props.onReadPendingChange(-1));
     return () => { active = false; };
   }, [props.column.path, props.column.page, props.refreshToken, refresh]);

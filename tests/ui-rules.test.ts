@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, clampedPage, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -67,4 +67,22 @@ test('plural picks the singular form only for exactly one', () => {
   assert.equal(plural(0, 'entry', 'entries'), 'entries');
   assert.equal(plural(2, 'entry', 'entries'), 'entries');
   assert.equal(plural(1001, 'issue', 'issues'), 'issues');
+});
+
+test('an empty page past the end of a non-empty result set clamps to the last page', () => {
+  assert.equal(clampedPage(1, 0, 100), 0);
+  assert.equal(clampedPage(1, 0, 101), null);
+  assert.equal(clampedPage(5, 0, 101), 1);
+  assert.equal(clampedPage(2, 0, 1), 0);
+  assert.equal(clampedPage(2, 0, 200), 1);
+});
+
+test('page clamping never fires for real pages, empty results or page zero, and cannot loop', () => {
+  assert.equal(clampedPage(2, 40, 240), null);
+  assert.equal(clampedPage(3, 0, 0), null);
+  assert.equal(clampedPage(0, 0, 0), null);
+  assert.equal(clampedPage(0, 0, 50), null);
+  let page = 9;
+  for (let step = 0; step < 3; step++) { const next = clampedPage(page, 0, 250); if (next === null) break; assert.ok(next < page); page = next; }
+  assert.equal(clampedPage(page, 0, 250), null);
 });

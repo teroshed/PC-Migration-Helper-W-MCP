@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
+import { clampedPage, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
 import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
@@ -1121,8 +1121,13 @@ export default function App() {
     const force = refreshRequested.current;
     refreshRequested.current = false;
     const query = { path, search: view.search, filter: view.filter, page: view.page };
+    const clampStalePage = (result: Listing): void => {
+      const latest = viewRef.current;
+      const target = clampedPage(view.page, result.entries.length, result.total);
+      if (target !== null && latest && latest.path === path && latest.search === view.search && latest.filter === view.filter && latest.page === view.page) updateView({ page: target, scrollTop: 0 }, true);
+    };
     const cached = !force ? folderReads.peekListing(query) : undefined;
-    if (cached) { loadedListingContext.current = contextKey; setListing(cached); setLoading(false); return; }
+    if (cached) { loadedListingContext.current = contextKey; setListing(cached); setLoading(false); clampStalePage(cached); return; }
     const recent = !force ? folderReads.peekRecentListing(query) : undefined;
     if (recent) { setListing(recent); setLoading(false); }
     else if (foreground) setLoading(true);
@@ -1133,6 +1138,7 @@ export default function App() {
         loadedListingContext.current = contextKey;
         setListing(result);
         setLoading(false);
+        clampStalePage(result);
       }).catch(cause => {
         if (!active) return;
         if (isStaleRead(cause)) { setLoading(false); return; }

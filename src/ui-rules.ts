@@ -45,3 +45,13 @@ export function knownResultsFooter(count: number | null): string {
 export function plural(count: number, one: string, many: string): string {
   return count === 1 ? one : many;
 }
+
+// Listings are paged 100 entries at a time (the pager in FolderColumns uses the same size).
+export const LISTING_PAGE_SIZE = 100;
+// A listing that came back empty although matching entries exist means the requested page is past
+// the end (the result set shrank). Returns the last valid page to move to, or null to stay put.
+export function clampedPage(requestedPage: number, entryCount: number, total: number, pageSize = LISTING_PAGE_SIZE): number | null {
+  if (entryCount > 0 || !(total > 0) || !(requestedPage > 0)) return null;
+  const lastPage = Math.ceil(total / pageSize) - 1;
+  return requestedPage > lastPage ? lastPage : null;
+}
