@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MutationQueue, parseDocument, parentPath, normalizeReviewPath, parseEffective, parseGateway, previewBranch, closePreviewBranch } from '../src/model.ts';
+import { MutationQueue, parseDocument, baseName, parentPath, normalizeReviewPath, parseEffective, parseGateway, previewBranch, closePreviewBranch } from '../src/model.ts';
 import type { Document, Operation } from '../src/model.ts';
 import { changeSelection, latestUndoEvent, loadSelection, reportSelectionTarget, replaceSelection,
   resolvedSelection, rootForSelection, savedGroup, selectedFoldersWithDescendants, selectedFor,
@@ -321,6 +321,20 @@ test('invalid navigation cannot poison the native save queue or escape the fixtu
   assert.throws(() => normalizeReviewPath('E:\\work-neighbor', ['E:\\work']), /outside/);
   assert.throws(() => normalizeReviewPath('E:\\work\\..\\other', ['E:\\work']), /absolute/);
   assert.throws(() => normalizeReviewPath('relative\\folder', ['C:\\', 'E:\\']), /absolute/);
+});
+test('repeated path separators collapse to one so duplicate spellings cannot diverge', () => {
+  const roots = ['E:\\'];
+  assert.equal(normalizeReviewPath('E:\\Work\\\\Child', roots), 'E:\\Work\\Child');
+  assert.equal(normalizeReviewPath('E:/Work//Child', roots), 'E:\\Work\\Child');
+  assert.equal(normalizeReviewPath('E:\\\\Work///Child\\\\', roots), 'E:\\Work\\Child');
+  assert.equal(normalizeReviewPath('E:\\\\', roots), 'E:\\');
+  assert.throws(() => normalizeReviewPath('E:\\Work\\\\..\\Child', roots), /absolute/);
+  assert.throws(() => normalizeReviewPath('E:\\Work\\\\Child.', roots), /absolute/);
+  assert.throws(() => normalizeReviewPath('\\\\server\\share', roots), /absolute/);
+  assert.equal(parentPath('E:\\Work\\\\Child'), 'E:\\Work');
+  assert.equal(parentPath('E:\\\\Work'), 'E:\\');
+  assert.equal(baseName('E:\\Work\\\\Child'), 'Child');
+  assert.equal(baseName('E:\\Work\\\\'), 'Work');
 });
 test('idle queue adopts only a newer external document and uses its revision for the next edit', async () => {
   const seen: number[] = [];

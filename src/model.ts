@@ -394,8 +394,9 @@ export class MutationQueue {
   }
 }
 
+function collapseSeparators(path: string): string { return /^[A-Za-z]:\\/.test(path) ? `${path.slice(0, 2)}${path.slice(2).replace(/\\{2,}/g, '\\')}` : path; }
 export function parentPath(path: string): string | null {
-  const normalized = path.replaceAll('/', '\\').replace(/\\+$/, '');
+  const normalized = collapseSeparators(path.replaceAll('/', '\\')).replace(/\\+$/, '');
   if (/^[A-Za-z]:$/.test(normalized)) return null;
   const index = normalized.lastIndexOf('\\');
   if (index < 2) return null;
@@ -403,7 +404,7 @@ export function parentPath(path: string): string | null {
 }
 export function baseName(path: string): string { return path.replace(/\\+$/, '').split('\\').at(-1) || path; }
 export function normalizeReviewPath(path: string, roots: readonly string[]): string {
-  let normalized = path.replaceAll('/', '\\');
+  let normalized = collapseSeparators(path.replaceAll('/', '\\'));
   if (!/^[a-z]:\\/i.test(normalized) || normalized.slice(2).includes(':') || normalized.split('\\').some(part => part === '.' || part === '..' || part.endsWith(' ') || part.endsWith('.'))) throw new Error('Enter an absolute path inside the review drives. Relative segments, alternate streams and ambiguous paths are not supported.');
   if (normalized.length > 3) normalized = normalized.replace(/\\+$/, '');
   const lower = normalized.toLowerCase();
