@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { noteEditState } from './ui-rules';
+import { isUndoShortcut, noteEditState } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
 const FOLLOW_PREFERENCE = 'migration-master.follow-ai';
@@ -1493,7 +1493,7 @@ export default function App() {
       if (event.defaultPrevented || rowMenuRef.current || window.document.querySelector('dialog[open], .review-filter-options')) return;
       const target = event.target;
       if (target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
-      if (event.ctrlKey && event.key.toLowerCase() === 'z') { event.preventDefault(); if (!readOnly) void undo(); }
+      if (isUndoShortcut(event)) { event.preventDefault(); if (!readOnly) void undo(); }
       else if (event.altKey && event.key === 'ArrowUp' && view) {
         event.preventDefault();
         backFolder();

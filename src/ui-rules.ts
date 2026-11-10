@@ -11,3 +11,8 @@ export function noteEditState(input: { readOnly: boolean; selectedPath: string |
   if (input.detailsLoading) return { editable: false, reason: null };
   return { editable: false, reason: 'Note unavailable: details could not be read. Retry by reselecting the item.' };
 }
+
+// Undo is plain Ctrl+Z only: not Ctrl+Shift+Z (redo), not Alt/Meta combinations, not held-key repeat.
+export function isUndoShortcut(event: { ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean; repeat: boolean; key: string }): boolean {
+  return event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && !event.repeat && event.key.toLowerCase() === 'z';
+}

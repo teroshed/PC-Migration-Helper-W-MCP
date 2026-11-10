@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { noteEditState } from '../src/ui-rules.ts';
+import { isUndoShortcut, noteEditState } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -23,4 +23,15 @@ test('read-only mode and no selection never allow note edits', () => {
   assert.equal(noteEditState({ ...base, readOnly: true, hasDraft: true }).editable, false);
   assert.equal(noteEditState({ ...base, selectedPath: null, detailsPath: null }).editable, false);
   assert.equal(noteEditState({ ...base, selectedPath: null, detailsPath: null }).reason, null);
+});
+
+const ctrlZ = { ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, repeat: false, key: 'z' };
+test('undo fires for Ctrl+Z only, not redo chords, Alt combos or key repeat', () => {
+  assert.equal(isUndoShortcut(ctrlZ), true);
+  assert.equal(isUndoShortcut({ ...ctrlZ, key: 'Z' }), true);
+  assert.equal(isUndoShortcut({ ...ctrlZ, shiftKey: true, key: 'Z' }), false);
+  assert.equal(isUndoShortcut({ ...ctrlZ, altKey: true }), false);
+  assert.equal(isUndoShortcut({ ...ctrlZ, repeat: true }), false);
+  assert.equal(isUndoShortcut({ ...ctrlZ, ctrlKey: false }), false);
+  assert.equal(isUndoShortcut({ ...ctrlZ, key: 'y' }), false);
 });
