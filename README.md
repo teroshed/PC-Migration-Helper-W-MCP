@@ -109,6 +109,8 @@ Register the bundled stdio server with your MCP client and leave the native app 
 
 Agent suggestions are stored separately. User-directed changes retain their provenance and use the current app session and journal revision. The bridge also exposes grouped marking, mirror evidence, guarded copying, recovery, window controls and retained draft inspection. Discover tools from the matching build. Copying requires explicit confirmation and current queue/volume fences; an exact retry returns its receipt without starting another job. See [MCP setup and tool usage](docs/MCP.md) and the [desktop/HTTP/MCP action map](docs/ACTION-PARITY.md).
 
+An agent cannot, on its own say-so, mark anything **To be ERASED**, **Already on F:** or **Confirmed Manual Backup**, confirm a manual mirror, start or resume copying, turn **Auto-copy** on, or recover the journal. Such a request saves nothing at first. The header shows **AI request waiting**, and a dialog describes exactly what would happen in the app's own words, with the agent's stated reason quoted. Only your click on **Allow once** in this window lets the agent repeat that same request, one time. **Deny**, Escape or ten minutes without an answer leave everything unchanged. Changes an agent makes through the window, such as an EZ review answer, are recorded as the agent's, so your Undo does not revert them.
+
 ## Data and coverage
 
 The app data directory holds the review journal, recovery copy, inventory, audit, copy receipts and private gateway descriptor. Include the journal and independent copy effect history in your backup plan. To use another writable location, launch the executable with `--data-dir` and an absolute directory path, then point the MCP server at that directory’s descriptor.

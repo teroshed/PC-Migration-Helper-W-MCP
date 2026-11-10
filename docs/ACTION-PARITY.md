@@ -82,6 +82,15 @@ a reason. A caller's `user_instruction` assertion is not independent proof of a
 physical human gesture. Suggestions remain separate. UI and API entry points
 retain their normal path, volume, instance, revision and operation-ID checks.
 
+Some agent requests also need the user's click in the window, which no API can
+give: saving or restoring an erase mark or a backup assertion (on-external,
+manual-confirmed), confirming a mirror, starting or resuming a copy, turning
+Auto-copy on, and journal recovery. These have no MCP/HTTP shortcut by design.
+The first request returns `approvalRequired` and changes nothing; after **Allow
+once** the identical request (with `approvalId`) runs once. The desktop's own
+controls for the same actions are unchanged. See
+[the user's click for sensitive requests](MCP.md#the-users-click-for-sensitive-requests).
+
 Copy start/resume additionally revalidate physical source and destination
 identities. Prepared copy requests bind the queue, configured source volumes and
 destination. Durable intent and an accepted receipt are saved before the worker
