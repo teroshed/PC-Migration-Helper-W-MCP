@@ -596,19 +596,29 @@ fn check_streams(path: &Path, supported: bool) -> Result<(), Gap> {
             "Could not check named streams: {error}"
         )));
     }
-    let length = data
-        .cStreamName
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(data.cStreamName.len());
-    let default = data.cStreamName[..length]
-        .iter()
-        .copied()
-        .eq("::$DATA".encode_utf16());
-    let next =
-        unsafe { FindNextStreamW(handle, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) };
-    let ended =
-        next == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_HANDLE_EOF as i32);
+    // Besides the unnamed stream, only the Zone.Identifier ("from the
+    // internet") label is accepted; it is not compared. Anything else is a gap.
+    let (mut default, mut zone) = (false, false);
+    let ended = loop {
+        let length = data
+            .cStreamName
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(data.cStreamName.len());
+        let name = String::from_utf16(&data.cStreamName[..length]).unwrap_or_default();
+        if name == "::$DATA" && !default {
+            default = true;
+        } else if name.eq_ignore_ascii_case(":Zone.Identifier:$DATA") && !zone {
+            zone = true;
+        } else {
+            break false;
+        }
+        let next =
+            unsafe { FindNextStreamW(handle, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) };
+        if next == 0 {
+            break io::Error::last_os_error().raw_os_error() == Some(ERROR_HANDLE_EOF as i32);
+        }
+    };
     unsafe { FindClose(handle) };
     if default && ended {
         Ok(())

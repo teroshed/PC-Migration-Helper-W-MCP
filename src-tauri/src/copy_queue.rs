@@ -37,7 +37,7 @@ const APP_SKIP_PLAN: &str = "App artifacts are outside the copy scope";
 const APP_SKIP_COPY: &str = "This entry is excluded from migration copying.";
 const BUFFER_BYTES: usize = 1024 * 1024;
 const PAUSED: &str = "Copy paused";
-const SCOPE: &str = "Copies eligible regular files and empty folders. Each new file's unnamed data stream is checked with SHA-256. Files with additional streams, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
+const SCOPE: &str = "Copies eligible regular files and empty folders. Each new file's unnamed data stream is checked with SHA-256. A downloaded file's Zone.Identifier (\"from the internet\") label stream is not copied; each file copied without it is counted in zoneLabelsLeftBehind. Files with any other additional stream, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +62,9 @@ struct Progress {
     skipped: u64,
     failed: u64,
     skipped_by_policy: u64,
+    // Files published in this pass whose source carried only the extra
+    // Zone.Identifier ("from the internet") stream, which is not copied.
+    zone_labels_left_behind: u64,
     bytes_copied: u64,
     current_path: Option<String>,
     problem: Option<String>,
@@ -434,7 +437,7 @@ impl CopyQueue {
         let (checked, source_guards) = guard_source(&source, volume)?;
         let input = open_read(&checked).map_err(error)?;
         let metadata = regular_file(&input)?;
-        no_named_streams(&input)?;
+        check_named_streams(&input)?;
         let source_stamp = stamp(&input, &metadata).ok_or("Could not establish the source identity")?;
         let original = Path::new(&original_relative);
         let parent = original.parent().ok_or("Missing relative parent")?;
@@ -447,7 +450,7 @@ impl CopyQueue {
         let existing = open_read(&target_dir.join(original_name))
             .map_err(|e| format!("The original destination file cannot be reviewed: {e}"))?;
         let existing_meta = regular_file(&existing)?;
-        no_named_streams(&existing)?;
+        check_named_streams(&existing)?;
         if same_file(&input, &existing) {
             return Err("Source and destination resolve to the same file.".into());
         }
@@ -917,7 +920,7 @@ impl CopyQueue {
         let mut source = open_read(&source_path).map_err(error)?;
         let before = regular_file(&source)?;
         let source_stamp = stamp(&source, &before);
-        no_named_streams(&source)?;
+        let zone_label = check_named_streams(&source)?;
         let relative = Path::new(&job.relative);
         let parent = relative
             .parent()
@@ -936,7 +939,7 @@ impl CopyQueue {
                 drop(strict_parent);
                 drop(gate);
                 let existing_before = regular_file(&existing).map_err(destination_failure)?;
-                no_named_streams(&existing)?;
+                check_named_streams(&existing)?;
                 if same_file(&source, &existing) {
                     return Err("Source and destination resolve to the same file".into());
                 }
@@ -1014,6 +1017,11 @@ impl CopyQueue {
             let _gate = self.destination_gate.lock().map_err(error)?;
             self.check_cancel()?;
             staged.publish(&target)?;
+        }
+        if zone_label {
+            if let Ok(mut progress) = self.progress.lock() {
+                progress.zone_labels_left_behind += 1;
+            }
         }
         let target_stamp = staged
             .file
@@ -1573,8 +1581,11 @@ fn check_stable(
     Ok(())
 }
 
-fn no_named_streams(file: &File) -> Result<(), String> {
-    // The DWORD-aligned buffer need only hold the ordinary unnamed entry.
+/// Accepts the unnamed stream plus, at most, the `Zone.Identifier` label that
+/// Windows attaches to downloads. Returns whether that label is present. The
+/// label is never read or copied; any other named stream is refused.
+fn check_named_streams(file: &File) -> Result<bool, String> {
+    // The DWORD-aligned buffer holds the unnamed entry and the label entry.
     // A larger stream list fails safely instead of silently dropping data.
     let mut buffer = [0u64; 128];
     let ok = unsafe {
@@ -1589,21 +1600,46 @@ fn no_named_streams(file: &File) -> Result<(), String> {
         let problem = std::io::Error::last_os_error();
         if matches!(problem.raw_os_error(), Some(1 | 50)) {
             // The filesystem reports that it does not support stream enumeration.
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!(
             "Could not establish file stream coverage: {problem}"
         ));
     }
-    let next = buffer[0] as u32;
-    let name_bytes = (buffer[0] >> 32) as usize;
-    let name = "::$DATA".encode_utf16().collect::<Vec<_>>();
-    let words =
-        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u16>().add(12), name.len()) };
-    if next != 0 || name_bytes != name.len() * 2 || words != name {
-        return Err("Additional file data streams require separate migration review".into());
+    const REFUSED: &str = "Additional file data streams require separate migration review";
+    // FILE_STREAM_INFO: NextEntryOffset, StreamNameLength (bytes), two 8-byte
+    // sizes, then the name in UTF-16 at byte 24 of each entry.
+    let words = unsafe {
+        std::slice::from_raw_parts(buffer.as_ptr().cast::<u16>(), std::mem::size_of_val(&buffer) / 2)
+    };
+    let (mut unnamed, mut zone, mut offset) = (false, false, 0usize);
+    loop {
+        if offset % 8 != 0 || offset / 2 + 12 > words.len() {
+            return Err(REFUSED.into());
+        }
+        let next = buffer[offset / 8] as u32 as usize;
+        let name_bytes = (buffer[offset / 8] >> 32) as usize;
+        let start = offset / 2 + 12;
+        let Some(name) = words.get(start..start + name_bytes / 2).filter(|_| name_bytes % 2 == 0) else {
+            return Err(REFUSED.into());
+        };
+        let name = String::from_utf16(name).map_err(|_| REFUSED.to_owned())?;
+        if name == "::$DATA" && !unnamed {
+            unnamed = true;
+        } else if name.eq_ignore_ascii_case(":Zone.Identifier:$DATA") && !zone {
+            zone = true;
+        } else {
+            return Err(REFUSED.into());
+        }
+        if next == 0 {
+            break;
+        }
+        offset += next;
     }
-    Ok(())
+    if !unnamed {
+        return Err(REFUSED.into());
+    }
+    Ok(zone)
 }
 
 struct Job {
@@ -2161,6 +2197,97 @@ mod tests {
         assert_not_checked(&status, &state);
         assert_eq!(status["copied"], 0, "{status}");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_carrying_only_the_mark_of_the_web_is_copied() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Downloads");
+        fs::create_dir_all(&source).unwrap();
+        let file = source.join("installer.bin");
+        fs::write(&file, b"downloaded bytes").unwrap();
+        // The stream every browser download gets on NTFS.
+        fs::write(format!("{}:Zone.Identifier", file.display()), b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["failed"], 0, "{status}");
+        assert_eq!(status["phase"], "complete", "{status}");
+        assert_eq!(fs::read(root.join(r"destination\Downloads\installer.bin")).unwrap(), b"downloaded bytes");
+    }
+
+    fn stream(file: &Path, name: &str) -> PathBuf {
+        PathBuf::from(format!("{}:{name}", file.display()))
+    }
+
+    fn stream_missing(file: &Path, name: &str) -> bool {
+        fs::metadata(stream(file, name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    #[test]
+    fn the_zone_label_is_left_behind_counted_and_a_second_pass_finds_the_copy_present() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Downloads");
+        fs::create_dir_all(&source).unwrap();
+        let file = source.join("setup.exe");
+        fs::write(&file, b"installer bytes").unwrap();
+        fs::write(stream(&file, "ZONE.IDENTIFIER"), b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        fs::write(source.join("plain.txt"), b"plain").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["phase"], "complete", "{status}");
+        assert_eq!((status["copied"].as_u64(), status["zoneLabelsLeftBehind"].as_u64()), (Some(2), Some(1)), "{status}");
+        assert_eq!(status["skippedByPolicy"], 0, "{status}");
+        assert!(status["issues"].as_array().unwrap().is_empty(), "{status}");
+        assert!(status["scopeNotes"].as_str().unwrap().contains("Zone.Identifier"));
+        let copy = root.join(r"destination\Downloads\setup.exe");
+        assert_eq!(fs::read(&copy).unwrap(), b"installer bytes");
+        assert!(stream_missing(&copy, "Zone.Identifier"), "the label must not be copied");
+        // The source keeps its label.
+        assert_eq!(fs::read(stream(&file, "Zone.Identifier")).unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "all", None).unwrap();
+        let again = wait(&queue);
+        assert_eq!(again["phase"], "complete", "{again}");
+        assert_eq!((again["copied"].as_u64(), again["skipped"].as_u64()), (Some(0), Some(2)), "{again}");
+        assert_eq!(again["zoneLabelsLeftBehind"], 0, "{again}");
+
+        // A destination copy that carries its own label is still "already present".
+        fs::write(stream(&copy, "Zone.Identifier"), b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let labelled = wait(&queue);
+        assert_eq!(labelled["phase"], "complete", "{labelled}");
+        assert_eq!((labelled["failed"].as_u64(), labelled["skipped"].as_u64()), (Some(0), Some(2)), "{labelled}");
+        assert_eq!(fs::read(&copy).unwrap(), b"installer bytes");
+    }
+
+    #[test]
+    fn any_other_named_stream_is_still_refused_with_or_without_the_zone_label() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Streams");
+        fs::create_dir_all(&source).unwrap();
+        let both = source.join("both.bin");
+        fs::write(&both, b"both").unwrap();
+        fs::write(stream(&both, "Zone.Identifier"), b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        fs::write(stream(&both, "SmartScreen"), b"anaheim").unwrap();
+        let other = source.join("other.bin");
+        fs::write(&other, b"other").unwrap();
+        fs::write(stream(&other, "Notes"), b"extra data").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["phase"], "partial", "{status}");
+        assert_eq!((status["failed"].as_u64(), status["copied"].as_u64()), (Some(2), Some(0)), "{status}");
+        assert_eq!(status["zoneLabelsLeftBehind"], 0, "{status}");
+        for issue in status["issues"].as_array().unwrap() {
+            assert!(issue["message"].as_str().unwrap().contains("Additional file data streams"), "{status}");
+        }
+        assert!(!root.join(r"destination\Streams\both.bin").exists());
+        assert!(!root.join(r"destination\Streams\other.bin").exists());
     }
 
     #[test]

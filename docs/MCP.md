@@ -214,7 +214,8 @@ instead of launching another comparison.
 `get_mirror_comparison` separates saved intent, progress, observed outcome,
 and historical or monitored evidence. `read_mirror_evidence` returns bounded
 pages from the digest-checked manifest. Missing or unsupported entries stay
-visible. Checksums cover supported unnamed streams. Mirror reads do not
+visible. Checksums cover supported unnamed streams; a `Zone.Identifier` label
+stream is ignored and any other named stream is unsupported. Mirror reads do not
 hydrate links or offline data, and they do not verify ACLs, application
 consistency or restores. Keep the app evidence directory outside both scopes.
 

@@ -263,6 +263,45 @@ fn inaccessible_peers_and_named_streams_are_gaps_instead_of_absence() {
 }
 
 #[test]
+fn a_zone_label_alone_is_compared_as_ordinary_content_and_other_streams_stay_gaps() {
+    let f = Fixture::new();
+    let label = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    f.equal("downloaded.exe", b"same bytes");
+    fs::write(format!("{}:Zone.Identifier", f.source.join("downloaded.exe").display()), label).unwrap();
+    f.equal("labelled-copy.exe", b"also same");
+    fs::write(format!("{}:zone.identifier", f.mirror.join("labelled-copy.exe").display()), label).unwrap();
+    f.equal("labelled-and-different.exe", b"source");
+    fs::write(
+        f.mirror.join("labelled-and-different.exe"),
+        b"mirror",
+    )
+    .unwrap();
+    fs::write(format!("{}:Zone.Identifier", f.source.join("labelled-and-different.exe").display()), label).unwrap();
+    let binding = f.bind();
+    let receipt = f.compare(&binding);
+    assert_eq!(receipt.counts.equal, 2);
+    assert_eq!(receipt.counts.different, 1);
+    assert_eq!(receipt.counts.unsupported, 0);
+    assert_eq!(receipt.counts.coverage_gaps, 0);
+
+    let f = Fixture::new();
+    f.equal("downloaded.exe", b"same bytes");
+    fs::write(format!("{}:Zone.Identifier", f.source.join("downloaded.exe").display()), label).unwrap();
+    f.equal("other.bin", b"same bytes");
+    fs::write(format!("{}:SmartScreen", f.mirror.join("other.bin").display()), b"x").unwrap();
+    let binding = f.bind();
+    let receipt = f.compare(&binding);
+    assert_eq!(receipt.counts.equal, 1);
+    assert_eq!(receipt.counts.unsupported, 1);
+    assert!(!receipt.source_matches);
+    assert!(f.rows(&receipt).iter().any(|row| row.relative == "other.bin"
+        && row
+            .mirror_gap
+            .as_ref()
+            .is_some_and(|gap| gap.verdict == Verdict::Unsupported)));
+}
+
+#[test]
 fn cancellation_and_replacement_do_not_publish_a_successful_comparison() {
     let f = Fixture::new();
     f.equal("replace.txt", b"same");
