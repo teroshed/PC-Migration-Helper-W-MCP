@@ -531,3 +531,18 @@
   }
 }
 
+
+/* Problem 4: both side panels used overflow: visible inside #root, which is
+   overflow: hidden, so when a short window (or a taller audit card) needs more
+   than the available height the bottom controls were cut off and unreachable.
+   Let each panel's own content scroll vertically at short heights. Nothing
+   scrolls while the content fits. */
+@media (max-height: 740px) {
+  .app-shell.review-layout .sidebar,
+  .app-shell.review-layout .details-controls {
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+}
