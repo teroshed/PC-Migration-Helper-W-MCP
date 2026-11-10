@@ -31,6 +31,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const PAGE: usize = 200;
 const ISSUE_LIMIT: usize = 24;
+// Skips the engine makes by its own policy. They are counted apart from failures.
+const LINK_SKIP: &str = "Links, reparse paths and offline data are outside the copy scope";
+const APP_SKIP_PLAN: &str = "App artifacts are outside the copy scope";
+const APP_SKIP_COPY: &str = "This entry is excluded from migration copying.";
 const BUFFER_BYTES: usize = 1024 * 1024;
 const PAUSED: &str = "Copy paused";
 const SCOPE: &str = "Copies eligible regular files and empty folders. Each new file's unnamed data stream is checked with SHA-256. Files with additional streams, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
@@ -57,10 +61,13 @@ struct Progress {
     copied: u64,
     skipped: u64,
     failed: u64,
+    skipped_by_policy: u64,
     bytes_copied: u64,
     current_path: Option<String>,
     problem: Option<String>,
     issues: Vec<Value>,
+    issue_log: Option<String>,
+    issue_log_problem: Option<String>,
 }
 
 pub struct CopyQueue {
@@ -71,6 +78,7 @@ pub struct CopyQueue {
     destination_gate: Mutex<()>,
     cancel: AtomicBool,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    issue_log: Mutex<Option<File>>,
     #[cfg(test)]
     worker_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
@@ -134,6 +142,7 @@ impl CopyQueue {
             destination_gate: Mutex::new(()),
             cancel: AtomicBool::new(false),
             worker_handle: Mutex::new(None),
+            issue_log: Mutex::new(None),
             #[cfg(test)]
             worker_barrier: Mutex::new(None),
         })
@@ -353,6 +362,10 @@ impl CopyQueue {
                 source_revision: document["revision"].as_u64(),
                 ..Progress::default()
             };
+            let (file, path, problem) = self.begin_issue_log(job_id);
+            progress.issue_log = path;
+            progress.issue_log_problem = problem;
+            *self.issue_log.lock().map_err(error)? = file;
         }
         let queue = self.clone();
         #[cfg(test)]
@@ -480,7 +493,9 @@ impl CopyQueue {
             state.current_path = None;
             match result {
                 Ok(()) if self.cancel.load(Ordering::SeqCst) => state.phase = "paused".into(),
-                Ok(()) if state.failed == 0 => state.phase = "complete".into(),
+                Ok(()) if state.failed == 0 && state.skipped_by_policy == 0 => {
+                    state.phase = "complete".into()
+                }
                 Ok(()) => state.phase = "partial".into(),
                 Err(problem) if problem == PAUSED => state.phase = "paused".into(),
                 Err(problem) => {
@@ -492,12 +507,57 @@ impl CopyQueue {
     }
 
     fn issue(&self, path: &str, message: impl Into<String>) {
+        let message = message.into();
+        let skipped = matches!(message.as_str(), LINK_SKIP | APP_SKIP_PLAN | APP_SKIP_COPY);
         if let Ok(mut progress) = self.progress.lock() {
-            progress.failed += 1;
+            if skipped {
+                progress.skipped_by_policy += 1;
+            } else {
+                progress.failed += 1;
+            }
             if progress.issues.len() < ISSUE_LIMIT {
                 progress
                     .issues
-                    .push(json!({"path":path,"message":message.into()}));
+                    .push(json!({"path":path,"message":message.clone()}));
+            }
+        }
+        self.log_issue(path, if skipped { "skipped" } else { "failed" }, &message);
+    }
+
+    /// Creates this pass's own log beside the receipts database. A problem here
+    /// is reported in status and never stops the copy.
+    fn begin_issue_log(&self, job_id: &str) -> (Option<File>, Option<String>, Option<String>) {
+        let Some(folder) = self.database.parent() else {
+            return (None, None, Some("No runtime folder for the issue log".into()));
+        };
+        let tag: String = job_id.chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let opened = fs::create_dir_all(folder).and_then(|()| {
+            for attempt in 0..1000 {
+                let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
+                let path = folder.join(format!("copy-issues-{stamp}-{tag}{suffix}.jsonl"));
+                match OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Err(problem) if problem.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    other => return other.map(|file| (file, path)),
+                }
+            }
+            Err(std::io::Error::other("Too many issue logs with the same name"))
+        });
+        match opened {
+            Ok((file, path)) => (Some(file), Some(path.to_string_lossy().into_owned()), None),
+            Err(problem) => (None, None, Some(format!("Could not create the issue log: {problem}"))),
+        }
+    }
+
+    fn log_issue(&self, path: &str, kind: &str, reason: &str) {
+        let Ok(mut log) = self.issue_log.lock() else { return };
+        let Some(file) = log.as_mut() else { return };
+        let line = format!("{}\n", json!({"path":path,"kind":kind,"reason":reason,"at":now()}));
+        if let Err(problem) = file.write_all(line.as_bytes()) {
+            *log = None;
+            drop(log);
+            if let Ok(mut progress) = self.progress.lock() {
+                progress.issue_log_problem = Some(format!("Could not write the issue log: {problem}"));
             }
         }
     }
@@ -605,7 +665,11 @@ impl CopyQueue {
             })?;
         }
         self.check_cancel()?;
-        if self.progress.lock().map_err(error)?.failed == 0 {
+        let clean = {
+            let progress = self.progress.lock().map_err(error)?;
+            progress.failed == 0 && progress.skipped_by_policy == 0
+        };
+        if clean {
             let at = now();
             for mark in eligible {
                 db.execute(
@@ -690,7 +754,7 @@ impl CopyQueue {
             .filter(|&rank| marks[rank].status == mode.status())
             .ok_or("This path no longer has an eligible decision in the captured scope")?;
         if excluded(path, &self.exclusions) {
-            return Err("App artifacts are outside the copy scope".into());
+            return Err(APP_SKIP_PLAN.into());
         }
         let (volume, relative, _) = filesystem::identify(path, volumes)?;
         validate_relative(&relative)?;
@@ -819,7 +883,7 @@ impl CopyQueue {
     ) -> Result<Outcome, String> {
         self.check_cancel()?;
         if excluded(&job.source, &self.exclusions) {
-            return Err("This entry is excluded from migration copying.".into());
+            return Err(APP_SKIP_COPY.into());
         }
         validate_destination(destination, volumes, self.fixture)?;
         let (volume, _, _) = filesystem::identify(&job.source, volumes)?;
@@ -860,7 +924,7 @@ impl CopyQueue {
             Ok(mut existing) => {
                 drop(strict_parent);
                 drop(gate);
-                let existing_before = regular_file(&existing)?;
+                let existing_before = regular_file(&existing).map_err(destination_failure)?;
                 no_named_streams(&existing)?;
                 if same_file(&source, &existing) {
                     return Err("Source and destination resolve to the same file".into());
@@ -885,7 +949,8 @@ impl CopyQueue {
                 let (source_digest, bytes) = self.transfer(&mut source, None)?;
                 let (target_digest, target_bytes) = self.transfer(&mut existing, None)?;
                 check_stable(&source, &before, &source_stamp, bytes)?;
-                check_stable(&existing, &existing_before, &target_stamp, target_bytes)?;
+                check_stable(&existing, &existing_before, &target_stamp, target_bytes)
+                    .map_err(destination_failure)?;
                 if source_digest != target_digest {
                     return Err(
                         "Destination already contains a different file. It was left intact.".into(),
@@ -1405,9 +1470,17 @@ fn eligible_metadata(metadata: &fs::Metadata) -> Result<(), String> {
     if filesystem::reparse(metadata)
         || metadata.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0
     {
-        return Err("Links, reparse paths and offline data are outside the copy scope".into());
+        return Err(LINK_SKIP.into());
     }
     Ok(())
+}
+
+fn destination_failure(problem: String) -> String {
+    if problem == LINK_SKIP {
+        "The destination file is a link, reparse path or offline file. It was left intact.".into()
+    } else {
+        problem
+    }
 }
 
 fn regular_file(file: &File) -> Result<fs::Metadata, String> {
@@ -1843,6 +1916,93 @@ mod tests {
             fs::read(target.join(r"Later\only-later.txt")).unwrap(),
             b"later"
         );
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    fn issue_log_lines(status: &Value) -> Vec<Value> {
+        let log = status["issueLog"].as_str().expect("status names the issue log");
+        fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_junction_is_counted_as_a_policy_skip_and_written_to_the_pass_log() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(source.join("real")).unwrap();
+        fs::write(source.join("keep.txt"), b"keep").unwrap();
+        fs::write(source.join(r"real\a.txt"), b"a").unwrap();
+        junction(&source.join("linked"), &source.join("real"));
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["skippedByPolicy"], 1, "{status}");
+        assert_eq!(status["failed"], 0, "{status}");
+        assert_eq!(status["copied"], 2, "{status}");
+        assert_eq!(status["issues"].as_array().unwrap().len(), 1, "{status}");
+        assert!(status["issueLogProblem"].is_null(), "{status}");
+        assert_eq!(fs::read(root.join(r"destination\Project\keep.txt")).unwrap(), b"keep");
+        let lines = issue_log_lines(&status);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["path"], source.join("linked").to_string_lossy().as_ref());
+        assert_eq!(lines[0]["kind"], "skipped");
+        assert!(lines[0]["reason"].as_str().unwrap().contains("Links"), "{lines:?}");
+        assert!(chrono::DateTime::parse_from_rfc3339(lines[0]["at"].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_real_failure_still_counts_as_failed_and_each_pass_keeps_its_own_log() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"source").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "all", None).unwrap();
+        let first = wait(&queue);
+        assert_eq!(first["failed"], 0, "{first}");
+        assert_eq!(first["skippedByPolicy"], 0, "{first}");
+        assert!(issue_log_lines(&first).is_empty());
+        fs::write(root.join(r"destination\Project\keep.txt"), b"edited").unwrap();
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let second = wait(&queue);
+        assert_eq!(second["failed"], 1, "{second}");
+        assert_eq!(second["skippedByPolicy"], 0, "{second}");
+        assert_ne!(second["issueLog"], first["issueLog"]);
+        let lines = issue_log_lines(&second);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["kind"], "failed");
+        assert_eq!(lines[0]["path"], source.join("keep.txt").to_string_lossy().as_ref());
+        assert!(lines[0]["reason"].as_str().unwrap().contains("different file"));
+        assert!(issue_log_lines(&first).is_empty(), "the first pass's log must stay as it was");
+    }
+
+    #[test]
+    fn an_unwritable_issue_log_is_reported_in_status() {
+        let (root, volumes, destination, _) = fixture();
+        fs::write(root.join("blocker"), b"a file where the runtime folder should be").unwrap();
+        let queue = CopyQueue::new(root.join(r"blocker\receipts.sqlite"), Vec::new(), true);
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(&source).unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let status = wait(&queue);
+        assert!(status["issueLog"].is_null(), "{status}");
+        assert!(status["issueLogProblem"].as_str().unwrap().contains("issue log"), "{status}");
     }
 
     #[test]
