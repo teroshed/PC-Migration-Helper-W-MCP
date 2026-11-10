@@ -68,6 +68,10 @@ struct Progress {
     issues: Vec<Value>,
     issue_log: Option<String>,
     issue_log_problem: Option<String>,
+    // Lowercased marked paths of the running pass. A policy skip of one of
+    // these is a failure: nothing inside the mark was copied.
+    #[serde(skip)]
+    marked_roots: std::collections::HashSet<String>,
 }
 
 pub struct CopyQueue {
@@ -504,10 +508,18 @@ impl CopyQueue {
         }
     }
 
+    /// A policy skip is only a leaf source entry below a marked path: the skip
+    /// messages are produced only for the entry itself (ancestor and destination
+    /// components get their own failure text), and a skip of the marked path
+    /// itself is recorded as a failure.
     fn issue(&self, path: &str, message: impl Into<String>) {
-        let message = message.into();
-        let skipped = matches!(message.as_str(), LINK_SKIP | APP_SKIP_PLAN | APP_SKIP_COPY);
+        let mut message = message.into();
+        let mut skipped = matches!(message.as_str(), LINK_SKIP | APP_SKIP_PLAN | APP_SKIP_COPY);
         if let Ok(mut progress) = self.progress.lock() {
+            if skipped && progress.marked_roots.contains(&path.to_lowercase()) {
+                skipped = false;
+                message = format!("This marked entry itself is outside the copy scope ({message}); nothing was copied for it.");
+            }
             if skipped {
                 progress.skipped_by_policy += 1;
             } else {
@@ -608,6 +620,11 @@ impl CopyQueue {
                 mode.status()
             ));
         }
+        self.progress.lock().map_err(error)?.marked_roots = eligible
+            .clone()
+            .map(|mark| mark.path.to_lowercase())
+            .chain(roots.iter().map(|root| root.to_lowercase()))
+            .collect();
         let mut db = self.connect()?;
         db.execute_batch(
             "CREATE TEMP TABLE pending(source TEXT PRIMARY KEY, done INTEGER DEFAULT 0);
@@ -1398,13 +1415,20 @@ fn guard_source(path: &str, volume: &Volume) -> Result<(PathBuf, Vec<File>), Str
     let guards = parts
         .into_iter()
         .rev()
-        .map(|part| hold_entry(part, false, part != path, true))
+        .map(|part| hold_entry_as(part, false, part != path, true, part == path))
         .collect::<Result<Vec<_>, _>>()?;
     verify_source_volume(volume, &guards)?;
     Ok((path, guards))
 }
 
 fn hold_entry(path: &Path, create: bool, directory: bool, read_only: bool) -> Result<File, String> {
+    hold_entry_as(path, create, directory, read_only, false)
+}
+
+/// `leaf` is true only for the source entry being planned or copied. Any other
+/// component (a source ancestor or a destination folder) that is a link,
+/// reparse point or offline entry is a failure, never a policy skip.
+fn hold_entry_as(path: &Path, create: bool, directory: bool, read_only: bool, leaf: bool) -> Result<File, String> {
     let open = || {
         OpenOptions::new()
             // Directory-list (or file-data read) access activates sharing checks.
@@ -1435,7 +1459,9 @@ fn hold_entry(path: &Path, create: bool, directory: bool, read_only: bool) -> Re
         Err(problem) => return Err(format!("{}: {problem}", path.display())),
     };
     let metadata = file.metadata().map_err(error)?;
-    eligible_metadata(&metadata)?;
+    eligible_metadata(&metadata).map_err(|skip| if leaf { skip } else {
+        format!("{}: this folder in the path is a link, reparse point or offline entry; the entry below it was not copied.", path.display())
+    })?;
     if directory && !metadata.is_dir() {
         return Err(format!(
             "Path ancestor is not a directory: {}",
@@ -2048,6 +2074,93 @@ mod tests {
         let status = wait(&queue);
         assert!(status["issueLog"].is_null(), "{status}");
         assert!(status["issueLogProblem"].as_str().unwrap().contains("issue log"), "{status}");
+    }
+
+    /// Runs one "all" pass over a single mark and returns its status and the
+    /// mark's queue state afterwards.
+    fn pass_over_one_mark(
+        volumes: Vec<Volume>,
+        destination: Volume,
+        queue: &Arc<CopyQueue>,
+        marked: &Path,
+    ) -> (Value, Value) {
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, marked, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "all", None).unwrap();
+        let status = wait(queue);
+        let snapshot = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        (status, snapshot["migrateNow"][0]["state"].clone())
+    }
+
+    fn assert_not_checked(status: &Value, state: &Value) {
+        assert!(status["failed"].as_u64().unwrap() >= 1, "{status}");
+        assert_eq!(status["skippedByPolicy"], 0, "{status}");
+        assert_ne!(status["phase"], "complete", "{status}");
+        assert_eq!(*state, "pending", "{status}");
+    }
+
+    #[test]
+    fn a_marked_folder_that_is_itself_a_junction_is_a_failure_not_a_skip() {
+        let (root, volumes, destination, queue) = fixture();
+        let real = root.join(r"source\real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("a.txt"), b"a").unwrap();
+        let linked = root.join(r"source\Linked");
+        junction(&linked, &real);
+        let (status, state) = pass_over_one_mark(volumes, destination, &queue, &linked);
+        assert_not_checked(&status, &state);
+        let reason = status["issues"][0]["message"].as_str().unwrap();
+        assert!(reason.contains("marked entry itself is outside the copy scope"), "{status}");
+        let lines = issue_log_lines(&status);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["kind"], "failed");
+        assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_marked_folder_reached_through_a_junction_ancestor_is_a_failure_not_a_skip() {
+        let (root, volumes, destination, queue) = fixture();
+        let real = root.join(r"source\real");
+        fs::create_dir_all(real.join("Marked")).unwrap();
+        fs::write(real.join(r"Marked\a.txt"), b"a").unwrap();
+        junction(&root.join(r"source\Via"), &real);
+        let marked = root.join(r"source\Via\Marked");
+        let (status, state) = pass_over_one_mark(volumes, destination, &queue, &marked);
+        assert_not_checked(&status, &state);
+        let reason = status["issues"][0]["message"].as_str().unwrap();
+        assert!(reason.contains("folder in the path is a link"), "{status}");
+        assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_marked_offline_file_is_a_failure_not_a_skip() {
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+        let (root, volumes, destination, queue) = fixture();
+        let folder = root.join(r"source\Cloud");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("placeholder.bin");
+        fs::write(&file, b"bytes").unwrap();
+        // The offline attribute can be set without privileges; it is what a
+        // cloud-only placeholder reports to this engine.
+        assert_ne!(unsafe { SetFileAttributesW(wide(&file).as_ptr(), FILE_ATTRIBUTE_OFFLINE) }, 0);
+        let (status, state) = pass_over_one_mark(volumes, destination, &queue, &file);
+        assert_not_checked(&status, &state);
+        assert!(!root.join(r"destination\Cloud\placeholder.bin").exists());
+    }
+
+    #[test]
+    fn a_junction_in_the_destination_path_is_a_failure_and_nothing_is_written_through_it() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), b"a").unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        junction(&root.join(r"destination\Project"), &elsewhere);
+        let (status, state) = pass_over_one_mark(volumes, destination, &queue, &source);
+        assert_not_checked(&status, &state);
+        assert_eq!(status["copied"], 0, "{status}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]
