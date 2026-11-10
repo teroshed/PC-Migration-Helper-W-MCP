@@ -456,3 +456,78 @@
   }
 }
 
+
+/* Problem 3: at tall heights the stacked header blocks spent about 620px
+   above the list, which left four rows on a 920px window. Tighten the
+   vertical padding and gaps between those blocks only; row design, text sizes
+   and every control stay as they were. Skipped while the inline assistance
+   panel is open. */
+@media (min-height: 741px) {
+  .app-shell.review-layout {
+    grid-template-rows: 60px minmax(0, 1fr);
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) {
+    padding-block-start: 8px;
+    gap: 6px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue {
+    margin-block-end: 0;
+    padding-block: 4px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .backup-reminder {
+    padding-block: 5px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-heading {
+    padding-block: 8px 6px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-heading h2 {
+    margin-block-start: 2px;
+    line-height: 1.2;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .breadcrumbs {
+    padding-block-end: 6px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-tools {
+    padding-block-end: 8px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browse-interaction-hint {
+    padding-block: 3px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-heading {
+    min-height: 40px;
+    padding-block: 2px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-heading .column-review {
+    min-height: 34px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-path {
+    min-height: 19px;
+    padding-block: 2px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-labels {
+    min-height: 20px;
+    padding-block: 3px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-footer {
+    min-height: 31px;
+    padding-block: 3px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .workspace-footer {
+    min-height: 20px;
+  }
+}
+
