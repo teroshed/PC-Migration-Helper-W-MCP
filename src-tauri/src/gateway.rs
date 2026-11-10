@@ -3,7 +3,7 @@
 #[cfg(test)]
 use crate::{boot, document};
 use crate::{
-    details_service, filesystem, list_folder_service, next_attention_service, run_mutation_as,
+    details_service, filesystem, list_folder_service, next_attention_service, run_mutation_with,
     scan_service, status_service,
     store::{atomic_write, error, now},
     AppState, MutationOrigin, Shared,
@@ -651,7 +651,8 @@ pub(crate) fn api_capabilities()->Value {
         "supportedJournalVersions":[1,2],"sourceDeletion":false,
         "uiControl":"registered native UI session; accepted commands require an applied/error acknowledgement",
         "textContinuation":"read_review_text for saved text; control_ui listPending/readPendingText for retained drafts",
-        "authority":"Authenticated delegated clients must assert explicit user_instruction. This is actor provenance, not cryptographic human-presence proof."})
+        "authority":"Authenticated delegated clients must assert explicit user_instruction. This is actor provenance, not cryptographic human-presence proof.",
+        "ownerApproval":"Erase marks, backup assertions (on-external, manual-confirmed), mirror confirmation, copy start/resume, Auto-copy on and journal recovery first return approvalRequired. Nothing runs until the user clicks Allow once in the app window; then repeat the identical request with approvalId."})
 }
 
 fn review_view_summary(state: &AppState) -> Result<Value, String> {
@@ -841,9 +842,15 @@ fn dispatch(state: &Shared, method: &str, params: &Value) -> Result<Value, Strin
             return Err("The native app instance changed. Prepared writes were refused; read the current review state and reconcile before continuing.".into());
         }
     }
+    // Sensitive requests wait for the owner's click in the app window (agent_approval).
+    let gated = crate::agent_approval::gate(state, method, params)?;
+    if let Some(held) = gated.hold {
+        return Ok(held);
+    }
+    let (params, approval) = (&gated.params, &gated.extension);
     match method {
         "get_recovery_state"=>crate::recovery_control::snapshot(state),
-        "recover_review"=>{let(request,origin)=agent_control_params(params)?;crate::recovery_control::control(state,&request,origin)},
+        "recover_review"=>{let(request,origin)=agent_control_params(params)?;crate::recovery_control::control_with(state,&request,origin,approval)},
         "copy_queue_snapshot"=>copy_snapshot_for_rpc(state),
         "preview_copy_conflict"=>crate::copy_control::preview_conflict(state,params),
         "reconcile_copy_history"=>{let(request,origin)=agent_control_params(params)?;
@@ -856,9 +863,9 @@ fn dispatch(state: &Shared, method: &str, params: &Value) -> Result<Value, Strin
         "prepare_mirror_confirmation"=>crate::mirror_service::prepare_confirmation(state,params),
         "start_mirror_comparison"=>{let(request,origin)=agent_control_params(params)?;crate::mirror_service::start(state,&request,origin)},
         "cancel_mirror_comparison"=>{let(request,origin)=agent_control_params(params)?;crate::mirror_service::cancel(state,&request,origin)},
-        "control_copy_queue"=>{let(request,origin)=agent_control_params(params)?;crate::copy_control::control(state,&request,origin)},
+        "control_copy_queue"=>{let(request,origin)=agent_control_params(params)?;crate::copy_control::control_with(state,&request,origin,approval)},
         "get_ui_state"=>crate::ui_control::status(state),
-        "control_ui"=>{let(request,origin)=agent_control_params(params)?;crate::ui_control::request(state,&request,origin)},
+        "control_ui"=>{let(request,origin)=agent_control_params(params)?;crate::ui_control::request_with(state,&request,origin,approval)},
         "get_state"=>state_summary(state),
         "get_review_view"=>review_view_summary(state),
         "list_decisions"=>list_records(state,params,false),
@@ -917,7 +924,7 @@ fn dispatch(state: &Shared, method: &str, params: &Value) -> Result<Value, Strin
             let operation_id=text(params,"operationId",None)?;
             let revision=params["expectedRevision"].as_u64().ok_or("Missing expectedRevision")?;
             let basis=text(params,"basis",Some("navigation"))?;let reason=text(params,"reason",Some(""))?;
-            let doc=run_mutation_as(state,revision,operation_id.clone(),operation.clone(),MutationOrigin::Agent{basis,reason})?;
+            let doc=run_mutation_with(state,revision,operation_id.clone(),operation.clone(),MutationOrigin::Agent{basis,reason},approval)?;
             let change=doc["history"].as_array().and_then(|history|history.iter().rev().find(|entry|entry["id"]==operation_id));
             let current_decision=change.and_then(|event|event["key"].as_str()).map(|key|project_record(&doc["decisions"][key],16*1024));
             let receipt=doc.get("agentOperations").and_then(|receipts|receipts.get(&operation_id));
@@ -937,6 +944,19 @@ mod tests {
             params["expectedInstanceId"] = state.gateway.lock().unwrap()["instanceId"].clone();
         }
         dispatch(state, method, &params).unwrap()
+    }
+    /// The approval flow from the agent's side, with the owner allowing it in between:
+    /// the first request is held, the owner allows it, and the identical repeat runs.
+    fn allowed(state: &Shared, method: &str, params: &Value) -> Result<Value, String> {
+        let mut params = params.clone();
+        if method == "mutate" && params.get("expectedInstanceId").is_none() {
+            params["expectedInstanceId"] = state.gateway.lock().unwrap()["instanceId"].clone();
+        }
+        let held = dispatch(state, method, &params).unwrap();
+        assert_eq!(held["approvalRequired"], true, "{held}");
+        state.approvals.resolve(held["approvalId"].as_str().unwrap(), true).unwrap();
+        params["approvalId"] = held["approvalId"].clone();
+        dispatch(state, method, &params)
     }
     #[test]
     fn grouped_gateway_edits_use_exact_ids_and_per_member_history() {
@@ -1038,10 +1058,21 @@ mod tests {
         let (_,read)=exchange(address,r#"{"method":"get_recovery_state","params":{}}"#,token,instance,"");
         assert_eq!(read["ok"],true);assert_eq!(read["result"]["available"],true);
         assert!(dispatch(&state,"mutate",&json!({})).is_err());
-        let req=json!({"method":"recover_review","params":{"expectedInstanceId":instance,"operationId":"http-recover-fixture","expectedOriginalSha256":read["result"]["originalSha256"],"expectedBackupSha256":read["result"]["backupSha256"],"confirmed":true,"basis":"user_instruction","reason":"Explicit synthetic recovery"}}).to_string();
+        let params=json!({"expectedInstanceId":instance,"operationId":"http-recover-fixture","expectedOriginalSha256":read["result"]["originalSha256"],"expectedBackupSha256":read["result"]["backupSha256"],"confirmed":true,"basis":"user_instruction","reason":"Explicit synthetic recovery"});
+        let req=json!({"method":"recover_review","params":params}).to_string();
         assert_eq!(exchange(address,&req,"wrong",instance,"").0,401);
-        let(_,done)=exchange(address,&req,token,instance,"");assert_eq!(done["ok"],true,"{done}");
-        let(_,again)=exchange(address,&req,token,instance,"");assert_eq!(again["result"]["replayed"],true);
+        // Recovery waits for the owner's click in the app window; the identical repeat runs once.
+        let approved=|held:&Value|{state.approvals.resolve(held["result"]["approvalId"].as_str().unwrap(),true).unwrap();
+            let mut repeat=params.clone();repeat["approvalId"]=held["result"]["approvalId"].clone();
+            json!({"method":"recover_review","params":repeat}).to_string()};
+        let(_,held)=exchange(address,&req,token,instance,"");assert_eq!(held["result"]["approvalRequired"],true,"{held}");
+        assert!(state.store.lock().unwrap().as_ref().unwrap().problem.is_some(),"nothing is recovered before the owner allows it");
+        let repeat=approved(&held);
+        let(_,done)=exchange(address,&repeat,token,instance,"");assert_eq!(done["ok"],true,"{done}");
+        assert_eq!(done["result"]["receipt"]["provenance"]["userApproval"]["approvalId"],held["result"]["approvalId"]);
+        let(_,used)=exchange(address,&repeat,token,instance,"");assert!(used["error"].as_str().unwrap().contains("already used"),"{used}");
+        let(_,held)=exchange(address,&req,token,instance,"");
+        let(_,again)=exchange(address,&approved(&held),token,instance,"");assert_eq!(again["result"]["replayed"],true);
         assert_eq!(call(&state,"get_state",json!({}))["problem"],Value::Null);
     }
 
@@ -1058,11 +1089,21 @@ mod tests {
         let token=descriptor["token"].as_str().unwrap();let instance=descriptor["instanceId"].as_str().unwrap();
         let q=call(&state,"copy_queue_snapshot",json!({}));
         let mut request=json!({"expectedInstanceId":instance,"expectedRevision":q["revision"],"operationId":"http-copy-start-fixture","expectedQueueSignature":q["queueSignature"],"expectedSourceVolumeSignature":q["sourceVolumeSignature"],"expectedDestinationId":q["destination"]["id"],"confirmed":true,"action":"start","mode":"all","scope":null,"basis":"user_instruction","reason":"Explicit synthetic copy"});
-        request["confirmed"]=json!(false);assert!(dispatch(&state,"control_copy_queue",&request).is_err());request["confirmed"]=json!(true);
+        // Even with the owner's approval, an unconfirmed request is refused by the copy fences.
+        request["confirmed"]=json!(false);assert!(allowed(&state,"control_copy_queue",&request).is_err());request["confirmed"]=json!(true);
         let body=json!({"method":"control_copy_queue","params":request}).to_string();
         assert_eq!(exchange(address,&body,"wrong",instance,"").0,401);
-        let(_,started)=exchange(address,&body,token,instance,"");assert_eq!(started["ok"],true,"{started}");
-        let(_,again)=exchange(address,&body,token,instance,"");assert_eq!(again["result"]["replayed"],true,"{again}");
+        let approved=|held:&Value|{state.approvals.resolve(held["result"]["approvalId"].as_str().unwrap(),true).unwrap();
+            let mut repeat=request.clone();repeat["approvalId"]=held["result"]["approvalId"].clone();
+            json!({"method":"control_copy_queue","params":repeat}).to_string()};
+        let(_,held)=exchange(address,&body,token,instance,"");assert_eq!(held["result"]["approvalRequired"],true,"{held}");
+        assert_eq!(held["result"]["summary"],"Copy everything (all \"Migrate now\" marks)");
+        assert!(document(&state).unwrap()["copyOperations"].is_null(),"no copy is admitted before the owner allows it");
+        assert_ne!(state.copy_queue.status().unwrap()["running"],true);
+        let(_,started)=exchange(address,&approved(&held),token,instance,"");assert_eq!(started["ok"],true,"{started}");
+        assert_eq!(started["result"]["receipt"]["provenance"]["userApproval"]["approvalId"],held["result"]["approvalId"]);
+        let(_,held)=exchange(address,&body,token,instance,"");
+        let(_,again)=exchange(address,&approved(&held),token,instance,"");assert_eq!(again["result"]["replayed"],true,"{again}");
         assert_eq!(again["result"]["receipt"]["jobId"],started["result"]["receipt"]["jobId"]);
         let deadline=std::time::Instant::now()+Duration::from_secs(10);
         while state.copy_queue.status().unwrap()["running"]==true {assert!(std::time::Instant::now()<deadline);thread::sleep(Duration::from_millis(10));}
@@ -1086,8 +1127,9 @@ mod tests {
         let suggestions = call(&state, "list_suggestions", json!({}));
         assert_eq!(suggestions["entries"][0]["provenance"]["kind"], "agent-mcp");
         let directed = json!({"expectedRevision":result["revision"],"operationId":"agent-decision","basis":"user_instruction","reason":"the user explicitly requested this fixture classification","operation":{"type":"classify","path":path,"status":"on-external"}});
-        let result = call(&state, "mutate", directed);
+        let result = allowed(&state, "mutate", &directed).unwrap();
         assert_eq!(result["decision"]["provenance"]["kind"], "agent-mcp");
+        assert!(result["decision"]["provenance"]["userApproval"]["approvalId"].is_string());
         assert_eq!(
             result["decision"]["verification"]["kind"],
             "manual-assertion"
@@ -1155,7 +1197,7 @@ mod tests {
         let mut different = classification;
         different["operation"]["status"] = json!("erase");
         different["expectedInstanceId"] = state.gateway.lock().unwrap()["instanceId"].clone();
-        assert!(dispatch(&state, "mutate", &different)
+        assert!(allowed(&state, "mutate", &different)
             .unwrap_err()
             .contains("different payload"));
         assert_eq!(document(&state).unwrap()["revision"], before["revision"]);
@@ -1277,6 +1319,182 @@ mod tests {
                 .len(),
             3
         );
+    }
+    fn erase_request(state: &Shared, operation_id: &str) -> Value {
+        let path = format!("{}\\Work", state.volumes[0].root);
+        json!({"expectedInstanceId":state.gateway.lock().unwrap()["instanceId"],
+            "expectedRevision":document(state).unwrap()["revision"],"operationId":operation_id,
+            "basis":"user_instruction","reason":"The user asked to mark Work for erasing",
+            "operation":{"type":"classify","path":path,"status":"erase"}})
+    }
+    #[test]
+    fn sensitive_agent_requests_change_nothing_until_the_owner_allows_them_once() {
+        let state = Arc::new(crate::tests::fixture());
+        let path = format!("{}\\Work", state.volumes[0].root);
+        let before = document(&state).unwrap();
+        let request = erase_request(&state, "erase-once");
+        let held = dispatch(&state, "mutate", &request).unwrap();
+        assert_eq!(held["approvalRequired"], true);
+        assert_eq!(held["status"], "pending");
+        assert_eq!(held["summary"], format!("Mark as \"To be ERASED\": {path} (folder)"));
+        assert!(held["expiresAt"].as_str().unwrap().ends_with('Z'));
+        assert!(held["next"].as_str().unwrap().contains("approvalId"));
+        assert_eq!(document(&state).unwrap(), before, "nothing is saved before the owner's click");
+        let mut repeat = request.clone();
+        repeat["approvalId"] = held["approvalId"].clone();
+        assert_eq!(dispatch(&state, "mutate", &repeat).unwrap(), held, "still waiting for the owner");
+        state.approvals.resolve(held["approvalId"].as_str().unwrap(), true).unwrap();
+        for (pointer, value) in [("/operation/status", json!("on-external")),
+            ("/operation/path", json!(format!("{path}\\Child"))), ("/reason", json!("A different reason")),
+            ("/operation/type", json!("assistAnswer"))] {
+            let mut changed = repeat.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(dispatch(&state, "mutate", &changed).unwrap_err().contains("differs"), "{pointer}");
+            assert_eq!(document(&state).unwrap(), before, "{pointer}: nothing ran");
+        }
+        // Fences and identifiers may change between the two calls; what happens may not.
+        repeat["operationId"] = json!("erase-once-renamed");
+        let saved = dispatch(&state, "mutate", &repeat).unwrap();
+        let provenance = &saved["decision"]["provenance"];
+        assert_eq!(saved["decision"]["status"], "erase");
+        assert_eq!(provenance["kind"], "agent-mcp");
+        assert_eq!(provenance["userApproval"]["approvalId"], held["approvalId"]);
+        assert!(provenance["userApproval"]["approvedAt"].is_string());
+        let history = document(&state).unwrap()["history"].clone();
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(history[0]["provenance"]["userApproval"]["approvalId"], held["approvalId"]);
+        assert!(dispatch(&state, "mutate", &repeat).unwrap_err().contains("already used"));
+        assert_eq!(document(&state).unwrap()["revision"], saved["revision"]);
+    }
+    #[test]
+    fn denied_expired_unknown_and_excess_requests_run_nothing() {
+        let state = Arc::new(crate::tests::fixture());
+        let before = document(&state).unwrap();
+        let request = erase_request(&state, "erase-denied");
+        let held = dispatch(&state, "mutate", &request).unwrap();
+        state.approvals.resolve(held["approvalId"].as_str().unwrap(), false).unwrap();
+        let mut repeat = request.clone();
+        repeat["approvalId"] = held["approvalId"].clone();
+        assert!(dispatch(&state, "mutate", &repeat).unwrap_err().contains("denied"));
+        repeat["approvalId"] = json!("approval-never-issued");
+        assert!(dispatch(&state, "mutate", &repeat).unwrap_err().contains("unknown"));
+        state.approvals.set_lifetime(chrono::Duration::milliseconds(1));
+        let held = dispatch(&state, "mutate", &request).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert!(state.approvals.resolve(held["approvalId"].as_str().unwrap(), true).is_err());
+        repeat["approvalId"] = held["approvalId"].clone();
+        assert!(dispatch(&state, "mutate", &repeat).unwrap_err().contains("expired"));
+        state.approvals.set_lifetime(chrono::Duration::minutes(10));
+        for _ in 0..crate::agent_approval::MAX_WAITING {
+            assert_eq!(dispatch(&state, "mutate", &request).unwrap()["approvalRequired"], true);
+        }
+        assert!(dispatch(&state, "mutate", &request).unwrap_err().contains("8 AI requests"));
+        assert_eq!(state.approvals.list().unwrap()["requests"].as_array().unwrap().len(), 8);
+        assert_eq!(document(&state).unwrap(), before);
+    }
+    #[test]
+    fn two_racing_repeats_of_one_approval_run_once() {
+        let state = Arc::new(crate::tests::fixture());
+        let request = erase_request(&state, "race");
+        let held = dispatch(&state, "mutate", &request).unwrap();
+        state.approvals.resolve(held["approvalId"].as_str().unwrap(), true).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let racers: Vec<_> = (0..2).map(|n| {
+            let (state, start) = (state.clone(), start.clone());
+            let mut repeat = request.clone();
+            repeat["approvalId"] = held["approvalId"].clone();
+            repeat["operationId"] = json!(format!("race-{n}"));
+            thread::spawn(move || { start.wait(); dispatch(&state, "mutate", &repeat) })
+        }).collect();
+        let results: Vec<_> = racers.into_iter().map(|racer| racer.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
+        assert!(results.iter().any(|result| result.as_ref().is_err_and(|e| e.contains("already used"))));
+        assert_eq!(document(&state).unwrap()["history"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn approvals_cannot_be_answered_through_the_gateway_or_ui_commands() {
+        let state = Arc::new(crate::tests::fixture());
+        let held = dispatch(&state, "mutate", &erase_request(&state, "erase-unanswered")).unwrap();
+        let id = held["approvalId"].clone();
+        let instance = state.gateway.lock().unwrap()["instanceId"].clone();
+        for method in ["resolve_agent_approval", "list_agent_approvals", "resolveAgentApproval", "approve"] {
+            assert!(dispatch(&state, method, &json!({"approvalId":id,"allow":true,"expectedInstanceId":instance})).is_err(), "{method}");
+        }
+        for command in [json!({"action":"resolveAgentApproval","approvalId":id,"allow":true}),
+            json!({"action":"confirmDialog"}), json!({"action":"pressKey","key":"Enter"}),
+            json!({"action":"click","target":"Allow once"})] {
+            let request = json!({"expectedInstanceId":instance,"expectedUiSessionId":"session","expectedRevision":0,
+                "operationId":"ui-answer","basis":"user_instruction","reason":"try to answer","command":command});
+            assert!(dispatch(&state, "control_ui", &request).unwrap_err().contains("Unsupported UI action"), "{command}");
+        }
+        assert_eq!(state.approvals.list().unwrap()["requests"][0]["approvalId"], id, "still waiting");
+        assert_eq!(state.approvals.counts()["pending"], 1);
+        assert_eq!(boot(&state)["agentApprovals"]["pending"], 1, "the window's regular poll carries the count");
+    }
+    #[test]
+    fn every_sensitive_route_is_held_and_other_requests_are_unaffected() {
+        let state = Arc::new(crate::tests::fixture());
+        let root = std::path::Path::new(&state.volumes[0].root);
+        let leaf = root.join("held-leaf.txt");
+        fs::write(&leaf, b"held fixture leaf").unwrap();
+        let instance = state.gateway.lock().unwrap()["instanceId"].clone();
+        crate::run_mutation(&state, document(&state).unwrap()["revision"].as_u64().unwrap(), "owner-erase".into(),
+            json!({"type":"classify","path":leaf,"status":"erase"})).unwrap();
+        let entry = filesystem::inspect(&leaf);
+        let (volume, relative, _) = filesystem::identify(&entry.path, &state.volumes).unwrap();
+        let target = json!({"path":entry.path,"volumeId":volume.id,"relativePath":relative,"kind":entry.kind,"fingerprint":entry.fingerprint});
+        let group = |status: &str, id: &str| json!({"expectedInstanceId":instance,"expectedRevision":document(&state).unwrap()["revision"],
+            "operationId":id,"basis":"user_instruction","reason":"The user asked for this group",
+            "operation":{"type":"bulkClassify","targets":[target],"status":status,"confirmed":true,"acknowledgeQueueEffects":true}});
+        // Not sensitive: runs at once, with no approval recorded.
+        let saved = call(&state, "mutate", group("migrate-now", "agent-group"));
+        assert!(saved["operationReceipt"]["provenance"]["userApproval"].is_null());
+        let ui = |command: Value| json!({"expectedInstanceId":instance,"expectedUiSessionId":"no-session",
+            "expectedRevision":0,"operationId":"ui-held","basis":"user_instruction","reason":"The user asked","command":command,
+            "confirmed":true});
+        let before = document(&state).unwrap();
+        let held: Vec<(&str, Value, &str)> = vec![
+            ("mutate", group("erase", "agent-group-erase"), "Mark 1 entry as \"To be ERASED\""),
+            ("mutate", json!({"expectedInstanceId":instance,"expectedRevision":before["revision"],"operationId":"agent-undo-group",
+                "basis":"user_instruction","reason":"The user asked to undo the group",
+                "operation":{"type":"undoGroup","groupId":"agent-group","confirmed":true,"acknowledgeQueueEffects":true}}),
+                "Undo a grouped mark, which restores \"To be ERASED\" on 1 entry"),
+            ("mutate", json!({"expectedInstanceId":instance,"expectedRevision":before["revision"],"operationId":"agent-mirror",
+                "basis":"user_instruction","reason":"The user asked to confirm the mirror",
+                "operation":{"type":"mirrorConfirm","membershipDigest":"c".repeat(64),"confirmed":true}}),
+                "Confirm a manual mirror backup"),
+            ("control_copy_queue", json!({"expectedInstanceId":instance,"expectedRevision":before["revision"],"operationId":"agent-resume",
+                "basis":"user_instruction","reason":"The user asked to resume","action":"resume","expectedJobId":"job",
+                "confirmed":true,"expectedQueueSignature":"q","expectedSourceVolumeSignature":"s","expectedDestinationId":"d"}),
+                "Resume the paused copy pass"),
+            ("control_ui", ui(json!({"action":"setAutoCopy","enabled":true})), "Turn Auto-copy on"),
+            ("control_ui", ui(json!({"action":"ezReview","mode":"next","questionId":"a".repeat(64),"choice":"erase"})),
+                "EZ review: mark the shown question as \"To be ERASED\""),
+            ("control_ui", ui(json!({"action":"ezReview","mode":"next","questionId":"a".repeat(64),"choice":"on-external"})),
+                "EZ review: mark the shown question as \"Already on F:\""),
+        ];
+        for (method, request, summary) in held {
+            let result = dispatch(&state, method, &request).unwrap();
+            assert_eq!(result["approvalRequired"], true, "{method} {result}");
+            assert_eq!(result["summary"], summary);
+        }
+        assert_eq!(document(&state).unwrap(), before, "no held request saved anything");
+        assert!(crate::ui_control::status(&state).unwrap()["operations"].as_array().unwrap().is_empty(),
+            "no UI command was handed to the window");
+        assert_eq!(state.approvals.counts()["pending"], 7);
+        // Not sensitive: a UI command that turns Auto-copy off goes straight to its own route.
+        let off = dispatch(&state, "control_ui", &ui(json!({"action":"setAutoCopy","enabled":false}))).unwrap_err();
+        assert!(off.contains("UI session"), "{off}");
+        let suggestion = json!({"expectedRevision":before["revision"],"operationId":"agent-suggests-erase",
+            "basis":"assistant_suggestion","reason":"Looks rebuildable","operation":{"type":"classify","path":leaf,"status":"erase"}});
+        assert_eq!(call(&state, "mutate", suggestion)["suggestionCount"], 1);
+        // The owner's own clicks never pass through the gateway and never wait.
+        let owner = crate::run_mutation(&state, document(&state).unwrap()["revision"].as_u64().unwrap(), "owner-external".into(),
+            json!({"type":"classify","path":leaf,"status":"on-external"})).unwrap();
+        let key = filesystem::identify(&entry.path, &state.volumes).unwrap().2;
+        assert_eq!(owner["decisions"][&key]["status"], "on-external");
+        assert_eq!(owner["decisions"][&key]["provenance"]["kind"], "manual-ui");
+        assert_eq!(state.approvals.counts()["pending"], 7);
     }
     fn exchange(
         address: std::net::SocketAddr,

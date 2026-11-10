@@ -54,6 +54,11 @@ fn fingerprint(value: &Value, nullable: bool) -> Result<Option<String>, String> 
 }
 
 pub fn control(s: &Shared, request: &Value, origin: MutationOrigin) -> Result<Value, String> {
+    control_with(s, request, origin, &Value::Null)
+}
+
+/// As `control`, recording `extension` (the owner's approval) in the receipt provenance.
+pub(crate) fn control_with(s: &Shared, request: &Value, origin: MutationOrigin, extension: &Value) -> Result<Value, String> {
     origin.validate("recover")?;
     if request["confirmed"] != true { return Err("Explicit recovery confirmation is required".into()); }
     let operation_id = request["operationId"].as_str().filter(|id| (8..=120).contains(&id.len()) && !id.trim().is_empty())
@@ -83,7 +88,8 @@ pub fn control(s: &Shared, request: &Value, origin: MutationOrigin) -> Result<Va
         return Err("Recovery operation ID already belongs to another application operation".into());
     }
     let receipt = json!({"operationId":operation_id,"payloadHash":payload_hash,"phase":"applied",
-        "recordedAt":now(),"originalSha256":original,"backupSha256":backup,"provenance":origin.provenance(s.fixture)});
+        "recordedAt":now(),"originalSha256":original,"backupSha256":backup,
+        "provenance":crate::agent_approval::extend(origin.provenance(s.fixture), extension)});
     let recovered = store.recover_prepared(original.as_deref(), &backup, operation_id, receipt)?;
     let receipt = recovered["recoveryOperations"][operation_id].clone();
     let revision = store.revision();

@@ -459,6 +459,24 @@ pub(crate) fn prepare_confirmation(s: &AppState, request: &Value) -> Result<Valu
     Ok(response)
 }
 
+pub(crate) struct PreparedScope {
+    pub(crate) source: String,
+    pub(crate) mirror: String,
+    pub(crate) files: u64,
+    pub(crate) folders: u64,
+    pub(crate) exceptions: usize,
+}
+
+/// What a confirmation of this prepared membership would cover, while it is prepared.
+pub(crate) fn prepared_scope(s: &AppState, membership_digest: &str) -> Option<PreparedScope> {
+    let live = s.mirrors.0.lock().ok()?;
+    let prepared = live.prepared.as_ref()
+        .filter(|item| item.membership.membership_digest == membership_digest)?;
+    Some(PreparedScope { source: prepared.binding.source.root.clone(), mirror: prepared.binding.mirror.root.clone(),
+        files: prepared.membership.covered_files, folders: prepared.membership.covered_directories,
+        exceptions: prepared.membership.exceptions.len() })
+}
+
 pub(crate) fn apply_confirmation(s: &AppState, doc: &mut Value, op: &Value,
     operation_id: &str, provenance: &Value) -> Result<ConfirmationGuard, String> {
     if op["confirmed"] != true {

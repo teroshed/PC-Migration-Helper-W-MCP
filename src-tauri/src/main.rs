@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod agent_approval;
 mod assistance;
 mod adaptive_review;
 mod ez_tdsh;
@@ -57,6 +58,7 @@ struct AppState {
     assistance: assistance::Cache,
     adaptive: adaptive_review::Runtime,
     mirrors: mirror_service::Runtime,
+    approvals: agent_approval::Approvals,
 }
 type Shared = Arc<AppState>;
 
@@ -336,6 +338,7 @@ fn boot(s: &AppState) -> Value {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| json!({"state":"error","problem":"Connection status unavailable"}));
+    result["agentApprovals"] = s.approvals.counts();
     result
 }
 #[tauri::command]
@@ -759,6 +762,18 @@ fn run_mutation_as(
     op: Value,
     origin: MutationOrigin,
 ) -> Result<Value, String> {
+    run_mutation_with(s, expected_revision, operation_id, op, origin, &Value::Null)
+}
+
+/// As `run_mutation_as`, adding `extension` (such as the owner's approval) to the provenance.
+fn run_mutation_with(
+    s: &AppState,
+    expected_revision: u64,
+    operation_id: String,
+    op: Value,
+    origin: MutationOrigin,
+    extension: &Value,
+) -> Result<Value, String> {
     let _admission = s.background.edit_guard()?;
     let operation_type = op["type"].as_str().ok_or("Missing operation type")?;
     origin.validate(operation_type)?;
@@ -892,7 +907,7 @@ fn run_mutation_as(
         );
     }
     let mut doc = store.doc.clone();
-    let provenance = origin.provenance(s.fixture);
+    let provenance = agent_approval::extend(origin.provenance(s.fixture), extension);
     let is_agent = matches!(&origin, MutationOrigin::Agent { .. });
     let mut activity = None;
     let mut classification_changed = false;
@@ -1641,6 +1656,7 @@ fn main() {
         assistance: assistance::Cache::default(),
         adaptive: adaptive_review::Runtime::default(),
         mirrors: mirror_service::Runtime::default(),
+        approvals: agent_approval::Approvals::default(),
         copy_queue,
         copy_control: Mutex::new(()),
         copy_inspection_only,
@@ -1689,6 +1705,8 @@ fn main() {
             ui_control::poll_ui_commands,
             ui_control::validate_auto_copy,
             ui_control::begin_ui_session,
+            agent_approval::list_agent_approvals,
+            agent_approval::resolve_agent_approval,
             get_boot,
             assistance::get_assisted_review,
             adaptive_review::get_adaptive_question_packet,
@@ -2423,6 +2441,7 @@ mod tests {
             assistance: assistance::Cache::default(),
             adaptive: adaptive_review::Runtime::default(),
             mirrors: mirror_service::Runtime::default(),
+            approvals: agent_approval::Approvals::default(),
             copy_queue: copy_queue::CopyQueue::new(
                 root.join("copy-receipts.sqlite"),
                 Vec::new(),

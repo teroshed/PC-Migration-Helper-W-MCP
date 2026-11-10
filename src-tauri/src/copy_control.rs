@@ -181,7 +181,12 @@ fn response(
 }
 
 pub fn control(s: &AppState, request: &Value, origin: MutationOrigin) -> Result<Value, String> {
-    control_inner(s, request, origin, || {})
+    control_with(s, request, origin, &Value::Null)
+}
+
+/// As `control`, recording `extension` (the owner's approval) in the receipt provenance.
+pub(crate) fn control_with(s: &AppState, request: &Value, origin: MutationOrigin, extension: &Value) -> Result<Value, String> {
+    control_inner(s, request, origin, extension, || {})
 }
 
 pub(crate) fn preview_conflict(s: &AppState, request: &Value) -> Result<Value, String> {
@@ -287,6 +292,7 @@ fn control_inner(
     s: &AppState,
     request: &Value,
     origin: MutationOrigin,
+    extension: &Value,
     after_effect: impl FnOnce(),
 ) -> Result<Value, String> {
     let fields = request
@@ -490,7 +496,8 @@ fn control_inner(
         "reviewedRevision":expected_revision,"intentRevision":store.revision()+1,
         "phase":"starting","requestedAt":now(),"mode":mode,"scope":scope,
         "queueSignature":expected_queue,"sourceVolumeSignature":expected_sources,
-        "destinationId":expected_destination,"provenance":origin.provenance(s.fixture)});
+        "destinationId":expected_destination,
+        "provenance":crate::agent_approval::extend(origin.provenance(s.fixture), extension)});
     if let Some(plan) = &conflict {
         receipt["separateFile"] = json!({"sourcePath":plan.source,"originalRelative":plan.original_relative,
             "alternateRelative":plan.separate_relative,"reviewedFingerprint":plan.fingerprint});
@@ -830,7 +837,7 @@ mod tests {
         };
         let raced = separate("raced-separate-copy", "keep-raced.txt");
         let raced_file = destination.join("keep-raced.txt");
-        control_inner(&s, &raced, MutationOrigin::ManualUi, || {
+        control_inner(&s, &raced, MutationOrigin::ManualUi, &Value::Null, || {
             fs::write(&raced_file, b"another process owns this name").unwrap();
         }).unwrap();
         assert_eq!(wait(&s)["phase"], "failed");
@@ -939,7 +946,7 @@ mod tests {
         mark(&s, path.parent().unwrap(), "migrate-now", "mark");
         let mut prepared = request(&s, "durable-copy", "start");
         let source_revision = prepared["expectedRevision"].clone();
-        let accepted = control_inner(&s, &prepared, MutationOrigin::ManualUi, || {
+        let accepted = control_inner(&s, &prepared, MutationOrigin::ManualUi, &Value::Null, || {
             assert_eq!(s.copy_queue.status().unwrap()["phase"], "planning");
             assert!(!s
                 .data_path
@@ -1136,7 +1143,7 @@ mod tests {
         let path = file(&s, "Work\\keep.txt");
         mark(&s, path.parent().unwrap(), "migrate-now", "mark");
         let mut prepared = request(&s, "uncertain-copy", "start");
-        let error = control_inner(&s, &prepared, MutationOrigin::ManualUi, || {
+        let error = control_inner(&s, &prepared, MutationOrigin::ManualUi, &Value::Null, || {
             let mut external: Value =
                 serde_json::from_slice(&fs::read(&s.data_path).unwrap()).unwrap();
             assert_eq!(

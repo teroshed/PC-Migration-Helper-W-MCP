@@ -326,6 +326,12 @@ fn validate_command_structure(command: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+/// Whether the validator knows `action` at all (for the approval classification test).
+#[cfg(test)]
+pub(crate) fn accepts_action(action: &str) -> bool {
+    validate_command_structure(&json!({"action":action}))
+        .map_or_else(|problem| problem != "Unsupported UI action", |_| true)
+}
 fn validate_command(s: &AppState, command: &Value) -> Result<(), String> {
     validate_command_structure(command)?;
     if matches!(command["action"].as_str(), Some("setRowMenu" | "setEntrySelection" | "navigateAssistance" | "ezReview")) {
@@ -530,6 +536,15 @@ pub(crate) fn request(
     request: &Value,
     origin: MutationOrigin,
 ) -> Result<Value, String> {
+    request_with(s, request, origin, &Value::Null)
+}
+/// As `request`, keeping `extension` (the owner's approval) with the accepted command.
+pub(crate) fn request_with(
+    s: &AppState,
+    request: &Value,
+    origin: MutationOrigin,
+    extension: &Value,
+) -> Result<Value, String> {
     origin.validate("ui")?;
     if matches!(&origin,MutationOrigin::Agent{basis,..} if basis!="user_instruction") {
         return Err("UI control requires an explicit user instruction".into());
@@ -679,6 +694,9 @@ pub(crate) fn request(
     let mut entry = json!({"operationId":operation_id,"payloadHash":payload_hash,"request":request,"status":"accepted","acceptedAtMs":now(),"expiresAtMs":now()+FRESH_MS});
     entry["sequence"] = json!(session.sequence);
     entry["uiSessionId"] = json!(session.id);
+    if !extension.is_null() {
+        entry["provenanceExtension"] = extension.clone();
+    }
     session.commands.insert(operation_id.into(), entry);
     Ok(json!({"operationId":operation_id,"status":"accepted","replayed":false}))
 }
