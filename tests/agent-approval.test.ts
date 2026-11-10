@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  categoryLabel, expiredNote, expiresLabel, parseApprovalCounts, parseApprovalList, reasonExcerpt,
+  sameCounts, shouldAutoOpen, waitingLabel, REASON_PREVIEW_CHARS,
+} from '../src/agent-approval.ts';
+import type { AgentApproval } from '../src/agent-approval.ts';
+
+const request = (id: string, createdAt: string): AgentApproval => ({
+  approvalId: id, method: 'mutate', category: 'erase-mark', summary: `Mark as "To be ERASED": E:\\Work\\${id} (folder)`,
+  details: [], reason: 'The user asked', createdAt, expiresAt: '2026-11-11T10:10:00Z',
+});
+
+test('the poll count reads get_boot and an app without it shows nothing waiting', () => {
+  assert.deepEqual(parseApprovalCounts({ agentApprovals: { pending: 2, revision: 7 } }), { pending: 2, revision: 7 });
+  assert.deepEqual(parseApprovalCounts({}), { pending: 0, revision: null });
+  assert.deepEqual(parseApprovalCounts({ agentApprovals: { pending: -1, revision: 'x' } }), { pending: 0, revision: null });
+  assert.equal(sameCounts({ pending: 1, revision: 3 }, { pending: 1, revision: 3 }), true);
+  assert.equal(sameCounts({ pending: 1, revision: 3 }, { pending: 1, revision: 4 }), false, 'a replaced request changes the revision');
+});
+
+test('the list keeps complete requests only, oldest first', () => {
+  const list = parseApprovalList({ requests: [
+    request('b', '2026-11-11T10:01:00Z'), request('a', '2026-11-11T10:00:00Z'),
+    { approvalId: 'no-summary', expiresAt: '2026-11-11T10:10:00Z' }, 'junk',
+    { ...request('c', '2026-11-11T10:00:00Z'), details: ['E:\\One', 4] },
+  ] });
+  assert.deepEqual(list.map(item => item.approvalId), ['a', 'c', 'b']);
+  assert.deepEqual(list[1]!.details, ['E:\\One']);
+  assert.throws(() => parseApprovalList(null), /not understood/);
+});
+
+test('wording: indicator, category and expiry', () => {
+  assert.equal(waitingLabel(1), '1 AI request waiting');
+  assert.equal(waitingLabel(3), '3 AI requests waiting');
+  assert.equal(categoryLabel('journal-recovery'), 'Journal recovery');
+  assert.equal(categoryLabel('something-new'), 'Sensitive change');
+  const now = Date.parse('2026-11-11T10:00:00Z');
+  assert.equal(expiresLabel('2026-11-11T10:10:00Z', now), 'Expires in 10 minutes');
+  assert.equal(expiresLabel('2026-11-11T10:00:30Z', now), 'Expires in under a minute');
+  assert.equal(expiresLabel('2026-11-11T09:59:00Z', now), 'Expiring now');
+  assert.equal(expiresLabel('not a time', now), 'Expires in a few minutes');
+});
+
+test('the assistant’s reason is shortened, never rewritten', () => {
+  assert.equal(reasonExcerpt('  The user asked.  '), 'The user asked.');
+  const long = '猫'.repeat(REASON_PREVIEW_CHARS + 5);
+  const excerpt = reasonExcerpt(long);
+  assert.equal(Array.from(excerpt).length, REASON_PREVIEW_CHARS + 1);
+  assert.ok(excerpt.endsWith('…'));
+});
+
+test('the dialog opens by itself only for a new request while the owner is not typing or in another dialog', () => {
+  const base = { unannounced: 1, open: false, editing: false, otherDialogOpen: false };
+  assert.equal(shouldAutoOpen(base), true);
+  assert.equal(shouldAutoOpen({ ...base, unannounced: 0 }), false, 'requests already shown stay behind the indicator');
+  assert.equal(shouldAutoOpen({ ...base, editing: true }), false);
+  assert.equal(shouldAutoOpen({ ...base, otherDialogOpen: true }), false);
+  assert.equal(shouldAutoOpen({ ...base, open: true }), false);
+});
+
+test('a request that leaves the list unanswered is reported as expired', () => {
+  const a = request('a', '2026-11-11T10:00:00Z'), b = request('b', '2026-11-11T10:01:00Z');
+  assert.equal(expiredNote([a, b], [a, b], new Set()), null);
+  assert.equal(expiredNote([a, b], [b], new Set(['a'])), null, 'an answered request is not an expiry');
+  assert.equal(expiredNote([a, b], [b], new Set()), 'An AI request expired before it was answered. Nothing was changed by it.');
+  assert.equal(expiredNote([a, b], [], new Set()), '2 AI requests expired before they were answered. Nothing was changed by them.');
+});

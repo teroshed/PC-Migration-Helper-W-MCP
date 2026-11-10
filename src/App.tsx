@@ -7,7 +7,7 @@ import {
   ArrowDownToLine, ArrowLeft, ArrowRight, Check, CheckCircle2,
   ChevronLeft, ChevronRight, Clock3, Database, Download, ExternalLink,
   File, Folder, FolderOpen, HardDrive, History, Home, Info, Link2, ListFilter,
-  LoaderCircle, Map as MapIcon, Pause, Play, RefreshCw, Search, ShieldCheck, Sparkles,
+  LoaderCircle, Map as MapIcon, Pause, Play, RefreshCw, Search, ShieldAlert, ShieldCheck, Sparkles,
   TriangleAlert, Undo2, X, CircleHelp, Trash2, ChevronsDown, ChevronsUp,
 } from 'lucide-react';
 import {
@@ -59,6 +59,8 @@ import type { SavedGroup, SelectionSets } from './review-selection';
 import { clampedPage, describeOperation, entryActionState, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
 import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
 import type { JournalExport } from './journal-export';
+import { categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
+import type { AgentApproval, ApprovalCounts } from './agent-approval';
 import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
@@ -187,6 +189,18 @@ export default function App() {
     const timer = setTimeout(() => setMessage(null), delay);
     return () => clearTimeout(timer);
   }, [message, messageMeta, toastHover, toastFocus]);
+  // AI requests that wait for the owner's click (agent-approval.ts).
+  const [approvalCounts, setApprovalCounts] = useState<ApprovalCounts>(NO_APPROVALS);
+  const [approvals, setApprovals] = useState<AgentApproval[]>([]);
+  const [showApprovals, setShowApprovals] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalNote, setApprovalNote] = useState<string | null>(null);
+  const approvalsRef = useRef<AgentApproval[]>([]);
+  approvalsRef.current = approvals;
+  const approvalDialogOpen = useRef(false);
+  approvalDialogOpen.current = showApprovals;
+  const announcedApprovals = useRef(new Set<string>());
+  const answeredApprovals = useRef(new Set<string>());
   const [markFeedback, setMarkFeedback] = useState<ReadonlyMap<string, TrackedMark>>(() => new Map());
   const [markAnnouncement, setMarkAnnouncement] = useState('');
   const marksInFlight = useRef(new Set<string>());
@@ -1089,9 +1103,12 @@ export default function App() {
       if (inFlight) return;
       inFlight = true;
       try {
-        const result = parseBoot(await invoke<unknown>('get_boot'));
+        const raw = await invoke<unknown>('get_boot');
+        const result = parseBoot(raw);
         if (!active) return;
         failedReads = 0;
+        const waiting = parseApprovalCounts(raw);
+        setApprovalCounts(previous => sameCounts(previous, waiting) ? previous : waiting);
         if (!result.problem) {
           observedSuggestions.current = { revision: result.document.revision, suggestions: result.document.suggestions };
           setObservedRevision(result.document.revision);
@@ -1122,6 +1139,36 @@ export default function App() {
     const interval = setInterval(pollExternalNow.current, 1500);
     return () => { active = false; pollExternalNow.current = () => {}; clearInterval(interval); };
   }, [boot?.dataPath]);
+  // The poll above carries the count and revision of waiting AI requests; the list is read only
+  // when they change. A new request opens the dialog unless the owner is typing or in a dialog.
+  useEffect(() => {
+    if (!approvalCounts.pending && !approvalsRef.current.length) return;
+    let active = true;
+    void invoke<unknown>('list_agent_approvals').then(parseApprovalList).then(list => {
+      if (!active) return;
+      const note = expiredNote(approvalsRef.current, list, answeredApprovals.current);
+      if (note && approvalDialogOpen.current) setApprovalNote(note);
+      else if (note) setMessage(note, 'notice');
+      setApprovals(list);
+      const unannounced = list.filter(item => !announcedApprovals.current.has(item.approvalId)).length;
+      if (shouldAutoOpen({ unannounced, open: approvalDialogOpen.current, editing: isEditingField(),
+        otherDialogOpen: Boolean(window.document.querySelector('dialog[open]')) })) setShowApprovals(true);
+      for (const item of list) announcedApprovals.current.add(item.approvalId);
+    }).catch(cause => { if (active) setApprovalNote(`Waiting AI requests could not be read: ${String(cause)}`); });
+    return () => { active = false; };
+  }, [approvalCounts]);
+  async function answerApproval(approvalId: string, allow: boolean): Promise<void> {
+    if (approvalBusy) return;
+    setApprovalBusy(true);
+    try {
+      answeredApprovals.current.add(approvalId);
+      await invoke('resolve_agent_approval', { approvalId, allow });
+      setApprovalNote(allow ? 'Allowed once. The assistant can now repeat exactly this request one time.' : 'Denied. Nothing was changed.');
+      setApprovals(parseApprovalList(await invoke<unknown>('list_agent_approvals')));
+    } catch (cause) {
+      setApprovalNote(String(cause));
+    } finally { setApprovalBusy(false); }
+  }
 
   useLayoutEffect(() => {
     const strip = columnStripRef.current;
@@ -1441,6 +1488,8 @@ export default function App() {
   async function executeUi(command: UiCommand, request: UiRequest): Promise<unknown> {
     const action = command.action;
     if (action === 'listPending' || action === 'readPendingText') return inspectPending(readPendingSource, command);
+    // Nothing an agent sends may act in the window while the owner is answering an AI request.
+    if (approvalDialogOpen.current) throw new Error('The user is answering an AI request in this window. Try again after it is answered.');
     if (['closeWindow', 'exitApp', 'retryExit', 'cancelExit'].includes(action)) {
       const session = closeSession.current;
       if (!session) throw new Error('The close workflow is not ready. Wait for the saved session to load.');
@@ -1769,6 +1818,7 @@ export default function App() {
       {boot.fixture && <span className="fixture-badge">SAFE TEST FIXTURE</span>}
       <span className="review-only"><ShieldCheck size={15}/>Decision journal · read-only source browsing</span>
       <button className={`mcp-status mcp-${gateway.state}`} aria-haspopup="dialog" onClick={() => setShowMcp(true)} title="Inspect the local MCP gateway; readiness is separate from a Codex connection"><Link2 size={15}/><span>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'MCP needs attention' : 'MCP unavailable'}</span></button>
+      {approvalCounts.pending > 0 && <button type="button" className="agent-approval-indicator" aria-haspopup="dialog" onClick={() => setShowApprovals(true)} title="An AI assistant asked for something only you can allow"><ShieldAlert size={15}/><span>{waitingLabel(approvalCounts.pending)}</span></button>}
       <label className="follow-ai-control" title="Reveal folders and files as the agent touches them. Only you can turn this on or off."><input type="checkbox" aria-label="Follow AI’s movement" checked={followAi} onChange={event => changeFollowAi(event.target.checked)}/><span>Follow AI’s movement</span></label>
       <div className={`save-indicator ${saveError || boot.problem ? 'save-error' : ''}`} role="status" aria-live="polite">
         {saveError || boot.problem ? <TriangleAlert size={16}/> : saving || closeState.phase !== 'idle' ? <LoaderCircle size={16} className="spin"/> : <CheckCircle2 size={16}/>}
@@ -1961,6 +2011,9 @@ export default function App() {
         <p>Do not rely on this attempt as a backup. Your decisions are unchanged.</p>
       </div>}
     </Modal>}
+    {showApprovals && <AgentApprovalDialog requests={approvals} busy={approvalBusy} note={approvalNote}
+      onAnswer={(approvalId, allow) => { void answerApproval(approvalId, allow); }}
+      onClose={() => { setShowApprovals(false); setApprovalNote(null); }}/>}
     {showMcp && <Modal title="Local MCP gateway" compact onClose={() => setShowMcp(false)}><div className={`mcp-state-line mcp-${gateway.state}`}><Link2 size={19}/><strong>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'Gateway needs attention' : 'Gateway unavailable'}</strong></div><p className="modal-intro">Keep the native app open while using an MCP client. This indicator shows the local gateway’s readiness.</p>{gateway.problem && <div className="context-box warning"><TriangleAlert size={16}/><p>{gateway.problem}</p></div>}{gateway.endpoint && <label className="gateway-endpoint">Local endpoint<input aria-label="Local MCP gateway endpoint" readOnly value={gateway.endpoint}/></label>}<p className="modal-intro gateway-instructions">Register the included local stdio server with your MCP client. The bridge shares the app’s saved decisions and revision checks. Agent proposals remain separate from decisions; accepted edits retain their provenance.</p><details className="gateway-diagnostics" open={gatewayDetailsOpen} onToggle={event => setGatewayDetailsOpen(event.currentTarget.open)}><summary>Session details</summary>{gateway.startedAt && <p>Gateway started: {new Date(gateway.startedAt).toLocaleString()}</p>}{gateway.instanceId && <p>Instance: {gateway.instanceId}</p>}<p>Authentication credentials are never displayed here.</p></details></Modal>}
     {discardReview && <DiscardChangeModal review={discardReview} onKeep={() => setDiscardReview(null)} onDiscard={confirmDiscard}
       fallbackFocus={() => window.document.querySelector<HTMLElement>('.error-banner button, #decision-notes')?.focus()}/>}
@@ -2054,6 +2107,41 @@ function DiscardChangeModal({ review, onKeep, onDiscard, fallbackFocus }: {
     <div className="conflict-recovery-actions">
       <button className="primary" onClick={onKeep}>Keep it</button>
       <button onClick={onDiscard}>Discard this one change</button>
+    </div>
+  </Modal>;
+}
+
+// AI requests that only the owner can allow. Deny has the first focus; Escape or closing leaves
+// every request waiting. Allow acts only on a real click or key press in this window.
+function AgentApprovalDialog({ requests, busy, note, onAnswer, onClose }: {
+  requests: AgentApproval[]; busy: boolean; note: string | null;
+  onAnswer: (approvalId: string, allow: boolean) => void; onClose: () => void;
+}) {
+  const body = useRef<HTMLDivElement>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const first = requests[0]?.approvalId ?? '';
+  useEffect(() => {
+    const deny = body.current?.querySelector<HTMLButtonElement>('button[data-approval-deny]');
+    (deny ?? body.current?.closest('dialog')?.querySelector<HTMLButtonElement>('.modal-header button'))?.focus();
+  }, [first, busy]);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  return <Modal title="An AI request needs your approval" compact onClose={onClose}>
+    <div ref={body} className="agent-approvals">
+      <p className="modal-intro">An AI assistant connected to this app asked to do something only you can allow. Nothing has happened yet. Allow once lets it do exactly what is described here, one time. Closing this window leaves the request waiting.</p>
+      {note && <p className="agent-approval-note" role="status">{note}</p>}
+      {requests.length ? requests.map(item => <article key={item.approvalId}>
+        <small>{categoryLabel(item.category)} · {expiresLabel(item.expiresAt, now)}</small>
+        <strong>{item.summary}</strong>
+        {item.details.length > 0 && <ul>{item.details.map((line, index) => <li key={index}>{line}</li>)}</ul>}
+        {item.reason && <p className="agent-approval-reason">The assistant’s own words: <q>{reasonExcerpt(item.reason)}</q></p>}
+        <div className="agent-approval-actions">
+          <button type="button" data-approval-deny="" disabled={busy} onClick={() => onAnswer(item.approvalId, false)}>Deny</button>
+          <button type="button" disabled={busy} onClick={event => { if (event.nativeEvent.isTrusted) onAnswer(item.approvalId, true); }}>Allow once</button>
+        </div>
+      </article>) : <p>No AI requests are waiting.</p>}
     </div>
   </Modal>;
 }
