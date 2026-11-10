@@ -133,3 +133,4 @@ dialog.modal.compact-modal{height:fit-content}
 .journal-export-summary dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin-bottom: 12px; }
 .journal-export-summary dt { color: #8ea6c8; }
 .journal-export-summary p { margin-top: 8px; }
+.audit-change-log-limit { margin-top: 10px; overflow-wrap: anywhere; user-select: text; }

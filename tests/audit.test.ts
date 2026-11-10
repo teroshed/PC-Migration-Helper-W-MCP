@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { allocatedState, auditProgress, auditRefreshKey, parseAuditStats, parseAuditStatus, parseNotificationFeed } from '../src/audit-model.ts';
+import { allocatedState, auditProgress, changeLogLimit, auditRefreshKey, parseAuditStats, parseAuditStatus, parseNotificationFeed } from '../src/audit-model.ts';
 import { notificationLocation, parseListing } from '../src/model.ts';
 import type { AuditStats } from '../src/audit-model.ts';
 
@@ -59,4 +59,24 @@ test('row refresh keys react to audit evidence, not every current-file cursor ch
   assert.equal(auditRefreshKey(first), auditRefreshKey({ ...first, currentPath: 'E:\\two' }));
   assert.notEqual(auditRefreshKey(first), auditRefreshKey({ ...first, hashedLeaves: 1 }));
   assert.notEqual(auditRefreshKey(first), auditRefreshKey({ ...first, changeSequence: 2 }));
+});
+
+test('change-log limits are stated only when the backend states them', () => {
+  assert.equal(changeLogLimit(undefined), null);
+  assert.equal(changeLogLimit([]), null);
+  assert.equal(changeLogLimit([], null), null);
+  assert.deepEqual(changeLogLimit(['E:\\Cache', 'E:\\Temp']), { statement: 'Changes inside these folders are not tracked: E:\\Cache; E:\\Temp', problem: null });
+  assert.deepEqual(changeLogLimit(['E:\\Cache'], 'Could not read the list.'), { statement: 'Changes inside these folders are not tracked: E:\\Cache', problem: 'Could not read the list.' });
+  assert.deepEqual(changeLogLimit(undefined, 'Could not read the list.'), { statement: null, problem: 'Could not read the list.' });
+});
+
+test('parseAuditStatus keeps the change-log fields optional', () => {
+  const native = { phase: 'idle', totalKnown: true, discoveredLeaves: 0, countedLeaves: 0, hashedLeaves: 0, failedLeaves: 0, logicalBytes: 0, allocatedBytes: 0, allocationUnknown: 0 };
+  const without = parseAuditStatus(native);
+  assert.equal('changeLogExclusions' in without, false);
+  assert.equal('changeLogExclusionsProblem' in without, false);
+  const withList = parseAuditStatus({ ...native, changeLogExclusions: ['E:\\Cache', 7], changeLogExclusionsProblem: 'x' });
+  assert.deepEqual(withList.changeLogExclusions, ['E:\\Cache']);
+  assert.equal(withList.changeLogExclusionsProblem, 'x');
+  assert.equal('changeLogExclusionsProblem' in parseAuditStatus({ ...native, changeLogExclusionsProblem: null }), false);
 });

@@ -32,6 +32,8 @@ export interface AuditStatus extends AuditStats {
   hashCheckpointUnit?: 'completed-file';
   gapSamples: Array<{ path: string; problem: string; kind: string; observedAt?: string }>;
   exclusions: string[];
+  changeLogExclusions?: string[];
+  changeLogExclusionsProblem?: string;
   reconciliationRequired: boolean;
 }
 export interface AuditNotification {
@@ -93,7 +95,7 @@ export function parseAuditStatus(value: unknown): AuditStatus {
     if (typeof gap.path !== 'string' || typeof gap.problem !== 'string') throw new Error('Invalid source audit coverage sample.');
     return { path: gap.path, problem: gap.problem, kind: typeof gap.kind === 'string' ? gap.kind : 'unavailable', observedAt: typeof gap.observedAt === 'string' ? gap.observedAt : undefined };
   }) : [];
-  return { ...stats, workers: count(native.workers, 'workers', 0), coverageGaps: count(native.coverageGaps, 'coverage gaps', 0), notificationsUnread: count(native.notificationsUnread, 'unread notifications', 0), currentPath: typeof native.currentPath === 'string' ? native.currentPath : null, updatedAt: typeof native.updatedAt === 'string' ? native.updatedAt : undefined, changeSequence: typeof native.changeSequence === 'number' ? count(native.changeSequence, 'change sequence') : undefined, watcherChangeSequence: typeof native.watcherChangeSequence === 'number' ? count(native.watcherChangeSequence, 'watcher change sequence') : undefined, savedHashFiles: count(native.savedHashFiles, 'saved hash files', stats.hashedLeaves), pendingHashFiles: count(native.pendingHashFiles, 'pending hash files', 0), activeHashFiles: count(native.activeHashFiles, 'active hash files', 0), hashCheckpointUnit: native.hashCheckpointUnit === 'completed-file' ? 'completed-file' : undefined, gapSamples, exclusions: Array.isArray(native.exclusions) ? native.exclusions.filter((path): path is string => typeof path === 'string') : [], reconciliationRequired: native.reconciliationRequired === true };
+  return { ...stats, workers: count(native.workers, 'workers', 0), coverageGaps: count(native.coverageGaps, 'coverage gaps', 0), notificationsUnread: count(native.notificationsUnread, 'unread notifications', 0), currentPath: typeof native.currentPath === 'string' ? native.currentPath : null, updatedAt: typeof native.updatedAt === 'string' ? native.updatedAt : undefined, changeSequence: typeof native.changeSequence === 'number' ? count(native.changeSequence, 'change sequence') : undefined, watcherChangeSequence: typeof native.watcherChangeSequence === 'number' ? count(native.watcherChangeSequence, 'watcher change sequence') : undefined, savedHashFiles: count(native.savedHashFiles, 'saved hash files', stats.hashedLeaves), pendingHashFiles: count(native.pendingHashFiles, 'pending hash files', 0), activeHashFiles: count(native.activeHashFiles, 'active hash files', 0), hashCheckpointUnit: native.hashCheckpointUnit === 'completed-file' ? 'completed-file' : undefined, gapSamples, exclusions: Array.isArray(native.exclusions) ? native.exclusions.filter((path): path is string => typeof path === 'string') : [], ...(Array.isArray(native.changeLogExclusions) ? { changeLogExclusions: native.changeLogExclusions.filter((path): path is string => typeof path === 'string') } : {}), ...(typeof native.changeLogExclusionsProblem === 'string' && native.changeLogExclusionsProblem ? { changeLogExclusionsProblem: native.changeLogExclusionsProblem } : {}), reconciliationRequired: native.reconciliationRequired === true };
 }
 export function parseNotificationFeed(value: unknown): NotificationFeed {
   const feed = object(value);
@@ -123,6 +125,14 @@ export function allocatedState(stats: AuditStats | undefined): { kind: 'unknown'
   if (stats.allocationUnknown > 0 && stats.allocatedBytes === 0) return { kind: 'unknown', bytes: null };
   if (stats.allocationUnknown > 0 || !stats.totalKnown || stats.problem || stats.coverageGaps || stats.countedLeaves < stats.discoveredLeaves) return { kind: 'partial', bytes: stats.allocatedBytes };
   return { kind: 'known', bytes: stats.allocatedBytes };
+}
+// Stated limit of the file-change log: folders in which changes are deliberately not logged.
+// Null when the backend states nothing, so nothing is shown. A problem is shown even without a list.
+export function changeLogLimit(exclusions: readonly string[] | undefined, problem?: string | null): { statement: string | null; problem: string | null } | null {
+  const folders = (exclusions ?? []).filter(path => path.length > 0);
+  const statement = folders.length ? `Changes inside these folders are not tracked: ${folders.join('; ')}` : null;
+  const note = problem ? problem : null;
+  return statement || note ? { statement, problem: note } : null;
 }
 export function auditRefreshKey(status: AuditStatus): string {
   const { currentPath, workers, ...relevant } = status;
