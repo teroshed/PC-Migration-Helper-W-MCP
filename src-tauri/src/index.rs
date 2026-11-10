@@ -18,6 +18,9 @@ use std::{
 const MISSING: &str = "Missing or changed type since the previous observation; retained for review";
 const LINK: &str = "Reparse point/link intentionally not followed; target coverage unknown";
 pub(crate) const SCAN_OWNS_ENUMERATION: &str = "The running inventory owns directory enumeration.";
+/// A `directories` row the latest inventory recorded as a skipped generated folder, or
+/// beneath one: the same queue record `skipped_ancestor` reads, not a name guess.
+const IN_SKIPPED_GENERATED: &str = "EXISTS(SELECT 1 FROM queue q WHERE q.state='skipped' AND (directories.path=q.path OR (directories.path>=q.path||'\\' AND directories.path<q.path||'\\'||char(1114111))))";
 #[derive(Clone, Default)]
 struct PriorityPlan {
     revision: u64,
@@ -336,13 +339,14 @@ impl Index {
     }
 
     /// Up to `limit` folders at or below `path`, after `after` in path order, that
-    /// have a complete earlier observation. Folders never enumerated (such as skipped
-    /// generated folders), absent folders, links and unreadable folders are left out.
+    /// have a complete earlier observation. Folders never enumerated, absent folders,
+    /// links and unreadable folders are left out, and so is everything at or beneath a
+    /// recorded skipped generated folder, even rows an earlier scan left there.
     pub(crate) fn observed_folders(&self, path: &str, after: &str, limit: usize) -> Result<Vec<String>, String> {
         let low = format!("{}\\", path.trim_end_matches('\\'));
         let high = format!("{low}\u{10ffff}");
         let db = self.connect()?;
-        let mut q = db.prepare("SELECT path FROM directories WHERE (path=?1 OR (path>=?2 AND path<?3)) AND path>?4 AND observed_at IS NOT NULL AND problem IS NULL ORDER BY path LIMIT ?5").map_err(error)?;
+        let mut q = db.prepare(&format!("SELECT path FROM directories WHERE (path=?1 OR (path>=?2 AND path<?3)) AND path>?4 AND observed_at IS NOT NULL AND problem IS NULL AND NOT {IN_SKIPPED_GENERATED} ORDER BY path LIMIT ?5")).map_err(error)?;
         let rows = q.query_map(params![path, low, high, after, limit as i64], |r| r.get(0)).map_err(error)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(error)
     }
@@ -707,16 +711,22 @@ impl Index {
     /// below it were enumerated completely and published after `after`. A folder never
     /// enumerated, or with an unreadable or incomplete listing, leaves this false. A link
     /// is observed as its parent's entry; an absent folder through its parent's listing,
-    /// unless that listing shows it present again.
+    /// unless that listing shows it present again. A generated folder the inventory
+    /// recorded as skipped was never read, so it and everything beneath it are outside
+    /// this evidence; the parent's listing still covers its own entry. A path at or
+    /// inside such a folder has nothing read to show, so it is never covered.
     pub(crate) fn observed_after(&self, path: &str, after: &str) -> Result<bool, String> {
+        if self.skipped_ancestor(path)? {
+            return Ok(false);
+        }
         let low = format!("{}\\", path.trim_end_matches('\\'));
         let high = format!("{low}\u{10ffff}");
         let db = self.connect()?;
-        let (own, unobserved): (i64, i64) = db.query_row("SELECT coalesce(sum(path=?1),0),coalesce(sum(observed_at IS NULL OR observed_at<=?4 OR (problem IS NOT NULL AND problem<>?5)),0) FROM directories WHERE coalesce(problem,'')<>?6 AND (path=?1 OR (path>=?2 AND path<?3))",params![path,low,high,after,LINK,MISSING],|r|Ok((r.get(0)?,r.get(1)?))).map_err(error)?;
+        let (own, unobserved): (i64, i64) = db.query_row(&format!("SELECT coalesce(sum(path=?1),0),coalesce(sum((observed_at IS NULL OR observed_at<=?4 OR (problem IS NOT NULL AND problem<>?5)) AND NOT {IN_SKIPPED_GENERATED}),0) FROM directories WHERE coalesce(problem,'')<>?6 AND (path=?1 OR (path>=?2 AND path<?3))"),params![path,low,high,after,LINK,MISSING],|r|Ok((r.get(0)?,r.get(1)?))).map_err(error)?;
         if own == 0 || unobserved > 0 {
             return Ok(false);
         }
-        let mut absent = db.prepare("SELECT path FROM directories WHERE problem=?3 AND path>=?1 AND path<?2").map_err(error)?;
+        let mut absent = db.prepare(&format!("SELECT path FROM directories WHERE problem=?3 AND path>=?1 AND path<?2 AND NOT {IN_SKIPPED_GENERATED}")).map_err(error)?;
         let absent = absent.query_map(params![low, high, MISSING], |r| r.get::<_, String>(0)).map_err(error)?
             .map(|row| row.map(|p| p.to_lowercase())).collect::<Result<std::collections::HashSet<_>, _>>().map_err(error)?;
         let mut listed = db.prepare("SELECT EXISTS(SELECT 1 FROM observation_members m JOIN observation_heads h ON h.parent=m.parent AND h.generation=m.generation WHERE m.parent=?1 AND m.folded_name=?2)").map_err(error)?;

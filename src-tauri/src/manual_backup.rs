@@ -236,3 +236,166 @@ impl ConfirmationCache {
         current
     }
 }
+
+#[cfg(test)]
+mod generated_folder_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{path::Path, sync::Arc, time::Duration};
+
+    const ASSERTIONS: [&str; 2] = ["on-external", "manual-confirmed"];
+    fn pause() {
+        // Saved times have millisecond precision; keep each step in a later millisecond.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+    /// A metadata inventory of `folder`, as the owner starts one.
+    fn scan(s: &AppState, folder: &Path, include_generated: bool) {
+        s.index.start(vec![text(folder)], s.volumes.clone(), false, include_generated).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while s.index.running.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "inventory did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(s.index.scan_status().unwrap()["status"], "complete");
+    }
+    fn status(s: &AppState, path: &Path) -> serde_json::Value {
+        crate::details_service(s, text(path)).unwrap()["effective"]["status"].clone()
+    }
+    fn gap(s: &AppState) {
+        pause();
+        s.audit.record_watch_gap("", "Fixture: the app was closed and reopened").unwrap();
+        pause();
+    }
+    /// `Work` with an ordinary file, a subfolder with a file, and a generated
+    /// `node_modules` package folder, inventoried with `include_generated`.
+    fn work_with_generated(include_generated: bool) -> (AppState, std::path::PathBuf) {
+        let s = crate::tests::fixture();
+        let work = Path::new(&s.volumes[0].root).join("Work");
+        std::fs::write(work.join("content.txt"), b"same bytes").unwrap();
+        std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+        let package = work.join("node_modules").join("pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("index.js"), b"module.exports = 1;").unwrap();
+        scan(&s, &work, include_generated);
+        (s, work)
+    }
+    fn assert_work(s: &AppState, work: &Path, status_name: &str) {
+        pause();
+        crate::tests::apply(s, &format!("assert-{status_name}"),
+            json!({"type":"classify","path":text(work),"status":status_name}));
+        assert_eq!(status(s, work), status_name);
+    }
+    fn rows_beneath(s: &AppState, folder: &Path) -> Vec<(String, Option<String>, Option<String>)> {
+        let db = s.index.connect().unwrap();
+        let mut q = db.prepare("SELECT path,observed_at,signature FROM directories WHERE path=?1 OR path>=?2 AND path<?3 ORDER BY path").unwrap();
+        let low = format!("{}\\", text(folder));
+        let rows = q.query_map(rusqlite::params![text(folder), low, format!("{low}\u{10ffff}")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn a_skipped_generated_folder_does_not_block_recovery_by_metadata() {
+        for name in ASSERTIONS {
+            let (s, work) = work_with_generated(false);
+            assert!(s.index.skipped_ancestor(&text(&work.join("node_modules"))).unwrap());
+            assert_work(&s, &work, name);
+            gap(&s);
+            assert_eq!(status(&s, &work), "attention", "{name}");
+            scan(&s, &work, false);
+            assert_eq!(status(&s, &work), name,
+                "{name}: everything the app reads is unchanged; the skipped generated folder is not checked");
+        }
+    }
+
+    #[test]
+    fn a_change_the_app_does_read_still_blocks_recovery_beside_a_generated_folder() {
+        for name in ASSERTIONS {
+            let (s, work) = work_with_generated(false);
+            assert_work(&s, &work, name);
+            gap(&s);
+            std::fs::write(work.join("Child").join("kept.txt"), b"a different length").unwrap();
+            pause();
+            scan(&s, &work, false);
+            assert_eq!(status(&s, &work), "attention", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_never_read_folder_that_is_not_a_recorded_generated_skip_still_blocks() {
+        for name in ASSERTIONS {
+            let (s, work) = work_with_generated(false);
+            let plain = work.join("Plain");
+            std::fs::create_dir(&plain).unwrap();
+            // Only Work and Child are read, as the background re-check would:
+            // Plain is listed by its parent but never enumerated itself.
+            for folder in [&work, &work.join("Child")] {
+                s.index.refresh(&text(folder), &s.volumes, None, false).unwrap();
+            }
+            assert!(!s.index.skipped_ancestor(&text(&plain)).unwrap());
+            assert_work(&s, &work, name);
+            gap(&s);
+            for folder in [&work, &work.join("Child")] {
+                s.index.refresh(&text(folder), &s.volumes, None, false).unwrap();
+            }
+            assert_eq!(status(&s, &work), "attention", "{name}: Plain was never read");
+        }
+    }
+
+    #[test]
+    fn a_generated_name_that_was_read_normally_must_be_read_again() {
+        for name in ASSERTIONS {
+            let (s, work) = work_with_generated(true);
+            let modules = work.join("node_modules");
+            assert!(!s.index.skipped_ancestor(&text(&modules)).unwrap());
+            assert_work(&s, &work, name);
+            gap(&s);
+            for folder in [&work, &work.join("Child")] {
+                s.index.refresh(&text(folder), &s.volumes, None, false).unwrap();
+            }
+            assert_eq!(status(&s, &work), "attention", "{name}: node_modules was read before, so it must be read again");
+            for folder in [&modules, &modules.join("pkg")] {
+                s.index.refresh(&text(folder), &s.volumes, None, false).unwrap();
+            }
+            assert_eq!(status(&s, &work), name, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_asserted_generated_folder_itself_cannot_recover_by_metadata() {
+        let (s, work) = work_with_generated(false);
+        let modules = work.join("node_modules");
+        assert_work(&s, &modules, "on-external");
+        gap(&s);
+        scan(&s, &work, false);
+        assert_eq!(status(&s, &modules), "attention", "nothing inside it was read");
+    }
+
+    #[test]
+    fn the_background_recheck_restores_the_mark_without_reading_inside_the_generated_folder() {
+        for name in ASSERTIONS {
+            // An earlier scan read node_modules; the latest one skipped it, leaving
+            // legacy rows beneath the recorded skip.
+            let (s, work) = work_with_generated(true);
+            scan(&s, &work, false);
+            let modules = work.join("node_modules");
+            assert!(s.index.skipped_ancestor(&text(&modules)).unwrap());
+            let s = Arc::new(s);
+            assert_work(&s, &work, name);
+            gap(&s);
+            let untouched = rows_beneath(&s, &modules);
+            assert_eq!(untouched.len(), 2, "node_modules and pkg rows from the earlier scan");
+            start_recheck(&s);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while s.recheck.running() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(status(&s, &work), name, "{name}: restored with no manual scan");
+            assert_eq!(rows_beneath(&s, &modules), untouched, "{name}: nothing inside node_modules was read");
+        }
+    }
+}

@@ -154,7 +154,7 @@ fn ensure_watcher(state: &AppState) {
             *running = Some(handle);
             if prior_observations {
                 for root in roots {
-                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once its whole folder reads unchanged, or after a checksum comparison finds no change. A changed or unreadable folder stays in Needs attention.") {
+                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once everything the app reads in its folder is unchanged, or after a checksum comparison finds no change. Generated folders the app does not read (node_modules, caches, build output) are not part of this check; only their presence and their own entry in the parent folder are compared. A changed or unreadable folder stays in Needs attention.") {
                         if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); }
                     }
                 }
