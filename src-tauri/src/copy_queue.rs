@@ -36,6 +36,18 @@ const LINK_SKIP: &str = "Links, reparse paths and offline data are outside the c
 const APP_SKIP_PLAN: &str = "App artifacts are outside the copy scope";
 const APP_SKIP_COPY: &str = "This entry is excluded from migration copying.";
 const BUFFER_BYTES: usize = 1024 * 1024;
+// How long a fence open that hits a sharing violation (for example a journal
+// save renaming into that folder) is retried before it becomes an issue.
+#[cfg(not(test))]
+const GUARD_SHARING_RETRY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const GUARD_SHARING_RETRY: Duration = Duration::from_millis(1000);
+// How long a worker holding no handles waits for a waiting save before it
+// takes the guards for its next entry.
+#[cfg(not(test))]
+const SAVE_GAP_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SAVE_GAP_WAIT: Duration = Duration::from_millis(1000);
 const PAUSED: &str = "Copy paused";
 const SCOPE: &str = "Copies eligible regular files and empty folders. Each new file's unnamed data stream is checked with SHA-256. A downloaded file's Zone.Identifier (\"from the internet\") label stream is not copied; each file copied without it is counted in zoneLabelsLeftBehind. Files with any other additional stream, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
 
@@ -772,6 +784,7 @@ impl CopyQueue {
         }
         let (volume, relative, _) = filesystem::identify(path, volumes)?;
         validate_relative(&relative)?;
+        self.leave_gap_for_waiting_save();
         let (guarded, guards) = guard_source(path, volume)?;
         let metadata = guards
             .last()
@@ -846,6 +859,13 @@ impl CopyQueue {
         Ok(())
     }
 
+    /// Called only where this worker holds no source or destination handle
+    /// (the fixture-wide guards in `run` share writes and do not block saves).
+    fn leave_gap_for_waiting_save(&self) {
+        crate::store::SAVE_SIGNAL
+            .wait_until_clear(SAVE_GAP_WAIT, || self.cancel.load(Ordering::SeqCst));
+    }
+
     fn check_cancel(&self) -> Result<(), String> {
         if self.cancel.load(Ordering::SeqCst) {
             Err(PAUSED.into())
@@ -858,6 +878,7 @@ impl CopyQueue {
         if let Ok(mut state) = self.progress.lock() {
             state.current_path = Some(job.source.clone());
         }
+        self.leave_gap_for_waiting_save();
         let result = self.copy_one(db, job, volumes, destination);
         match result {
             Ok(outcome) => {
@@ -1437,8 +1458,11 @@ fn hold_entry(path: &Path, create: bool, directory: bool, read_only: bool) -> Re
 /// component (a source ancestor or a destination folder) that is a link,
 /// reparse point or offline entry is a failure, never a policy skip.
 fn hold_entry_as(path: &Path, create: bool, directory: bool, read_only: bool, leaf: bool) -> Result<File, String> {
-    let open = || {
-        OpenOptions::new()
+    // A save renaming into this folder briefly holds it open for writing, which
+    // this read-only fence refuses with a sharing violation: retry, bounded.
+    let started = std::time::Instant::now();
+    let open = || loop {
+        let opened = OpenOptions::new()
             // Directory-list (or file-data read) access activates sharing checks.
             // Attribute-only handles do not reliably fence writes and renames.
             .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
@@ -1452,7 +1476,13 @@ fn hold_entry_as(path: &Path, create: bool, directory: bool, read_only: bool, le
                     | FILE_FLAG_OPEN_REPARSE_POINT
                     | FILE_FLAG_OPEN_NO_RECALL,
             )
-            .open(path)
+            .open(path);
+        match opened {
+            Err(problem) if problem.raw_os_error() == Some(32) && started.elapsed() < GUARD_SHARING_RETRY => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => break other,
+        }
     };
     let file = match open() {
         Ok(file) => file,
@@ -2288,6 +2318,124 @@ mod tests {
         }
         assert!(!root.join(r"destination\Streams\both.bin").exists());
         assert!(!root.join(r"destination\Streams\other.bin").exists());
+    }
+
+    /// A journal in the source folder above `f.txt`, as in fixture mode and
+    /// as for any copy below the real journal's folder.
+    fn journal_above_a_source_file() -> (PathBuf, Vec<Volume>, PathBuf, crate::store::Store) {
+        let (root, volumes, _, _) = fixture();
+        let folder = root.join("source");
+        let file = folder.join("f.txt");
+        fs::write(&file, b"f").unwrap();
+        let journal = folder.join("data.json");
+        let store = crate::store::Store::open(journal.clone(), &volumes[0].root).unwrap();
+        (file, volumes, journal, store)
+    }
+
+    fn saved_on_disk(journal: &Path) -> Value {
+        let doc: Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+        crate::store::validate(&doc).unwrap();
+        doc
+    }
+
+    #[test]
+    fn a_journal_save_waits_for_source_guards_on_its_folder_and_then_succeeds() {
+        let (file, volumes, journal, mut store) = journal_above_a_source_file();
+        let guards = guard_source(&file.to_string_lossy(), &volumes[0]).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1200));
+            drop(guards);
+        });
+        let mut candidate = store.doc.clone();
+        candidate["savedWhileCopying"] = json!("kept");
+        let started = Instant::now();
+        let saved = store.commit(candidate).unwrap();
+        release.join().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1000), "the save had to wait for the fence");
+        assert_eq!(saved["savedWhileCopying"], "kept");
+        assert_eq!(saved_on_disk(&journal), saved);
+    }
+
+    #[test]
+    fn a_journal_save_gives_up_at_its_deadline_without_changing_the_journal() {
+        let (file, volumes, journal, mut store) = journal_above_a_source_file();
+        let before = fs::read(&journal).unwrap();
+        let doc = store.doc.clone();
+        let guards = guard_source(&file.to_string_lossy(), &volumes[0]).unwrap();
+        let mut candidate = doc.clone();
+        candidate["savedWhileCopying"] = json!("not yet");
+        let failed = store.commit(candidate.clone()).unwrap_err();
+        drop(guards);
+        assert!(failed.starts_with("Save failed: "), "{failed}");
+        assert!(failed.contains("os error 32"), "{failed}");
+        assert!(failed.contains("holding this folder open"), "{failed}");
+        assert!(failed.contains("save can be retried"), "{failed}");
+        assert!(failed.contains("Pending data retained at"), "{failed}");
+        assert_eq!(store.doc, doc);
+        assert_eq!(fs::read(&journal).unwrap(), before);
+        saved_on_disk(&journal);
+        let saved = store.commit(candidate).unwrap();
+        assert_eq!(saved["savedWhileCopying"], "not yet");
+        assert_eq!(saved_on_disk(&journal), saved);
+    }
+
+    #[test]
+    fn a_source_guard_waits_briefly_for_a_folder_held_open_for_adding_a_file() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+        let (file, volumes, _, _store) = journal_above_a_source_file();
+        // What MoveFileEx opens on the target folder for the journal's rename.
+        let add = || {
+            OpenOptions::new()
+                .access_mode(FILE_ADD_FILE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(file.parent().unwrap())
+                .unwrap()
+        };
+        let writer = add();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(writer);
+        });
+        guard_source(&file.to_string_lossy(), &volumes[0]).unwrap();
+        release.join().unwrap();
+
+        let writer = add();
+        let started = Instant::now();
+        let failed = guard_source(&file.to_string_lossy(), &volumes[0]).map(|_| ()).unwrap_err();
+        drop(writer);
+        assert!(failed.contains("os error 32"), "{failed}");
+        assert!(started.elapsed() >= GUARD_SHARING_RETRY, "the retry is bounded, not skipped");
+    }
+
+    #[test]
+    fn a_copy_pass_and_frequent_journal_saves_in_the_folder_above_do_not_fail_each_other() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(&source).unwrap();
+        for index in 0..300 {
+            fs::write(source.join(format!("file-{index:03}.txt")), format!("bytes {index}")).unwrap();
+        }
+        let journal = root.join(r"source\data.json");
+        let mut store = crate::store::Store::open(journal.clone(), &volumes[0].root).unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let (mut saves, mut last) = (0u64, Value::Null);
+        while queue.status().unwrap()["running"] == true || saves == 0 {
+            let mut candidate = store.doc.clone();
+            candidate["saveCounter"] = json!(saves);
+            last = store.commit(candidate).unwrap_or_else(|e| panic!("save {saves} failed: {e}"));
+            saves += 1;
+            thread::sleep(Duration::from_millis(3));
+        }
+        let status = wait(&queue);
+        assert_eq!(status["failed"], 0, "{status}");
+        assert_eq!(status["phase"], "complete", "{status}");
+        assert_eq!(status["copied"], 300, "{status}");
+        assert!(saves > 1, "{saves}");
+        assert_eq!(saved_on_disk(&journal), last);
+        assert_eq!(fs::read(root.join(r"destination\Project\file-299.txt")).unwrap(), b"bytes 299");
     }
 
     #[test]

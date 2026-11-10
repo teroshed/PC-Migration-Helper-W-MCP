@@ -6,7 +6,68 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Condvar, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
+
+/// How long a save keeps retrying a replacement that fails with a sharing
+/// violation (os error 32), e.g. while a copy holds the journal's folder.
+#[cfg(not(test))]
+const SAVE_SHARING_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const SAVE_SHARING_DEADLINE: Duration = Duration::from_millis(2500);
+
+/// Process-wide "a save is waiting for a folder" signal. A save raises it while
+/// it retries a sharing violation and clears it when it succeeds or gives up.
+/// Its mutex is never held across file I/O or a sleep.
+pub(crate) struct SaveSignal {
+    waiting: Mutex<usize>,
+    cleared: Condvar,
+}
+
+pub(crate) static SAVE_SIGNAL: SaveSignal = SaveSignal::new();
+
+impl SaveSignal {
+    const fn new() -> Self {
+        Self { waiting: Mutex::new(0), cleared: Condvar::new() }
+    }
+
+    fn raise(&self) -> SaveWaiting<'_> {
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        SaveWaiting(self)
+    }
+
+    pub(crate) fn waiting(&self) -> usize {
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For copy workers holding no file handles: waits until no save is
+    /// waiting, `limit` passes, or `stop()` is true, whichever comes first.
+    pub(crate) fn wait_until_clear(&self, limit: Duration, stop: impl Fn() -> bool) {
+        let deadline = Instant::now() + limit;
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        while *waiting > 0 && !stop() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            waiting = self
+                .cleared
+                .wait_timeout(waiting, left.min(Duration::from_millis(50)))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+struct SaveWaiting<'a>(&'a SaveSignal);
+
+impl Drop for SaveWaiting<'_> {
+    fn drop(&mut self) {
+        *self.0.waiting.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.cleared.notify_all();
+    }
+}
 
 pub fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -552,6 +613,17 @@ fn replace(
     to: &Path,
     before_replace: &mut impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
+    replace_with(from, to, before_replace, &SAVE_SIGNAL, SAVE_SHARING_DEADLINE)
+}
+
+#[cfg(windows)]
+fn replace_with(
+    from: &Path,
+    to: &Path,
+    before_replace: &mut impl FnMut() -> Result<(), String>,
+    signal: &SaveSignal,
+    sharing_deadline: Duration,
+) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -561,8 +633,13 @@ fn replace(
     // A scanner or another reader may briefly omit FILE_SHARE_DELETE. Retry only
     // these known noncommitted lock failures, with the same synced payload.
     // The caller's guard runs again before every attempt to protect external edits.
+    // A sharing violation (32) also arises while a copy holds the destination
+    // folder open as a fence; that one keeps retrying until `sharing_deadline`
+    // and raises `signal` so copy workers leave a gap between files.
     const BACKOFF_MS: [u64; 8] = [10, 20, 40, 80, 160, 160, 160, 160];
-    for attempt in 0..=BACKOFF_MS.len() {
+    let started = Instant::now();
+    let mut waiting = None;
+    for attempt in 0.. {
         before_replace()?;
         if unsafe {
             MoveFileExW(
@@ -575,15 +652,46 @@ fn replace(
             return Ok(());
         }
         let problem = std::io::Error::last_os_error();
+        let sharing = problem.raw_os_error() == Some(32);
         let transient = matches!(problem.raw_os_error(), Some(32 | 33))
             || (problem.raw_os_error() == Some(5)
                 && (has_delete_sharing_conflict(from) || has_delete_sharing_conflict(to)));
-        if !transient || attempt == BACKOFF_MS.len() {
+        let pause = match BACKOFF_MS.get(attempt) {
+            Some(&ms) => ms,
+            None if sharing && started.elapsed() < sharing_deadline => 160,
+            None => 0,
+        };
+        if !transient || pause == 0 {
+            if sharing && has_folder_sharing_conflict(to) {
+                return Err(format!("{problem}. A copy in progress (or another program) is holding this folder open; this file was not replaced and the save can be retried"));
+            }
             return Err(error(problem));
         }
-        std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+        if sharing && waiting.is_none() {
+            waiting = Some(signal.raise());
+        }
+        std::thread::sleep(Duration::from_millis(pause));
     }
     unreachable!("replacement returns on success or the final attempt")
+}
+
+/// True when the folder that receives `path` cannot currently be opened for
+/// adding a file, as a rename into it would need.
+#[cfg(windows)]
+fn has_folder_sharing_conflict(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let Some(folder) = path.parent() else { return false };
+    OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+        .err()
+        .is_some_and(|problem| problem.raw_os_error() == Some(32))
 }
 
 #[cfg(windows)]
@@ -737,6 +845,58 @@ mod tests {
         drop(reader);
         assert_eq!(fs::read(&path).unwrap(), before);
     }
+    #[cfg(windows)]
+    #[test]
+    fn the_save_waiting_signal_is_raised_while_retrying_and_cleared_after_success_and_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        };
+        let path = fixture("save-signal");
+        let folder = path.parent().unwrap().to_path_buf();
+        // The copy engine's read-only fence on a folder above the file it copies.
+        let fence = || {
+            OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&folder)
+                .unwrap()
+        };
+        let pending = |name: &str| {
+            let from = folder.join(name);
+            fs::write(&from, name).unwrap();
+            from
+        };
+        let signal = SaveSignal::new();
+        let held = fence();
+        let from = pending("first.tmp");
+        let saved = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while signal.waiting() == 0 {
+                    assert!(Instant::now() < deadline, "the retrying save never raised the signal");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(held);
+            });
+            replace_with(&from, &path, &mut || Ok(()), &signal, Duration::from_secs(5))
+        });
+        saved.unwrap();
+        assert_eq!(signal.waiting(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"first.tmp");
+
+        let held = fence();
+        let from = pending("second.tmp");
+        let failed = replace_with(&from, &path, &mut || Ok(()), &signal, Duration::from_millis(300))
+            .unwrap_err();
+        drop(held);
+        assert!(failed.contains("holding this folder open"), "{failed}");
+        assert_eq!(signal.waiting(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"first.tmp");
+        assert_eq!(fs::read(&from).unwrap(), b"second.tmp");
+    }
+
     fn fixture(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "migration-master-{label}-{}",
