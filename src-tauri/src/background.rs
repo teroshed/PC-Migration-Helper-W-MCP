@@ -246,7 +246,10 @@ pub fn background_request_exit(app: tauri::AppHandle) -> Result<Value, String> {
 }
 #[tauri::command]
 pub fn background_cancel_exit(state: State<'_, Shared>, ticket: u64) -> Result<(), String> {
-    cancel_exit(&state, ticket)
+    cancel_exit(&state, ticket)?;
+    // Restarted monitoring records a new gap; re-check the assertions it covers.
+    crate::manual_backup::start_recheck(state.inner());
+    Ok(())
 }
 #[tauri::command]
 pub fn background_hide(app: tauri::AppHandle, state: State<'_, Shared>) -> Result<(), String> {
@@ -287,6 +290,7 @@ pub fn drain_exit(
         s.audit.pause();
         s.copy_queue.pause();
         s.mirrors.cancel();
+        s.recheck.cancel();
     }
     let result: Result<Value, String> = (|| {
         let deadline = std::time::Instant::now() + timeout;

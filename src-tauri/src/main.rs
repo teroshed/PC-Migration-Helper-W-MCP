@@ -43,6 +43,7 @@ struct AppState {
     watcher: Mutex<Option<watcher::WatchHandle>>,
     watcher_fault: Arc<Mutex<Option<String>>>,
     monitoring: Arc<manual_backup::Monitoring>,
+    recheck: manual_backup::Recheck,
     exclusions: Vec<String>,
     data_path: PathBuf,
     fixture: bool,
@@ -149,7 +150,7 @@ fn ensure_watcher(state: &AppState) {
             *running = Some(handle);
             if prior_observations {
                 for root in roots {
-                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. \"Already on F:\" and manual-confirmed marks below this root need attention until a fresh inventory scan or checksum comparison of their folders shows nothing changed.") {
+                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once its whole folder reads unchanged, or after a checksum comparison finds no change. A changed or unreadable folder stays in Needs attention.") {
                         if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); }
                     }
                 }
@@ -1595,6 +1596,7 @@ fn main() {
         watcher: Mutex::new(None),
         watcher_fault: Arc::new(Mutex::new(None)),
         monitoring: Arc::default(),
+        recheck: manual_backup::Recheck::default(),
         exclusions,
         data_path,
         fixture: fixture.is_some(),
@@ -1621,6 +1623,7 @@ fn main() {
         .setup(move |app| {
             ensure_gateway(&state);
             ensure_watcher(&state);
+            manual_backup::start_recheck(&state);
             let title = if fixture.is_some() {
                 "PC Migration Helper — Test fixture"
             } else {
@@ -2143,6 +2146,66 @@ mod tests {
             assert_eq!(effective_status(&s, &work), status, "{status}");
         }
     }
+
+    fn wait_recheck(s: &AppState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.recheck.running() {
+            assert!(std::time::Instant::now() < deadline, "The background re-check did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn inventory_queue(s: &AppState) -> (Vec<(String, String, i64)>, String) {
+        let db = s.index.connect().unwrap();
+        let mut q = db.prepare("SELECT path,state,priority FROM queue ORDER BY path").unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        let scan = db.query_row("SELECT value FROM meta WHERE key='scan'", [], |r| r.get(0)).unwrap();
+        (rows, scan)
+    }
+
+    #[test]
+    fn the_background_recheck_restores_unchanged_assertions_and_keeps_a_paused_scan_queue() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            let s = Arc::new(s);
+            let root = s.volumes[0].root.clone();
+            s.index.connect().unwrap().execute(
+                "INSERT INTO queue(path,state,priority) VALUES(?1,'done',0),(?2,'pending',1),(?3,'pending',0)",
+                rusqlite::params![root, work.to_string_lossy(), format!("{root}\\Other")],
+            ).unwrap();
+            s.index.connect().unwrap().execute("UPDATE meta SET value=?1 WHERE key='scan'",
+                [json!({"status":"paused","roots":[root],"includeGenerated":false,"processed":1}).to_string()]).unwrap();
+            let paused = inventory_queue(&s);
+            restart_gap(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}");
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(effective_status(&s, &work), status, "{status}: restored with no manual scan");
+            assert_eq!(inventory_queue(&s), paused, "{status}: the paused inventory is untouched");
+        }
+    }
+
+    #[test]
+    fn the_background_recheck_yields_to_a_running_inventory_and_to_exit_and_idles_without_assertions() {
+        let idle = Arc::new(fixture());
+        manual_backup::start_recheck(&idle);
+        assert!(!idle.recheck.running(), "nothing starts without a backup assertion");
+
+        let (s, work) = asserted_work("on-external");
+        let s = Arc::new(s);
+        restart_gap(&s);
+        s.index.running.store(true, Ordering::SeqCst);
+        manual_backup::start_recheck(&s);
+        wait_recheck(&s);
+        s.index.running.store(false, Ordering::SeqCst);
+        assert_eq!(effective_status(&s, &work), "attention", "a running inventory owns enumeration");
+
+        let ticket = background::begin_exit(&s).unwrap()["ticket"].as_u64().unwrap();
+        manual_backup::start_recheck(&s);
+        wait_recheck(&s);
+        background::cancel_exit(&s, ticket).unwrap();
+        assert_eq!(effective_status(&s, &work), "attention", "a requested exit stops the re-check");
+    }
     /// Process-unique suffix for test folders: the counter keeps names distinct
     /// even when two tests read the same nanosecond.
     pub(crate) fn unique_id() -> String {
@@ -2204,6 +2267,7 @@ mod tests {
             watcher: Mutex::new(None),
             watcher_fault: Arc::new(Mutex::new(None)),
             monitoring: Arc::default(),
+            recheck: manual_backup::Recheck::default(),
             exclusions: Vec::new(),
             data_path,
             fixture: true,

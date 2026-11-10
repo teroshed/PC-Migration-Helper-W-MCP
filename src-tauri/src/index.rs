@@ -17,6 +17,7 @@ use std::{
 
 const MISSING: &str = "Missing or changed type since the previous observation; retained for review";
 const LINK: &str = "Reparse point/link intentionally not followed; target coverage unknown";
+pub(crate) const SCAN_OWNS_ENUMERATION: &str = "The running inventory owns directory enumeration.";
 #[derive(Clone, Default)]
 struct PriorityPlan {
     revision: u64,
@@ -316,6 +317,34 @@ impl Index {
             return Err("The running inventory owns branch enumeration.".into());
         }
         self.refresh_with_limit(path, volumes, None, true, Some(entry_limit))
+    }
+
+    /// Re-observe one directory outside the inventory queue, as a background check.
+    /// Refused while an inventory runs; holding the coordinator lock keeps one from
+    /// starting meanwhile, so this never adds to, claims or reorders the queue.
+    pub(crate) fn refresh_outside_scan(
+        &self,
+        path: &str,
+        volumes: &[Volume],
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let _coordinator = self.worker_handle.lock().map_err(error)?;
+        if self.running.load(Ordering::SeqCst) {
+            return Err(SCAN_OWNS_ENUMERATION.into());
+        }
+        self.refresh_with_limit(path, volumes, Some(cancel), false, None)
+    }
+
+    /// Up to `limit` folders at or below `path`, after `after` in path order, that
+    /// have a complete earlier observation. Folders never enumerated (such as skipped
+    /// generated folders), absent folders, links and unreadable folders are left out.
+    pub(crate) fn observed_folders(&self, path: &str, after: &str, limit: usize) -> Result<Vec<String>, String> {
+        let low = format!("{}\\", path.trim_end_matches('\\'));
+        let high = format!("{low}\u{10ffff}");
+        let db = self.connect()?;
+        let mut q = db.prepare("SELECT path FROM directories WHERE (path=?1 OR (path>=?2 AND path<?3)) AND path>?4 AND observed_at IS NOT NULL AND problem IS NULL ORDER BY path LIMIT ?5").map_err(error)?;
+        let rows = q.query_map(params![path, low, high, after, limit as i64], |r| r.get(0)).map_err(error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(error)
     }
 
     fn refresh_with_limit(
