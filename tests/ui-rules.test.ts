@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, isUndoShortcut, knownResultsFooter, noteEditState, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -60,4 +60,11 @@ test('known-folder search footer shows the result count and the 500 cap', () => 
   assert.equal(knownResultsFooter(1), '1 result');
   assert.equal(knownResultsFooter(499), '499 results');
   assert.equal(knownResultsFooter(500), 'First 500 results');
+});
+
+test('plural picks the singular form only for exactly one', () => {
+  assert.equal(plural(1, 'entry', 'entries'), 'entry');
+  assert.equal(plural(0, 'entry', 'entries'), 'entries');
+  assert.equal(plural(2, 'entry', 'entries'), 'entries');
+  assert.equal(plural(1001, 'issue', 'issues'), 'issues');
 });

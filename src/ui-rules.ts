@@ -38,5 +38,10 @@ export const KNOWN_SEARCH_LIMIT = 500;
 export function knownResultsFooter(count: number | null): string {
   if (count === null) return 'Searching…';
   if (count >= KNOWN_SEARCH_LIMIT) return `First ${KNOWN_SEARCH_LIMIT.toLocaleString()} results`;
-  return `${count.toLocaleString()} ${count === 1 ? 'result' : 'results'}`;
+  return `${count.toLocaleString()} ${plural(count, 'result', 'results')}`;
+}
+
+// Singular/plural noun for a count: "1 entry", "2 entries". Callers format the number themselves.
+export function plural(count: number, one: string, many: string): string {
+  return count === 1 ? one : many;
 }

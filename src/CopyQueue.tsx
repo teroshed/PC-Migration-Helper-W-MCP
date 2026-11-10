@@ -4,7 +4,7 @@ import { Copy, ListOrdered, Pause, TriangleAlert, X } from 'lucide-react';
 import { record } from './model';
 import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
-import { cappedListNote } from './ui-rules';
+import { cappedListNote, plural } from './ui-rules';
 
 type CopyMode = 'ordered' | 'all' | 'last-moment';
 
@@ -394,7 +394,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
   }}>
     <div className="copy-queue-toolbar">
       <button type="button" ref={countRef} className="copy-queue-count" aria-expanded={details} onClick={() => setDetails(!details)}>
-        <Copy size={16}/><strong>{marked.toLocaleString()} entries marked for migration now</strong>
+        <Copy size={16}/><strong>{marked.toLocaleString()} {plural(marked, 'entry', 'entries')} marked for migration now</strong>
       </button>
       <div className="copy-queue-actions">
         <button type="button" disabled={!ready || !marked} onClick={() => void control('start', 'ordered').catch(() => {})}><ListOrdered size={15}/>Start Copying In Order</button>
@@ -419,13 +419,13 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
         onClick={() => setSeparateSource(firstIssue.path)}>Review separate copy</button>}
     </div>}
     {phase === 'paused' && !copyProblem && <p className="copy-queue-status" role="status">Copy paused. You can start another pass or close the window.</p>}
-    {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : `${status?.copied ?? 0} copied · ${status?.skipped ?? 0} already present · ${status?.failed ?? 0} issues`}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
+    {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : `${status?.copied ?? 0} copied · ${status?.skipped ?? 0} already present · ${status?.failed ?? 0} ${plural(status?.failed ?? 0, 'issue', 'issues')}`}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
     {details && <div className="copy-queue-popover">
       <div className="copy-queue-destination">
         <strong>{queue?.destination.available ? `Destination ${queue.destination.root}` : 'Destination unavailable'}</strong>
         <p>{queue?.destination.problem || 'Copies retain the path below the source drive. Existing files with different contents are left in place.'}</p>
         <p>A copy run uses the marks saved when it starts. Auto-copy starts off each time the window opens, and Pause turns it off.</p>
-        {status && phase !== 'idle' && <p>{status.copied} copied · {status.skipped} already present · {status.failed} issues</p>}
+        {status && phase !== 'idle' && <p>{status.copied} copied · {status.skipped} already present · {status.failed} {plural(status.failed, 'issue', 'issues')}</p>}
       </div>
       <div className="copy-queue-list-frame">
         <div ref={listRef} className="copy-queue-list" tabIndex={0} aria-label="Marked copy entries">
