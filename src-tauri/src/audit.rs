@@ -1268,6 +1268,47 @@ impl Audit {
         }
         Ok(false)
     }
+    /// Observed source changes at or below `path` after `since`: audit rows and live
+    /// watcher events. Unlike `changed_below`, an unobserved interval (coverage gap)
+    /// is not a change here; `gap_since` reports it separately.
+    pub(crate) fn changed_since(&self, path: &str, since: &str) -> Result<bool, String> {
+        let db = self.connect()?;
+        let (low, high) = prefix_range(path);
+        for table in ["files", "dirs", "watch_changes"] {
+            let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)){} LIMIT 1",if table=="watch_changes"{" AND kind<>'coverage-gap'"}else{""});
+            if db.query_row(&sql, params![since, path, low, high], |r| r.get::<_, i64>(0)).optional().map_err(error)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Time of the newest unobserved interval recorded after `since` that covers
+    /// `path`: a gap at the path, at an ancestor (a whole watched root) or below it.
+    pub(crate) fn gap_since(&self, path: &str, since: &str) -> Result<Option<String>, String> {
+        let db = self.connect()?;
+        let mut q = db
+            .prepare("SELECT path,changed_at FROM watch_changes WHERE changed_at>?1 AND kind='coverage-gap'")
+            .map_err(error)?;
+        let mut newest: Option<String> = None;
+        for row in q.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(error)? {
+            let (gap, at) = row.map_err(error)?;
+            if (filesystem::under(path, &gap) || filesystem::under(&gap, path))
+                && newest.as_ref().is_none_or(|newest| at > *newest)
+            {
+                newest = Some(at);
+            }
+        }
+        Ok(newest)
+    }
+    /// Content evidence for a folder after `after`: every folder at or below `path`
+    /// finished discovery in a checksum run that started after `after`, and every file
+    /// discovered there has a stable digest (the completeness `stats_for` reports).
+    pub(crate) fn checksum_complete_after(&self, path: &str, after: &str) -> Result<bool, String> {
+        let db = self.connect()?;
+        let (low, high) = prefix_range(path);
+        let (own, unfinished, discovered, settled, failed, gaps): (i64, i64, i64, i64, i64, i64) = db.query_row("SELECT coalesce(sum(path=?1),0),coalesce(sum(state<>'done' OR run NOT IN (SELECT id FROM runs WHERE started_at>?4)),0),coalesce(sum(discovered),0),coalesce(sum(hashed+failed),0),coalesce(sum(failed),0),coalesce(sum(gaps),0) FROM dirs WHERE state<>'missing' AND (path=?1 OR (path>=?2 COLLATE NOCASE AND path<?3 COLLATE NOCASE))",params![path,low,high,after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(error)?;
+        Ok(own > 0 && unfinished == 0 && settled == discovered && failed == 0 && gaps == 0)
+    }
 }
 
 fn sequence(db: &Connection) -> Result<i64, String> {

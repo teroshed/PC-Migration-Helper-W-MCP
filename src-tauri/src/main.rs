@@ -42,6 +42,7 @@ struct AppState {
     audit: Arc<audit::Audit>,
     watcher: Mutex<Option<watcher::WatchHandle>>,
     watcher_fault: Arc<Mutex<Option<String>>>,
+    monitoring: Arc<manual_backup::Monitoring>,
     exclusions: Vec<String>,
     data_path: PathBuf,
     fixture: bool,
@@ -103,6 +104,7 @@ fn ensure_watcher(state: &AppState) {
     }
     let audit = state.audit.clone();
     let fault = state.watcher_fault.clone();
+    let monitoring = state.monitoring.clone();
     let callback = Arc::new(move |event: watcher::WatchEvent| {
         let result = match event {
             watcher::WatchEvent::Changed {
@@ -110,8 +112,11 @@ fn ensure_watcher(state: &AppState) {
                 path,
                 kind,
             } => audit.record_watch_change(&path, kind.as_str()),
-            watcher::WatchEvent::RescanRequired { root, reason }
-            | watcher::WatchEvent::Unavailable { root, reason } => {
+            watcher::WatchEvent::RescanRequired { root, reason } => {
+                audit.record_watch_gap(&root, &reason)
+            }
+            watcher::WatchEvent::Unavailable { root, reason } => {
+                monitoring.stopped(&root);
                 audit.record_watch_gap(&root, &reason)
             }
         };
@@ -138,18 +143,22 @@ fn ensure_watcher(state: &AppState) {
                     .any(|decision| matches!(decision["status"].as_str(), Some("on-external" | "manual-confirmed")))
             })
         });
+    state.monitoring.starting();
     match watcher::start(roots.clone(), state.exclusions.clone(), callback) {
         Ok(handle) => {
             *running = Some(handle);
             if prior_observations {
                 for root in roots {
-                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed; run a fresh count and checksum comparison to restore source coverage.") {
+                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. \"Already on F:\" and manual-confirmed marks below this root need attention until a fresh inventory scan or checksum comparison of their folders shows nothing changed.") {
                         if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); }
                     }
                 }
             }
         }
         Err(problem) => {
+            for root in &roots {
+                state.monitoring.stopped(root);
+            }
             if state.audit.record_watch_gap("", &problem).is_err() {
                 if let Ok(mut fault) = state.watcher_fault.lock() {
                     *fault = Some(problem);
@@ -224,12 +233,7 @@ fn recorded_effective_cached(
                 .as_str()
                 .is_some_and(|f| f != e.fingerprint)
                 || decision["decidedAt"].as_str().is_some_and(|date| {
-                    s.index.changed_below(&e.path, date).unwrap_or(true)
-                        || s.audit.changed_below(&e.path, date).unwrap_or(true)
-                        || s.watcher_fault
-                            .lock()
-                            .map(|fault| fault.is_some())
-                            .unwrap_or(true)
+                    !manual_backup::unchanged_since(s, &e.path, e.kind == "folder", date)
                 });
             if stale {
                 status = "attention";
@@ -1590,6 +1594,7 @@ fn main() {
         audit,
         watcher: Mutex::new(None),
         watcher_fault: Arc::new(Mutex::new(None)),
+        monitoring: Arc::default(),
         exclusions,
         data_path,
         fixture: fixture.is_some(),
@@ -1979,6 +1984,165 @@ mod tests {
             "The persisted root-wide coverage gap must survive clearing the in-memory failure"
         );
     }
+
+    #[test]
+    fn backup_confirmations_recover_after_a_restart_gap_and_a_fresh_unchanged_pass() {
+        for status in ["on-external", "manual-confirmed"] {
+            let s = fixture();
+            let parent = PathBuf::from(&s.volumes[0].root).join("Work");
+            std::fs::write(parent.join("content.txt"), b"same bytes").unwrap();
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            let parent = parent.to_string_lossy().to_string();
+            apply(&s, &format!("confirm-{status}"), json!({"type":"classify","path":parent,"status":status}));
+            assert_eq!(details_service(&s, parent.clone()).unwrap()["effective"]["status"], status);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+
+            // ensure_watcher() does this at every launch, and background exit does it at every close.
+            s.audit.record_watch_gap("", "Fixture: the app was closed and reopened").unwrap();
+            assert_eq!(
+                details_service(&s, parent.clone()).unwrap()["effective"]["status"],
+                "attention",
+                "{status}: an unobserved interval should ask for review"
+            );
+
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            audit_control_service(&s, "start", "all", None).unwrap();
+            let pass = wait_audit(&s);
+            assert_eq!(pass["failedLeaves"], 0);
+            assert_eq!(
+                details_service(&s, parent).unwrap()["effective"]["status"],
+                status,
+                "{status}: a later complete pass that found no change must be able to clear a restart-only gap"
+            );
+        }
+    }
+
+    const ASSERTIONS: [&str; 2] = ["on-external", "manual-confirmed"];
+    fn pause() {
+        // Saved times have millisecond precision; keep each step in a later millisecond.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    /// Observe `folder` and every folder below it in the inventory, as a scan does.
+    fn observe_tree(s: &AppState, folder: &std::path::Path) {
+        s.index.refresh(&folder.to_string_lossy(), &s.volumes, None, false).unwrap();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                observe_tree(s, &entry.path());
+            }
+        }
+    }
+    /// `Work` holds a file and a subfolder with a file, all inventoried, then is
+    /// asserted with `status`.
+    fn asserted_work(status: &str) -> (AppState, PathBuf) {
+        let s = fixture();
+        let work = PathBuf::from(&s.volumes[0].root).join("Work");
+        std::fs::write(work.join("content.txt"), b"same bytes").unwrap();
+        std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+        observe_tree(&s, &work);
+        pause();
+        apply(&s, &format!("assert-{status}"), json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
+        assert_eq!(effective_status(&s, &work), status);
+        pause();
+        (s, work)
+    }
+    fn effective_status(s: &AppState, path: &std::path::Path) -> Value {
+        details_service(s, path.to_string_lossy().into_owned()).unwrap()["effective"]["status"].clone()
+    }
+    fn restart_gap(s: &AppState) {
+        s.audit.record_watch_gap("", "Fixture: the app was closed and reopened").unwrap();
+        pause();
+    }
+
+    #[test]
+    fn backup_confirmations_recover_through_a_complete_metadata_reobservation_alone() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            restart_gap(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}");
+            s.index.refresh(&work.to_string_lossy(), &s.volumes, None, false).unwrap();
+            assert_eq!(effective_status(&s, &work), "attention",
+                "{status}: a subfolder not re-observed after the gap leaves it unproven");
+            observe_tree(&s, &work);
+            assert_eq!(effective_status(&s, &work), status,
+                "{status}: an unchanged re-observation of the whole folder restores the mark");
+
+            restart_gap(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: a second gap needs a second check");
+            observe_tree(&s, &work);
+            assert_eq!(effective_status(&s, &work), status, "{status}");
+        }
+    }
+
+    #[test]
+    fn changes_made_while_the_app_was_closed_keep_backup_confirmations_in_attention() {
+        fn set_mtime(file: &std::path::Path, seconds: u64) {
+            let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(file).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified + std::time::Duration::from_secs(seconds)))
+                .unwrap();
+        }
+        let changes: [(&str, fn(&std::path::Path)); 4] = [
+            ("added", |work| std::fs::write(work.join("Child").join("new.txt"), b"new").unwrap()),
+            ("removed", |work| std::fs::remove_file(work.join("Child").join("kept.txt")).unwrap()),
+            ("resized", |work| std::fs::write(work.join("content.txt"), b"different length").unwrap()),
+            ("retimed", |work| set_mtime(&work.join("content.txt"), 5)),
+        ];
+        for status in ASSERTIONS {
+            for (change, make) in changes {
+                let (s, work) = asserted_work(status);
+                restart_gap(&s);
+                make(&work); // No watcher event: the app was closed.
+                pause();
+                observe_tree(&s, &work);
+                assert_eq!(effective_status(&s, &work), "attention", "{status}: file {change} while closed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_watcher_change_after_a_backup_confirmation_stays_stale_through_later_checks() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            s.audit.record_watch_change(&work.join("Child").join("kept.txt").to_string_lossy(), "modified").unwrap();
+            pause();
+            assert_eq!(effective_status(&s, &work), "attention", "{status}");
+            restart_gap(&s);
+            observe_tree(&s, &work);
+            assert_eq!(effective_status(&s, &work), "attention",
+                "{status}: a re-observation after a gap does not clear an observed change");
+        }
+    }
+
+    #[test]
+    fn a_file_backup_confirmation_is_judged_by_its_own_fingerprint_across_a_gap() {
+        for status in ASSERTIONS {
+            let s = fixture();
+            let file = PathBuf::from(&s.volumes[0].root).join("Work").join("content.txt");
+            std::fs::write(&file, b"same bytes").unwrap();
+            apply(&s, &format!("assert-file-{status}"), json!({"type":"classify","path":file.to_string_lossy(),"status":status}));
+            pause();
+            restart_gap(&s);
+            assert_eq!(effective_status(&s, &file), status, "{status}: a gap alone leaves an unchanged file current");
+            std::fs::write(&file, b"different length").unwrap();
+            assert_eq!(effective_status(&s, &file), "attention", "{status}: a changed size is stale");
+        }
+    }
+
+    #[test]
+    fn backup_confirmations_need_live_monitoring_of_their_root() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            s.monitoring.stopped(&s.volumes[0].root);
+            restart_gap(&s);
+            observe_tree(&s, &work);
+            assert_eq!(effective_status(&s, &work), "attention",
+                "{status}: while monitoring is down the unobserved interval is still open");
+            s.monitoring.starting();
+            assert_eq!(effective_status(&s, &work), status, "{status}");
+        }
+    }
     /// Process-unique suffix for test folders: the counter keeps names distinct
     /// even when two tests read the same nanosecond.
     pub(crate) fn unique_id() -> String {
@@ -2039,6 +2203,7 @@ mod tests {
             audit,
             watcher: Mutex::new(None),
             watcher_fault: Arc::new(Mutex::new(None)),
+            monitoring: Arc::default(),
             exclusions: Vec::new(),
             data_path,
             fixture: true,

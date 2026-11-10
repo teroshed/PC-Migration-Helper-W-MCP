@@ -16,6 +16,7 @@ use std::{
 };
 
 const MISSING: &str = "Missing or changed type since the previous observation; retained for review";
+const LINK: &str = "Reparse point/link intentionally not followed; target coverage unknown";
 #[derive(Clone, Default)]
 struct PriorityPlan {
     revision: u64,
@@ -609,9 +610,7 @@ impl Index {
                     .map_err(error)?;
                 }
             } else if e.kind == "link" || e.problem.is_some() {
-                let problem = e.problem.as_deref().unwrap_or(
-                    "Reparse point/link intentionally not followed; target coverage unknown",
-                );
+                let problem = e.problem.as_deref().unwrap_or(LINK);
                 tx.execute("UPDATE directories SET problem=?2,observed_at=?3,changed_at=CASE WHEN coalesce(problem,'')<>?2 THEN ?3 ELSE changed_at END WHERE path=?1",params![e.path,problem,observed]).map_err(error)?;
             }
         }
@@ -674,6 +673,35 @@ impl Index {
         let prefix = format!("{}\\", path.trim_end_matches('\\'));
         let found=self.connect()?.query_row("SELECT 1 FROM directories WHERE (path=?1 OR substr(lower(path),1,length(?2))=lower(?2)) AND changed_at>?3 LIMIT 1",params![path,prefix,since],|r|r.get::<_,i64>(0)).optional().map_err(error)?;
         Ok(found.is_some())
+    }
+    /// Metadata evidence after an unobserved interval: `path` and every folder recorded
+    /// below it were enumerated completely and published after `after`. A folder never
+    /// enumerated, or with an unreadable or incomplete listing, leaves this false. A link
+    /// is observed as its parent's entry; an absent folder through its parent's listing,
+    /// unless that listing shows it present again.
+    pub(crate) fn observed_after(&self, path: &str, after: &str) -> Result<bool, String> {
+        let low = format!("{}\\", path.trim_end_matches('\\'));
+        let high = format!("{low}\u{10ffff}");
+        let db = self.connect()?;
+        let (own, unobserved): (i64, i64) = db.query_row("SELECT coalesce(sum(path=?1),0),coalesce(sum(observed_at IS NULL OR observed_at<=?4 OR (problem IS NOT NULL AND problem<>?5)),0) FROM directories WHERE coalesce(problem,'')<>?6 AND (path=?1 OR (path>=?2 AND path<?3))",params![path,low,high,after,LINK,MISSING],|r|Ok((r.get(0)?,r.get(1)?))).map_err(error)?;
+        if own == 0 || unobserved > 0 {
+            return Ok(false);
+        }
+        let mut absent = db.prepare("SELECT path FROM directories WHERE problem=?3 AND path>=?1 AND path<?2").map_err(error)?;
+        let absent = absent.query_map(params![low, high, MISSING], |r| r.get::<_, String>(0)).map_err(error)?
+            .map(|row| row.map(|p| p.to_lowercase())).collect::<Result<std::collections::HashSet<_>, _>>().map_err(error)?;
+        let mut listed = db.prepare("SELECT EXISTS(SELECT 1 FROM observation_members m JOIN observation_heads h ON h.parent=m.parent AND h.generation=m.generation WHERE m.parent=?1 AND m.folded_name=?2)").map_err(error)?;
+        for folder in &absent {
+            let folder = Path::new(folder);
+            let (Some(parent), Some(name)) = (folder.parent().and_then(Path::to_str), folder.file_name().and_then(|n| n.to_str())) else {
+                return Ok(false);
+            };
+            // Inside an absent folder, absence follows from that folder's own absence.
+            if !absent.contains(parent) && listed.query_row(params![parent, name], |r| r.get::<_, bool>(0)).map_err(error)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub fn known_dirs(&self, search: &str) -> Result<Vec<String>, String> {
         let db = self.connect()?;
