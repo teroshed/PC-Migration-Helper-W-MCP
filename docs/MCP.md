@@ -32,6 +32,7 @@ The bridge defaults to the checkout’s `runtime/mcp-gateway.json`. If you launc
 | Inspect, start, pause or resume guarded copies | `get_copy_queue`, `control_copy_queue` |
 | Inspect and control actual window panels, session settings and retained work | `get_ui_state`, `control_ui` |
 | Inspect or explicitly recover a damaged journal | `get_recovery_state`, `recover_review` |
+| Export the journal, its SHA-256 and a decision list to a new folder on the backup drive | `export_journal` |
 | Read complete saved text with revision-fenced continuation | `read_review_text` |
 
 `get_review_view` returns the saved position separately from the rendered surface. Its surface state indicates whether the report is current, updating, stale, or waiting. The rendered report is bounded to visible rows. Read an exact folder page when you need entries beyond the viewport.

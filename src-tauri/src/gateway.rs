@@ -642,7 +642,7 @@ pub(crate) fn api_capabilities()->Value {
         "copy_queue_snapshot","control_copy_queue","get_ui_state","control_ui","get_recovery_state","recover_review",
         "preview_mirror_binding","mirror_comparison_status","start_mirror_comparison","cancel_mirror_comparison",
         "read_mirror_evidence","read_mirror_confirmation","prepare_mirror_confirmation","preview_copy_conflict",
-        "get_adaptive_question_packet","reconcile_copy_history","read_copy_effect_history"],
+        "get_adaptive_question_packet","reconcile_copy_history","read_copy_effect_history","export_journal"],
         "recoveryModeMethods":["get_recovery_state","recover_review","get_ui_state","control_ui"],
         "copyControls":["start","pause","resume","startSeparate"],"groupOperations":["bulkClassify","undoGroup"],
         "mirrorOperations":["mirrorBind","mirrorConfirm"],
@@ -888,6 +888,7 @@ fn dispatch(state: &Shared, method: &str, params: &Value) -> Result<Value, Strin
             Ok(details)
         },
         "get_status"=>status_service(state),
+        "export_journal"=>crate::journal_export::export_journal_service(state),
         "get_assisted_review"=>crate::assisted_review_service(state),
         "get_adaptive_question_packet"=>crate::adaptive_review::context(state),
         "read_review_text"=>read_review_text(state,params),
@@ -1109,6 +1110,26 @@ mod tests {
         while state.copy_queue.status().unwrap()["running"]==true {assert!(std::time::Instant::now()<deadline);thread::sleep(Duration::from_millis(10));}
         assert_eq!(fs::read(&source).unwrap(),b"synthetic original");
         assert_eq!(fs::read(state.data_path.parent().unwrap().join("destination\\Work\\keep.txt")).unwrap(),b"synthetic original");
+        // Copy status fields reach agents unchanged.
+        let status=call(&state,"copy_queue_snapshot",json!({}))["status"].clone();
+        for field in ["skippedByPolicy","issueLog","issueLogProblem","zoneLabelsLeftBehind"] {assert!(status.get(field).is_some(),"{field}: {status}");}
+    }
+    #[test]
+    fn journal_export_and_unusable_names_reach_agents() {
+        let state = Arc::new(crate::tests::fixture());
+        let folder = format!("{}\\Work", state.volumes[0].root);
+        fs::write(format!(r"\\?\{folder}\trailing-dot."), "bad").unwrap();
+        let listing = call(&state, "list_folder", json!({"path":folder,"refresh":true}));
+        let entry = listing["entries"].as_array().unwrap().iter().find(|entry| entry["name"] == "trailing-dot.").unwrap();
+        assert_eq!(entry["unsupportedName"], true, "{entry}");
+        fs::create_dir_all(crate::copy_destination(&state).root).unwrap();
+        let before = document(&state).unwrap();
+        let exported = call(&state, "export_journal", json!({}));
+        assert!(exported["approvalRequired"].is_null(), "exporting does not need the owner's click");
+        assert_eq!(exported["verifiedByReadback"], true, "{exported}");
+        assert_eq!(exported["revision"], before["revision"]);
+        assert!(std::path::Path::new(exported["folder"].as_str().unwrap()).join(exported["journalFile"].as_str().unwrap()).is_file());
+        assert_eq!(document(&state).unwrap(), before, "exporting writes no journal revision");
     }
 
     #[test]

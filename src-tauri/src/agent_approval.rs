@@ -77,7 +77,7 @@ pub(crate) fn sensitivity(s: &AppState, method: &str, params: &Value) -> Result<
         | "audit_notifications" | "copy_queue_snapshot" | "get_ui_state" | "get_recovery_state"
         | "preview_mirror_binding" | "mirror_comparison_status" | "read_mirror_evidence"
         | "read_mirror_confirmation" | "preview_copy_conflict" | "get_adaptive_question_packet"
-        | "read_copy_effect_history" => None,
+        | "read_copy_effect_history" | "export_journal" => None,
         "scan" | "audit_control" | "audit_read_notifications" | "start_mirror_comparison"
         | "cancel_mirror_comparison" | "prepare_mirror_confirmation" | "reconcile_copy_history" => None,
         "recover_review" => Some(Category::Recovery),
@@ -565,6 +565,7 @@ mod tests {
             ("mirror_comparison_status", none.clone(), None), ("read_mirror_evidence", none.clone(), None),
             ("read_mirror_confirmation", none.clone(), None), ("preview_copy_conflict", none.clone(), None),
             ("get_adaptive_question_packet", none.clone(), None), ("read_copy_effect_history", none.clone(), None),
+            ("export_journal", none.clone(), None),
             ("scan", none.clone(), None), ("audit_control", none.clone(), None),
             ("audit_read_notifications", none.clone(), None), ("start_mirror_comparison", none.clone(), None),
             ("cancel_mirror_comparison", none.clone(), None), ("prepare_mirror_confirmation", none.clone(), None),

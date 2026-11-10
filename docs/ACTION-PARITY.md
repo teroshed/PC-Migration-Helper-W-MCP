@@ -69,6 +69,7 @@ confirmation, fencing, retries and asynchronous status.
 | Inspect and reconcile independent copy history | `get_copy_queue`, `read_copy_effect_history`, `reconcile_copy_history` | `copy_queue_snapshot`, `read_copy_effect_history`, `reconcile_copy_history` |
 | Inspect a damaged journal and a valid recovery backup | `get_recovery_state` | `get_recovery_state` |
 | Explicitly restore that reviewed backup, preserving the displaced original | `recover_review` | `recover_review` |
+| Export the journal to the backup drive (new folder, SHA-256 file, decision list) | `export_journal` | `export_journal` |
 
 These mappings expose supported outcomes. For example, querying the next
 attention target does not silently navigate the desktop; the caller composes the
