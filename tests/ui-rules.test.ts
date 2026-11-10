@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, clampedPage, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -85,4 +85,34 @@ test('page clamping never fires for real pages, empty results or page zero, and 
   let page = 9;
   for (let step = 0; step < 3; step++) { const next = clampedPage(page, 0, 250); if (next === null) break; assert.ok(next < page); page = next; }
   assert.equal(clampedPage(page, 0, 250), null);
+});
+
+test('EZ review never pre-selects redownload or erase but keeps other suggestions and explicit picks', () => {
+  assert.equal(initialSelection('redownload', null, null), null);
+  assert.equal(initialSelection('erase', undefined, undefined), null);
+  assert.equal(initialSelection('migrate-now', null, null), 'migrate-now');
+  assert.equal(initialSelection('children', null, null), 'children');
+  assert.equal(initialSelection(undefined, null, null), null);
+  assert.equal(initialSelection('erase', null, 'erase'), 'erase');
+  assert.equal(initialSelection('erase', null, 'last-moment'), 'last-moment');
+  assert.equal(initialSelection('migrate-now', 'erase', 'redownload'), 'erase');
+});
+
+test('EZ review primary button says what it will do', () => {
+  const base = { working: false, locked: false, past: false, live: true, manualConfirmation: false, choice: null, choiceLabel: null };
+  assert.deepEqual(ezPrimaryButton(base), { label: 'Choose a decision', disabled: true });
+  assert.deepEqual(ezPrimaryButton({ ...base, choice: 'erase', choiceLabel: 'To be ERASED' }), { label: 'Save “To be ERASED” and continue', disabled: false });
+  assert.deepEqual(ezPrimaryButton({ ...base, choice: 'erase', choiceLabel: 'To be ERASED', locked: true }), { label: 'Save “To be ERASED” and continue', disabled: true });
+  assert.deepEqual(ezPrimaryButton({ ...base, choice: 'children', choiceLabel: 'Review children' }), { label: 'Queue children for review and continue', disabled: false });
+  assert.deepEqual(ezPrimaryButton({ ...base, manualConfirmation: true }), { label: 'Compare backup', disabled: false });
+  assert.deepEqual(ezPrimaryButton({ ...base, manualConfirmation: true, locked: true }), { label: 'Compare backup', disabled: true });
+  assert.deepEqual(ezPrimaryButton({ ...base, past: true, locked: true }), { label: 'Next question', disabled: false });
+  assert.deepEqual(ezPrimaryButton({ ...base, past: true, working: true }), { label: 'Next question', disabled: true });
+  assert.deepEqual(ezPrimaryButton({ ...base, live: false }), { label: 'Next', disabled: true });
+});
+
+test('EZ handled label keeps counting past the history cap', () => {
+  assert.equal(ezHandledLabel(0), 'One question at a time');
+  assert.equal(ezHandledLabel(128), '128 handled');
+  assert.equal(ezHandledLabel(300), '300 handled');
 });

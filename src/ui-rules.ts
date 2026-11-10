@@ -55,3 +55,35 @@ export function clampedPage(requestedPage: number, entryCount: number, total: nu
   const lastPage = Math.ceil(total / pageSize) - 1;
   return requestedPage > lastPage ? lastPage : null;
 }
+
+// EZ review: the app may suggest To Redownload / To be ERASED, but must never pre-select them,
+// so a bare click on the primary button cannot save a destructive-sounding decision nobody picked.
+export const NEVER_PRESELECT = ['redownload', 'erase'] as const;
+// What is selected when a question is shown: a past answer, else the owner's own pick, else the
+// suggestion (unless it is one of NEVER_PRESELECT). null means nothing is selected.
+export function initialSelection<T extends string>(suggested: T | null | undefined, pastChoice: T | null | undefined, draft: T | null | undefined): T | null {
+  if (pastChoice) return pastChoice;
+  if (draft) return draft;
+  if (!suggested || (NEVER_PRESELECT as readonly string[]).includes(suggested)) return null;
+  return suggested;
+}
+
+export interface EzPrimaryState {
+  working: boolean; locked: boolean; past: boolean; live: boolean; manualConfirmation: boolean;
+  choice: string | null; choiceLabel: string | null;
+}
+// Label and disabled state of the EZ review primary button; the label says what the click does.
+export function ezPrimaryButton(state: EzPrimaryState): { label: string; disabled: boolean } {
+  if (state.past) return { label: 'Next question', disabled: state.working };
+  if (!state.live) return { label: 'Next', disabled: true };
+  if (state.manualConfirmation) return { label: 'Compare backup', disabled: state.working || state.locked };
+  if (!state.choice) return { label: 'Choose a decision', disabled: true };
+  const label = state.choice === 'children' ? 'Queue children for review and continue'
+    : 'Save “' + (state.choiceLabel ?? state.choice) + '” and continue';
+  return { label, disabled: state.working || state.locked };
+}
+
+// "N handled" in EZ review counts every answered question, not just the capped history list.
+export function ezHandledLabel(handled: number): string {
+  return handled > 0 ? handled.toLocaleString() + ' handled' : 'One question at a time';
+}

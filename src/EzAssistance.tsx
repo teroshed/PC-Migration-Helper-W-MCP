@@ -7,6 +7,7 @@ import { inventoryProgressLabel } from './assistance-progress';
 import { DECISION_CHOICES, decisionChoiceLabel } from './classifications';
 import type { FolderReadCache, FolderReadContext } from './folder-read-cache';
 import { baseName, parentPath, readableBytes, record } from './model';
+import { ezHandledLabel, ezPrimaryButton, initialSelection } from './ui-rules';
 import type { Operation, Status } from './model';
 import type { UiCommand, UiControlRef } from './UIBridge';
 import { EzPreview } from './EzPreview';
@@ -46,6 +47,7 @@ export function EzAssistance({
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [history, setHistory] = useState<PastQuestion[]>([]);
+  const [handled, setHandled] = useState(0);
   const [position, setPosition] = useState<number | null>(null);
   const [draft, setDraft] = useState<{ questionId: string; choice: Choice } | null>(null);
   const [scanDetails, setScanDetails] = useState(() => {
@@ -65,7 +67,7 @@ export function EzAssistance({
   const questionId = question?.id;
   const choices = question ? choicesFor(question) : [];
   const suggested = question?.recommendation === 'review-children' ? 'children' : question?.status;
-  const selected = past?.choice ?? (draft && draft.questionId === questionId ? draft.choice : suggested);
+  const selected = initialSelection<Choice>(suggested, past?.choice, draft && draft.questionId === questionId ? draft.choice : null);
   const nextEffect = past ? 'history' : live?.manualConfirmation ? 'compare' : selected ?? null;
   const scope = interview?.scope;
   const adaptive = interview?.adaptive;
@@ -147,6 +149,9 @@ export function EzAssistance({
 
   async function advance(mode: 'next' | 'skip', expectedId?: string, expectedChoice?: unknown): Promise<void> {
     if (working || inFlight.current) throw new Error('Wait for the current review action to finish.');
+    if (mode === 'next' && !past && live && !live.manualConfirmation && !selected) {
+      throw new Error('No decision is selected. Choose one first; the app never selects To Redownload or To be ERASED for you.');
+    }
     if (mode === 'next' && expectedId !== undefined && expectedChoice !== nextEffect) {
       throw new Error('The selected decision changed. Read the displayed question again.');
     }
@@ -182,7 +187,8 @@ export function EzAssistance({
       } else {
         throw new Error('Choose a decision first.');
       }
-      setHistory(items => [...items.slice(-127), { question: live, outcome, choice: mode === 'next' ? selected : undefined }]);
+      setHistory(items => [...items.slice(-127), { question: live, outcome, choice: mode === 'next' ? selected ?? undefined : undefined }]);
+      setHandled(count => count + 1);
       setDraft(null);
       if (provider === 'tdsh') setArmed(true);
     });
@@ -236,7 +242,7 @@ export function EzAssistance({
   control.current = {
     read: () => ({ scope, revision: interview?.revision ?? revision, working, reading,
       problem: actionError ?? problem, question, past: Boolean(past),
-      position, handled: history.length, choices, selected, nextEffect, scanPhase, scanDetails, provider, tdsh: connection, generating,
+      position, handled, choices, selected, nextEffect, scanPhase, scanDetails, provider, tdsh: connection, generating,
       preview: preview.current?.read() ?? null }),
     execute,
   };
@@ -246,12 +252,14 @@ export function EzAssistance({
   }
   const canBack = !working && history.length > 0 && position !== 0;
   const phaseLabel = generating ? 'Asking tdsh…' : working ? 'Saving…' : past ? 'Earlier question' : reviewStage(interview);
-  const nextLabel = past ? 'Next question' : live?.manualConfirmation ? 'Compare backup' : 'Next';
+  const primary = ezPrimaryButton({ working, locked, past: Boolean(past), live: Boolean(live), manualConfirmation: Boolean(live?.manualConfirmation),
+    choice: selected, choiceLabel: selected ? choiceLabel(selected) : null });
+  const failAction = (cause: unknown) => setActionError(cause instanceof Error ? cause.message : String(cause));
   const Spotlight = question?.kind === 'folder' ? Folder : File;
 
   return <div className="ez-review">
     <div className="ez-status" role="status"><strong>{phaseLabel}</strong>
-      <span>{history.length ? history.length.toLocaleString() + ' handled' : 'One question at a time'}
+      <span>{ezHandledLabel(handled)}
         {adaptive?.mode === 'external' && ' · ' + adaptive.remainingQuestions.toLocaleString() + ' external questions left'}</span>
     </div>
     {(problem || actionError) && <div className="ez-feedback" role="alert">{actionError ?? problem}
@@ -331,14 +339,13 @@ export function EzAssistance({
     </section>
     <div className="ez-actions">
       <button disabled={!canBack} onClick={() => { if (canBack) stepBack(); }}><ArrowLeft size={16} aria-hidden="true"/>Back</button>
-      <span>{working ? <><LoaderCircle className="spin" size={14} aria-hidden="true"/> Working…</>
-        : !past && live && selected && !live.manualConfirmation ? 'Next · ' + choiceLabel(selected) : ''}</span>
-      <button disabled={locked || Boolean(past) || !live} onClick={() => { void advance('skip').catch(() => {}); }}>
+      <span>{working && <><LoaderCircle className="spin" size={14} aria-hidden="true"/> Working…</>}</span>
+      <button disabled={locked || Boolean(past) || !live} onClick={() => { void advance('skip').catch(failAction); }}>
         {live?.recommendation === 'defer' && !past ? 'Skip · Suggested' : 'Skip'}
       </button>
-      <button className="primary" disabled={working || (!past && (!live || locked || (!selected && !live.manualConfirmation)))}
-        onClick={() => { void advance('next').catch(() => {}); }}>
-        {nextLabel}<ArrowRight size={16} aria-hidden="true"/>
+      <button className="primary" disabled={primary.disabled}
+        onClick={() => { void advance('next').catch(failAction); }}>
+        {primary.label}<ArrowRight size={16} aria-hidden="true"/>
       </button>
     </div>
   </div>;
