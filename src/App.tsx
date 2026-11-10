@@ -570,7 +570,9 @@ export default function App() {
     expectedRevision: number, operationId: string): Promise<unknown> {
     return runNativeWrite(() => invoke('mutate', { expectedRevision, operationId, operation }), parseDocument);
   }
-  async function editAssistance(operation: Operation, reviewedRevision: number): Promise<void> {
+  // bridgeOperationId names the agent's UI command being applied: the native side then records
+  // the save as that agent's (from its own command receipt), not as the owner's.
+  async function editAssistance(operation: Operation, reviewedRevision: number, bridgeOperationId?: string): Promise<void> {
     const writer = queue.current;
     if (!writer || readOnly) throw new Error('The saved journal must be recovered before editing.');
     flushBuffers();
@@ -580,7 +582,7 @@ export default function App() {
     const response = await invoke<unknown>('mutate', {
       expectedRevision: Math.max(writer.revision, reviewedRevision),
       operationId: crypto.randomUUID(),
-      operation,
+      operation, bridgeOperationId,
     });
     writer.acceptExternal(response);
     setDataTick(value => value + 1);

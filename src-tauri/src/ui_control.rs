@@ -697,8 +697,29 @@ pub(crate) fn request_with(
     if !extension.is_null() {
         entry["provenanceExtension"] = extension.clone();
     }
+    if let MutationOrigin::Agent { basis, reason } = &origin {
+        entry["agent"] = json!({"basis":basis,"reason":reason});
+    }
     session.commands.insert(operation_id.into(), entry);
     Ok(json!({"operationId":operation_id,"status":"accepted","replayed":false}))
+}
+/// Who a save belongs to when the window makes it while applying an agent's UI command:
+/// the agent, with the basis and reason (and any owner approval) of that accepted command.
+/// Only a command the window is applying right now qualifies; the caller names it by ID only.
+/// Returns the basis, the reason and the provenance additions.
+pub(crate) fn bridge_origin(s: &AppState, operation_id: &str) -> Result<(String, String, Value), String> {
+    let mut session = s.review.ui.inner.lock().map_err(error)?;
+    expire(&mut session);
+    let command = session.commands.get(operation_id).filter(|command| command["status"] == "delivered")
+        .ok_or("The AI command this save belongs to is no longer being applied. Nothing was saved.")?;
+    let (Some(basis), Some(reason)) = (command["agent"]["basis"].as_str(), command["agent"]["reason"].as_str()) else {
+        return Err("This UI command did not come from an AI agent. Nothing was saved.".into());
+    };
+    let mut extension = json!({"via":"ui-control","uiOperationId":operation_id});
+    if command["provenanceExtension"]["userApproval"].is_object() {
+        extension["userApproval"] = command["provenanceExtension"]["userApproval"].clone();
+    }
+    Ok((basis.into(), reason.into(), extension))
 }
 #[tauri::command]
 pub(crate) fn report_ui_state(state: State<'_, Shared>, report: Value) -> Result<(), String> {
@@ -1044,6 +1065,58 @@ mod tests {
             "state":pending_state(),"acknowledgements":[ack]})).unwrap();
     }
 
+    #[test]
+    fn a_save_the_window_makes_for_an_agents_ui_command_is_the_agents() {
+        let s = crate::tests::fixture();
+        let id = ready_archive_session(&s);
+        let work = format!("{}\\Work", s.volumes[0].root);
+        let child = format!("{}\\Work\\Child", s.volumes[0].root);
+        crate::tests::apply(&s, "owner-mark", json!({"type":"classify","path":child,"status":"migrate-now"}));
+        let agent = || MutationOrigin::Agent { basis: "user_instruction".into(), reason: "The user asked for EZ review".into() };
+        let next = |choice: &str| json!({"action":"ezReview","mode":"next","questionId":"a".repeat(64),"choice":choice});
+        let deliver = |operation_id: &str| {
+            s.review.ui.inner.lock().unwrap().commands.get_mut(operation_id).unwrap()["status"] = json!("delivered");
+        };
+        let save = |bridge: &str, save_id: &str, status: &str| crate::run_bridge_mutation(&s, bridge,
+            crate::document(&s).unwrap()["revision"].as_u64().unwrap(), save_id.into(),
+            json!({"type":"classify","path":work,"status":status}));
+        request(&s, &archive_request(&s, &id, "ez-next", next("last-moment")), agent()).unwrap();
+        assert!(save("ez-next", "early-save", "last-moment").unwrap_err().contains("no longer being applied"),
+            "a command the window is not applying lends no identity");
+        assert!(save("no-such-command", "unknown-save", "last-moment").is_err());
+        deliver("ez-next");
+        let saved = save("ez-next", "bridge-save", "last-moment").unwrap();
+        let key = crate::filesystem::identify(&work, &s.volumes).unwrap().2;
+        let provenance = &saved["decisions"][&key]["provenance"];
+        assert_eq!(provenance["kind"], "agent-mcp");
+        assert_eq!(provenance["basis"], "user_instruction");
+        assert_eq!(provenance["reason"], "The user asked for EZ review");
+        assert_eq!(provenance["via"], "ui-control");
+        assert_eq!(provenance["uiOperationId"], "ez-next");
+        let before = crate::document(&s).unwrap();
+        assert!(save("ez-next", "unapproved-erase", "erase").unwrap_err().contains("approval"),
+            "a sensitive save needs the owner's approval of the command");
+        assert_eq!(crate::document(&s).unwrap(), before);
+        // The owner's Undo reverts the owner's own mark and leaves the agent's save alone.
+        crate::tests::apply(&s, "owner-undo", json!({"type":"undo"}));
+        let doc = crate::document(&s).unwrap();
+        assert_eq!(doc["decisions"][&key]["status"], "last-moment");
+        assert!(doc["decisions"][crate::filesystem::identify(&child, &s.volumes).unwrap().2].is_null());
+        let approval = json!({"userApproval":{"approvalId":"approval-fixture","approvedAt":"2026-11-11T10:00:00Z",
+            "summary":"EZ review: mark as \"To be ERASED\"","category":"erase-mark"}});
+        request_with(&s, &archive_request(&s, &id, "ez-erase", next("erase")), agent(), &approval).unwrap();
+        deliver("ez-erase");
+        assert!(save("ez-erase", "wrong-kind", "on-external").unwrap_err().contains("approval"),
+            "an approval covers only its own kind of change");
+        let erased = save("ez-erase", "approved-erase", "erase").unwrap();
+        assert_eq!(erased["decisions"][&key]["provenance"]["userApproval"]["approvalId"], "approval-fixture");
+        report_state(&s, json!({"expectedInstanceId":"ui-archive-test","uiSessionId":id,"state":pending_state(),
+            "acknowledgements":[{"operationId":"ez-erase","status":"applied"}]})).unwrap();
+        assert!(save("ez-erase", "after-ack", "erase").is_err(), "an acknowledged command lends no identity");
+        request(&s, &archive_request(&s, &id, "owner-command", next("migrate-now")), MutationOrigin::ManualUi).unwrap();
+        deliver("owner-command");
+        assert!(save("owner-command", "owner-bridge", "migrate-now").unwrap_err().contains("did not come from an AI agent"));
+    }
     fn inspection_command() -> Value {
         json!({"action":"listPending","offset":0,"limit":1,
             "expectedPendingFingerprint":pending_state()["pendingFingerprint"]})

@@ -1179,16 +1179,34 @@ fn run_mutation_with(
     }
     Ok(saved)
 }
+/// A save the window makes while applying an agent's UI command (`bridge_id`) is recorded as
+/// that agent's. A sensitive change also needs the owner's approval of that same command.
+fn run_bridge_mutation(
+    s: &AppState,
+    bridge_id: &str,
+    expected_revision: u64,
+    operation_id: String,
+    op: Value,
+) -> Result<Value, String> {
+    let (basis, reason, extension) = ui_control::bridge_origin(s, bridge_id)?;
+    let category = agent_approval::sensitivity(s, "mutate", &json!({"operation":op,"basis":basis}))?;
+    if category.is_some_and(|category| extension["userApproval"]["category"] != category.label()) {
+        return Err("This change needs the user's approval in the app window, and the AI command that led to it was not approved for it. Nothing was saved.".into());
+    }
+    run_mutation_with(s, expected_revision, operation_id, op, MutationOrigin::Agent { basis, reason }, &extension)
+}
 #[tauri::command]
 async fn mutate(
     state: State<'_, Shared>,
     expected_revision: u64,
     operation_id: String,
     operation: Value,
+    bridge_operation_id: Option<String>,
 ) -> Result<Value, String> {
     let s = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        run_mutation(&s, expected_revision, operation_id, operation)
+    tauri::async_runtime::spawn_blocking(move || match bridge_operation_id {
+        None => run_mutation(&s, expected_revision, operation_id, operation),
+        Some(bridge) => run_bridge_mutation(&s, &bridge, expected_revision, operation_id, operation),
     })
     .await
     .map_err(error)?

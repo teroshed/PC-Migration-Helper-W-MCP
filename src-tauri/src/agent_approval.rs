@@ -48,7 +48,7 @@ pub(crate) enum Category {
 }
 
 impl Category {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Erase => "erase-mark",
             Self::BackupAssertion => "backup-assertion",
@@ -415,7 +415,8 @@ impl Approvals {
                 Decision::Denied => Err(DENIED.into()),
                 Decision::Allowed(at) => {
                     let held = book.held.remove(position);
-                    let record = json!({"approvalId":held.id,"approvedAt":stamp(at),"summary":held.summary});
+                    let record = json!({"approvalId":held.id,"approvedAt":stamp(at),"summary":held.summary,
+                        "category":held.category.label()});
                     book.close(held.id, Closed::Used);
                     Ok(Taken::Allowed(record))
                 }

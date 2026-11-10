@@ -9,7 +9,7 @@ import type { FolderReadCache, FolderReadContext } from './folder-read-cache';
 import { baseName, parentPath, readableBytes, record } from './model';
 import { ezHandledLabel, ezPrimaryButton, initialSelection } from './ui-rules';
 import type { Operation, Status } from './model';
-import type { UiCommand, UiControlRef } from './UIBridge';
+import type { UiCommand, UiControlRef, UiRequest } from './UIBridge';
 import { EzPreview } from './EzPreview';
 import './ez-assistance.css';
 
@@ -38,7 +38,7 @@ export function EzAssistance({
   cache, cacheContext,
 }: {
   currentPath: string; revision: number; scanSignal: string; readOnly: boolean;
-  onEdit: (operation: Operation, reviewedRevision: number) => Promise<void>;
+  onEdit: (operation: Operation, reviewedRevision: number, bridgeOperationId?: string) => Promise<void>;
   onOpenMirror: (path: string) => void;
   onWorking: (working: boolean) => void;
   control: UiControlRef; cache: FolderReadCache; cacheContext: FolderReadContext;
@@ -112,16 +112,17 @@ export function EzAssistance({
     }
   }
 
-  function edit(operation: Operation): Promise<void> {
-    return onEdit(operation, interview?.revision ?? revision);
+  // `bridge` is the agent UI command being applied, so its saves are recorded as the agent's.
+  function edit(operation: Operation, bridge?: string): Promise<void> {
+    return onEdit(operation, interview?.revision ?? revision, bridge);
   }
 
-  async function connect(route: 'tdsh' | 'manual'): Promise<void> {
+  async function connect(route: 'tdsh' | 'manual', bridge?: string): Promise<void> {
     if (locked || inFlight.current || past) throw new Error('The connection cannot change during the current action.');
     if (route === 'tdsh' && !connection?.available) throw new Error('The tdsh connection is unavailable.');
     if (!scope) throw new Error('Choose a review folder first.');
     if (adaptive?.mode !== 'external') {
-      await perform(() => edit({ type: 'adaptiveControl', action: 'external', questionLimit: QUESTION_LIMIT }));
+      await perform(() => edit({ type: 'adaptiveControl', action: 'external', questionLimit: QUESTION_LIMIT }, bridge));
     }
     setProvider(route);
     setArmed(route === 'tdsh');
@@ -147,7 +148,7 @@ export function EzAssistance({
     setDraft({ questionId: live.id, choice });
   }
 
-  async function advance(mode: 'next' | 'skip', expectedId?: string, expectedChoice?: unknown): Promise<void> {
+  async function advance(mode: 'next' | 'skip', expectedId?: string, expectedChoice?: unknown, bridge?: string): Promise<void> {
     if (working || inFlight.current) throw new Error('Wait for the current review action to finish.');
     if (mode === 'next' && !past && live && !live.manualConfirmation && !selected) {
       throw new Error('No decision is selected. Choose one first; the app never selects To Redownload or To be ERASED for you.');
@@ -178,11 +179,11 @@ export function EzAssistance({
       let outcome: string;
       if (mode === 'skip' || selected === 'children') {
         const action = mode === 'skip' ? 'defer' : 'split';
-        await edit({ type: 'assist', action, ...target });
+        await edit({ type: 'assist', action, ...target }, bridge);
         outcome = mode === 'skip' ? 'Skipped for now' : 'Children queued for review';
       } else if (selected) {
         await edit({ type: 'assistAnswer', status: selected, ...target,
-          ...(live.adaptive && selected !== live.status ? { overrideConfirmed: true } : {}) });
+          ...(live.adaptive && selected !== live.status ? { overrideConfirmed: true } : {}) }, bridge);
         outcome = 'Saved ' + choiceLabel(selected);
       } else {
         throw new Error('Choose a decision first.');
@@ -208,11 +209,12 @@ export function EzAssistance({
     await perform(async () => { await invoke('scan', { mode, path: scope ?? currentPath, includeGenerated: false }); });
   }
 
-  async function execute(command: UiCommand): Promise<unknown> {
+  async function execute(command: UiCommand, request?: UiRequest): Promise<unknown> {
     const mode = command.mode;
+    const bridge = typeof request?.operationId === 'string' ? request.operationId : undefined;
     if (mode === 'back') return stepBack();
     if ((mode === 'next' || mode === 'skip') && typeof command.questionId === 'string') {
-      return advance(mode, command.questionId, command.choice);
+      return advance(mode, command.questionId, command.choice, bridge);
     }
     if (mode === 'choose' && command.questionId === live?.id) {
       const choice = choices.find(item => item === command.choice);
@@ -220,18 +222,18 @@ export function EzAssistance({
       return choose(choice);
     }
     if (mode === 'scanDetails' && typeof command.open === 'boolean') return changeScanDetails(command.open);
-    if (mode === 'tdsh' || mode === 'manual') return connect(mode);
+    if (mode === 'tdsh' || mode === 'manual') return connect(mode, bridge);
     if (mode === 'cancelTdsh' && generating) return invoke('ez_tdsh_cancel');
     if (mode === 'current' || mode === 'pause' || mode === 'resume') return scan(mode);
     if (mode === 'retry') return refresh();
-    if (mode === 'scope' && !scope) return perform(() => edit({ type: 'assist', action: 'scope', path: currentPath }));
+    if (mode === 'scope' && !scope) return perform(() => edit({ type: 'assist', action: 'scope', path: currentPath }, bridge));
     if (mode === 'local' && adaptive?.mode === 'external' && !live) {
       setArmed(false);
       setProvider(null);
-      return perform(() => edit({ type: 'adaptiveControl', action: 'local' }));
+      return perform(() => edit({ type: 'adaptiveControl', action: 'local' }, bridge));
     }
     if (mode === 'revalidate' && adaptive?.phase === 'revalidate') {
-      return perform(() => edit({ type: 'adaptiveControl', action: 'resume' }));
+      return perform(() => edit({ type: 'adaptiveControl', action: 'resume' }, bridge));
     }
     if (preview.current && (mode === 'preview' || mode === 'closePreview' || mode === 'refreshPreview' || mode === 'page')) {
       return preview.current.execute(command, { command });
