@@ -1552,9 +1552,8 @@ mod tests {
     use super::*;
     fn fixture() -> (Arc<Audit>, PathBuf, Vec<Volume>) {
         let root = std::env::temp_dir().join(format!(
-            "migration-audit-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            "migration-audit-{}",
+            crate::tests::unique_id()
         ));
         let source = root.join("source");
         fs::create_dir_all(source.join("nested")).unwrap();

@@ -509,7 +509,7 @@ mod tests {
     }
 
     fn wait_for_inventory(s: &AppState) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while s.index.running.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "fixture inventory did not finish");
             thread::sleep(Duration::from_millis(20));

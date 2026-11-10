@@ -1187,9 +1187,8 @@ mod tests {
     use super::*;
     fn fixture(label: &str) -> (Index, Vec<Volume>, PathBuf) {
         let base = std::env::temp_dir().join(format!(
-            "migration-index-{label}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            "migration-index-{label}-{}",
+            crate::tests::unique_id()
         ));
         let source = base.join("source");
         fs::create_dir_all(&source).unwrap();

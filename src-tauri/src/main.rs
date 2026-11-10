@@ -1960,12 +1960,44 @@ mod tests {
             "The persisted root-wide coverage gap must survive clearing the in-memory failure"
         );
     }
-    pub(super) fn fixture() -> AppState {
-        let root = std::env::temp_dir().join(format!(
-            "migration-native-{}-{}",
+    /// Process-unique suffix for test folders: the counter keeps names distinct
+    /// even when two tests read the same nanosecond.
+    pub(crate) fn unique_id() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!(
+            "{}-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+            chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+    /// Best effort, once per test process: remove `migration-native-*` fixture
+    /// folders left by earlier runs once they are over an hour old.
+    fn remove_stale_fixtures() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let cutoff = std::time::Duration::from_secs(60 * 60);
+            let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+            for entry in entries.flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("migration-native-") {
+                    continue;
+                }
+                let old = entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_dir())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > cutoff);
+                if old {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        });
+    }
+    pub(super) fn fixture() -> AppState {
+        remove_stale_fixtures();
+        let root = std::env::temp_dir().join(format!("migration-native-{}", unique_id()));
         let source = root.join("source");
         std::fs::create_dir_all(source.join("Work").join("Child")).unwrap();
         let volumes = filesystem::volumes(Some(&source));

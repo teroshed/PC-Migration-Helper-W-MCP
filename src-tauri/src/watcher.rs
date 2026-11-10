@@ -660,9 +660,8 @@ mod tests {
     use super::*;
     fn fixture(label: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "migration-watcher-{label}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            "migration-watcher-{label}-{}",
+            crate::tests::unique_id()
         ));
         fs::create_dir_all(&path).unwrap();
         path

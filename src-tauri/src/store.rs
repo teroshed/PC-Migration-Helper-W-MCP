@@ -463,8 +463,8 @@ mod format_upgrade_tests {
     #[test]
     fn interrupted_promotion_keeps_the_primary_and_exact_legacy_pair() {
         let base = std::env::temp_dir().join(format!(
-            "migration-journal-upgrade-{}-{}",
-            std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()
+            "migration-journal-upgrade-{}",
+            crate::tests::unique_id()
         ));
         let path = base.join("data.json");
         let mut store = Store::open(path.clone(), "E:\\").unwrap();
@@ -739,9 +739,8 @@ mod tests {
     }
     fn fixture(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "migration-master-{label}-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
+            "migration-master-{label}-{}",
+            crate::tests::unique_id()
         ));
         fs::create_dir_all(&p).unwrap();
         p.join("data.json")

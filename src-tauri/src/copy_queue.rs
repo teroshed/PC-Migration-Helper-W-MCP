@@ -1694,9 +1694,8 @@ mod tests {
 
     fn fixture() -> (PathBuf, Vec<Volume>, Volume, Arc<CopyQueue>) {
         let root = std::env::temp_dir().join(format!(
-            "migration-copy-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            "migration-copy-{}",
+            crate::tests::unique_id()
         ));
         fixture_path(&root.to_string_lossy()).unwrap();
         fs::create_dir_all(root.join("source")).unwrap();
