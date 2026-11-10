@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MutationQueue, parseDocument, baseName, parentPath, normalizeReviewPath, parseEffective, parseGateway, previewBranch, closePreviewBranch } from '../src/model.ts';
+import { MutationQueue, isDiscardedByUser, parseDocument, baseName, parentPath, normalizeReviewPath, parseEffective, parseGateway, previewBranch, closePreviewBranch } from '../src/model.ts';
 import type { Document, Operation } from '../src/model.ts';
 import { changeSelection, latestUndoEvent, loadSelection, reportSelectionTarget, replaceSelection,
   resolvedSelection, rootForSelection, savedGroup, selectedFoldersWithDescendants, selectedFor,
@@ -433,4 +433,77 @@ test('preview positions survive saved-document parsing with old-document default
   assert.deepEqual(saved.view.previewColumns, [{ path: 'E:\\one', page: 4, scrollTop: 91, width: 370 }]);
   assert.equal(saved.view.previewScrollLeft, 224);
   assert.throws(() => parseDocument({ ...doc(), view: { ...doc().view, previewColumns: [{ path: 'E:\\one', page: -1, scrollTop: 0 }] } }), /preview/);
+});
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+function stuckQueue(failFirst: () => boolean) {
+  const sent: Array<{ revision: number; id: string; operation: Operation }> = [];
+  const queue = new MutationQueue(doc(4), async (revision, id, operation) => {
+    sent.push({ revision, id, operation });
+    if (operation.type === 'note' && operation.notes === 'stuck' && failFirst()) throw new Error('The drive is gone');
+    return doc(revision + 1);
+  }, () => undefined);
+  return { queue, sent };
+}
+
+test('discardFailed drops only the failed head operation and resumes the rest in order with their own ids', async () => {
+  const { queue, sent } = stuckQueue(() => true);
+  const stuck = queue.request({ type: 'note', path: 'E:\a', notes: 'stuck' });
+  const stuckOutcome = stuck.then(() => 'saved', (cause: Error) => cause);
+  const second = queue.request({ type: 'classify', path: 'E:\b', status: 'erase' });
+  const third = queue.request({ type: 'note', path: 'E:\c', notes: 'later' });
+  await settle();
+  assert.equal(queue.state.error, 'The drive is gone');
+  assert.deepEqual(queue.failedOperation, { type: 'note', path: 'E:\a', notes: 'stuck' });
+  const idsBefore = queue.retainedRequests.map(item => item.id);
+  assert.equal(idsBefore.length, 3);
+  const discarded = queue.discardFailed();
+  assert.deepEqual(discarded, { type: 'note', path: 'E:\a', notes: 'stuck' });
+  const outcome = await stuckOutcome;
+  assert.ok(outcome instanceof Error && isDiscardedByUser(outcome));
+  await Promise.all([second, third]);
+  await queue.flush();
+  assert.equal(queue.state.error, null);
+  assert.equal(queue.state.pending, 0);
+  assert.equal(queue.failedOperation, null);
+  assert.deepEqual(sent.map(item => item.operation.type === 'note' ? item.operation.notes : item.operation.type), ['stuck', 'classify', 'later']);
+  assert.deepEqual(sent.slice(1).map(item => item.id), idsBefore.slice(1));
+});
+
+test('discardFailed is refused without a failure, while running, and during an external hold', async () => {
+  const idle = stuckQueue(() => false).queue;
+  assert.throws(() => idle.discardFailed(), /no failed change/i);
+  assert.equal(idle.failedOperation, null);
+
+  let release: (value: unknown) => void = () => undefined;
+  const running = new MutationQueue(doc(3), () => new Promise(resolve => { release = resolve; }), () => undefined);
+  const saving = running.request({ type: 'note', path: 'E:\a', notes: 'in flight' });
+  assert.throws(() => running.discardFailed(), /no failed change/i);
+  assert.equal(running.state.pending, 1);
+  release(doc(4));
+  await saving;
+
+  const held = stuckQueue(() => false).queue;
+  held.holdForExternal();
+  assert.throws(() => held.discardFailed(), /no failed change/i);
+  held.failExternal(new Error('read failed'));
+  assert.equal(held.failedOperation, null);
+  assert.throws(() => held.discardFailed(), /no failed change/i);
+});
+
+test('discardFailed leaves a still-failing queue blocked on the next failed operation', async () => {
+  const sent: string[] = [];
+  const queue = new MutationQueue(doc(4), async (_revision, _id, operation) => {
+    sent.push(operation.type === 'note' ? operation.notes : operation.type);
+    throw new Error('Still refused');
+  }, () => undefined);
+  const first = queue.request({ type: 'note', path: 'E:\a', notes: 'one' }).catch(cause => cause);
+  void queue.request({ type: 'note', path: 'E:\b', notes: 'two' }).catch(() => undefined);
+  await settle();
+  queue.discardFailed();
+  assert.ok(isDiscardedByUser(await first));
+  await settle();
+  assert.deepEqual(sent, ['one', 'two']);
+  assert.deepEqual(queue.failedOperation, { type: 'note', path: 'E:\b', notes: 'two' });
+  assert.equal(queue.state.pending, 1);
 });

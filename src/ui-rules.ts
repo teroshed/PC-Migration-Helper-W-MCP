@@ -1,3 +1,4 @@
+import type { Operation } from './model.ts';
 // Small pure UI decisions kept out of the components so they can be unit tested.
 
 export interface NoteEditState { editable: boolean; reason: string | null }
@@ -91,4 +92,34 @@ export function ezHandledLabel(handled: number): string {
 // Visible text of the AI Assistance approve button; also used as its aria-label/title.
 export function approveButtonText(statusLabel: string, adaptive: boolean): string {
   return adaptive ? `Approve keep: ${statusLabel}` : `Approve: ${statusLabel}`;
+}
+
+// Plain-words description of a queued edit, used to confirm discarding a save that keeps failing.
+export interface OperationDescription { kind: 'mark' | 'note' | 'view position' | 'group mark' | 'undo' | 'other'; summary: string; paths: string[]; detail: string | null }
+export const NOTE_PREVIEW_CHARS = 120;
+export function describeOperation(operation: Operation, statusLabel: (status: string) => string): OperationDescription {
+  switch (operation.type) {
+    case 'classify':
+      return { kind: 'mark', summary: `Mark “${statusLabel(operation.status)}”`, paths: [operation.path], detail: null };
+    case 'assistAnswer':
+      return { kind: 'mark', summary: `Mark “${statusLabel(operation.status)}” (answer in assisted review)`, paths: [operation.path], detail: null };
+    case 'note': {
+      const text = operation.notes;
+      return { kind: 'note', summary: text ? 'Note' : 'Cleared note', paths: [operation.path],
+        detail: text ? (text.length > NOTE_PREVIEW_CHARS ? text.slice(0, NOTE_PREVIEW_CHARS) + '…' : text) : null };
+    }
+    case 'view':
+      return { kind: 'view position', summary: 'View position (scroll, selection or filter); it carries no decision', paths: [], detail: null };
+    case 'bulkClassify':
+      return { kind: 'group mark', summary: `Group mark “${statusLabel(operation.status)}” on ${operation.targets.length} ${plural(operation.targets.length, 'entry', 'entries')}`,
+        paths: operation.targets.map(target => target.path), detail: null };
+    case 'undoGroup':
+      return { kind: 'undo', summary: 'Undo of a group mark', paths: [], detail: null };
+    case 'undo':
+      return { kind: 'undo', summary: 'Undo of the latest change', paths: [], detail: null };
+    default: {
+      const path = 'path' in operation && typeof operation.path === 'string' ? [operation.path] : [];
+      return { kind: 'other', summary: `Other change (${operation.type})`, paths: path, detail: null };
+    }
+  }
 }

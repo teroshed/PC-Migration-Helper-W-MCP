@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import {
   MutationQueue, STATUSES, MIN_TOOLBAR_HEIGHT, MAX_TOOLBAR_HEIGHT, baseName, parentPath, parseDetails, parseDocument,
-  parseEntry, parseView, readableBytes, record, normalizeReviewPath, isStatus, resolveDecisionPath, parseGateway, previewBranch, closePreviewBranch,
+  parseEntry, parseView, readableBytes, record, normalizeReviewPath, isStatus, resolveDecisionPath, parseGateway, previewBranch, closePreviewBranch, isDiscardedByUser,
 } from './model';
 import type {
   AppStatus, Boot, Decision, Details, Document, Effective, Entry, Listing,
@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { clampedPage, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
+import { clampedPage, describeOperation, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
 import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
@@ -156,6 +156,7 @@ export default function App() {
   const [observedRevision, setObservedRevision] = useState(0);
   const observedSuggestions = useRef<Pick<Document, 'revision' | 'suggestions'> | null>(null);
   const [showConflict, setShowConflict] = useState(false);
+  const [discardReview, setDiscardReview] = useState<{ operation: Operation; error: string } | null>(null);
   const [conflictLoading, setConflictLoading] = useState(false);
   const [conflictProblem, setConflictProblem] = useState<string | null>(null);
   const [gateway, setGateway] = useState<GatewayStatus>({ state: 'unavailable' });
@@ -417,7 +418,7 @@ export default function App() {
     } finally { followPlanning.current = false; }
   }
 
-  function report(cause: unknown): void { if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause)); }
+  function report(cause: unknown): void { if (mounted.current && !isDiscardedByUser(cause)) setError(cause instanceof Error ? cause.message : String(cause)); }
   function receiveDocument(doc: Document, state: QueueState): void {
     if (!mounted.current) return;
     documentRef.current = doc;
@@ -444,6 +445,40 @@ export default function App() {
     await loadConflictComparison(throwFailure);
   }
   function closeConflictReview(): void { conflictReviewOpen.current = false; setShowConflict(false); }
+  function openDiscardReview(): void {
+    const operation = queue.current?.failedOperation;
+    const failure = queue.current?.state.error;
+    if (operation && failure) setDiscardReview({ operation, error: failure });
+  }
+  function confirmDiscard(): void {
+    const review = discardReview;
+    const writer = queue.current;
+    setDiscardReview(null);
+    if (!review || !writer) return;
+    if (writer.failedOperation !== review.operation) {
+      setMessage('The failed change is no longer the one blocking saves. Nothing was discarded.', 'notice');
+      return;
+    }
+    let operation: Operation;
+    try { operation = writer.discardFailed(); } catch (cause) { report(cause); return; }
+    const description = describeOperation(operation, status => LABELS[status as Status]);
+    const path = description.paths[0];
+    if (operation.type === 'note') {
+      const newerNote = noteBuffer.current.has(operation.path) || writer.retainedOperations.some(item => item.type === 'note' && item.path === operation.path);
+      if (!newerNote) setNotes(current => { const { [operation.path]: _discarded, ...rest } = current; return rest; });
+    }
+    if (path && (operation.type === 'classify' || operation.type === 'assistAnswer')) {
+      const pathKey = reviewPathKey(path);
+      setMarkFeedback(current => {
+        if (current.get(pathKey)?.phase !== 'saving') return current;
+        const next = new Map(current);
+        next.delete(pathKey);
+        return next;
+      });
+    }
+    setDataTick(value => value + 1);
+    setMessage(`Discarded: ${description.summary}${description.paths.length === 1 ? ' on ' + description.paths[0] : description.paths.length > 1 ? ' on ' + description.paths.length + ' paths' : ''}. Other pending changes will be saved in order.`, 'notice');
+  }
   async function applyReviewedPending(): Promise<void> {
     const writer = queue.current;
     if (!writer || !externalDocument || !writer.rebaseAfterReview(externalDocument)) {
@@ -1233,6 +1268,10 @@ export default function App() {
       setMessage(`${LABELS[status]} saved for ${name}.`);
       void refreshStatus().catch(report);
     } catch (cause) {
+      if (isDiscardedByUser(cause)) {
+        setMarkFeedback(current => { const next = new Map(current); next.delete(pathKey); return next; });
+        return;
+      }
       setMarkFeedback(current => new Map(current).set(pathKey, {
         status, phase: 'rejected', expiresAt: Date.now() + MARK_FEEDBACK_MS,
       }));
@@ -1738,7 +1777,7 @@ export default function App() {
       </div></div>}
       <div className="backup-reminder"><Info size={16}/><span><strong>Review journal.</strong> Include migration_master_data.json in your external backup.</span></div>
       {boot.problem && <div className="recovery-banner" role="alert"><TriangleAlert size={20}/><div><strong>Saved data needs recovery</strong><p>{boot.problem}</p>{boot.recoveryAvailable && <button onClick={() => { void invoke<unknown>('recover').then(parseDocument).then(doc => { setDocument(doc); documentRef.current = doc; setView(doc.view); viewRef.current = doc.view; setBoot({ ...boot, document: doc, problem: null }); queue.current = new MutationQueue(doc, (revision, operationId, operation) => invoke('mutate', { expectedRevision: revision, operationId, operation }), receiveDocument); setDataTick(v => v + 1); setMessage('Recovered the last-known-good copy. The malformed original was preserved separately.'); }).catch(report); }}>Recover last-known-good copy</button>}</div></div>}
-      {visibleError && <div className="error-banner" role="alert"><TriangleAlert size={17}/><span>{visibleError}{revisionConflict && <small>Your pending edits remain in this window. A newer saved version is protected; nothing will be reapplied automatically.</small>}</span>{revisionConflict ? <button onClick={openConflictReview}>Review conflict</button> : saveError ? <button onClick={() => queue.current?.retry()}>Retry saving</button> : <button aria-label="Dismiss error" onClick={() => setError(null)}><X size={16}/></button>}</div>}
+      {visibleError && <div className="error-banner" role="alert"><TriangleAlert size={17}/><span>{visibleError}{revisionConflict && <small>Your pending edits remain in this window. A newer saved version is protected; nothing will be reapplied automatically.</small>}</span>{revisionConflict ? <button onClick={openConflictReview}>Review conflict</button> : saveError ? <button onClick={() => queue.current?.retry()}>Retry saving</button> : <button aria-label="Dismiss error" onClick={() => setError(null)}><X size={16}/></button>}{saveError && queue.current?.failedOperation && <button onClick={openDiscardReview}>{queue.current.failedOperation.type === 'view' ? 'Discard this view-position save' : 'Discard this change…'}</button>}</div>}
       <section className="browser-panel">
         <div className="browser-heading">
           <div><span className="eyebrow">FOLDER REVIEW</span><h2>{baseName(view.path)}</h2></div>
@@ -1876,6 +1915,8 @@ export default function App() {
     {message && <div className={messageMeta.kind === 'notice' ? 'toast notice' : 'toast'} role="status" onMouseEnter={() => setToastHover(true)} onMouseLeave={() => setToastHover(false)} onFocus={() => setToastFocus(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setToastFocus(false); }}>{messageMeta.kind === 'notice' ? <Info size={16}/> : <CheckCircle2 size={16}/>}<span>{message}</span><button onClick={() => setMessage(null)} aria-label="Dismiss status"><X size={14}/></button></div>}
     <span className="mark-save-announcement" role="status" aria-atomic="true">{markAnnouncement}</span>
     {showMcp && <Modal title="Local MCP gateway" compact onClose={() => setShowMcp(false)}><div className={`mcp-state-line mcp-${gateway.state}`}><Link2 size={19}/><strong>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'Gateway needs attention' : 'Gateway unavailable'}</strong></div><p className="modal-intro">Keep the native app open while using an MCP client. This indicator shows the local gateway’s readiness.</p>{gateway.problem && <div className="context-box warning"><TriangleAlert size={16}/><p>{gateway.problem}</p></div>}{gateway.endpoint && <label className="gateway-endpoint">Local endpoint<input aria-label="Local MCP gateway endpoint" readOnly value={gateway.endpoint}/></label>}<p className="modal-intro gateway-instructions">Register the included local stdio server with your MCP client. The bridge shares the app’s saved decisions and revision checks. Agent proposals remain separate from decisions; accepted edits retain their provenance.</p><details className="gateway-diagnostics" open={gatewayDetailsOpen} onToggle={event => setGatewayDetailsOpen(event.currentTarget.open)}><summary>Session details</summary>{gateway.startedAt && <p>Gateway started: {new Date(gateway.startedAt).toLocaleString()}</p>}{gateway.instanceId && <p>Instance: {gateway.instanceId}</p>}<p>Authentication credentials are never displayed here.</p></details></Modal>}
+    {discardReview && <DiscardChangeModal review={discardReview} onKeep={() => setDiscardReview(null)} onDiscard={confirmDiscard}
+      fallbackFocus={() => window.document.querySelector<HTMLElement>('.error-banner button, #decision-notes')?.focus()}/>}
     {showConflict && <Modal title="Saved-state conflict" onClose={closeConflictReview}><p className="modal-intro">Another reviewer saved a newer version while your edit was pending. The newer file was not overwritten. Your pending requests below remain in this window and will not be replayed automatically. Compare both versions, then explicitly choose whether to apply your pending edits to the displayed revision.</p><div className="context-box warning"><TriangleAlert size={17}/><p>Keep this window open while resolving the conflict. Pending edits are still held in memory. You can select and copy this text to preserve a separate record before any manual recovery.</p></div><p className="conflict-revisions">This window last acknowledged revision {queue.current?.revision ?? document.revision}.{externalDocument ? ` The newer saved version is revision ${externalDocument.revision}.` : ' The latest saved revision will be read on the next status check.'}</p><label className="conflict-draft-label">Retained pending requests<textarea aria-label="Retained pending requests" readOnly value={JSON.stringify(queue.current?.retainedOperations ?? [], null, 2)}/></label>{externalDocument && <div className="conflict-saved-summary"><h3>Newer saved decisions for pending paths</h3>{Array.from(new Set((queue.current?.retainedOperations ?? []).flatMap(operation => 'path' in operation ? [operation.path] : []))).map(path => { const decision = Object.values(externalDocument.decisions).find(decision => resolveDecisionPath(decision, boot.volumes).path?.toLowerCase() === path.toLowerCase()); return <article key={path}><strong>{path}</strong><p>{decision ? LABELS[decision.status] : 'No explicit saved decision'}</p>{decision?.notes && <p>{decision.notes}</p>}</article>; })}</div>}{externalDocument && (queue.current?.retainedOperations ?? []).some(operation => operation.type === 'view') && <div className="conflict-saved-summary"><h3>Saved review position in this revision</h3><p>{externalDocument.view.path}</p><p>Selection: {externalDocument.view.selectedPath ?? 'folder itself'} · filter: {externalDocument.view.filter} · search: {externalDocument.view.search || '(empty)'}</p></div>}{externalDocument && (queue.current?.retainedOperations ?? []).some(operation => operation.type === 'undo') && <ReviewedUndoTarget document={externalDocument}/>}<div className="conflict-recovery-actions"><button disabled={conflictLoading || !queue.current?.state.error} onClick={() => void loadConflictComparison()}><RefreshCw size={14}/>{conflictLoading ? 'Reading saved version…' : 'Refresh comparison'}</button><button className="primary" disabled={conflictLoading || !externalDocument || !queue.current?.state.error || (externalDocument?.revision ?? 0) < (queue.current?.revision ?? 0)} onClick={() => { void applyReviewedPending().catch(() => {}); }}>Apply my pending edits{(queue.current?.retainedOperations ?? []).some(operation => operation.type === 'undo') ? ' + reviewed Undo' : ''} to revision {externalDocument?.revision ?? '…'}</button></div>{conflictProblem && <div className="context-box warning" role="alert"><TriangleAlert size={17}/><p>{conflictProblem}</p></div>}<p className="modal-intro conflict-footnote">Applying uses the displayed revision and the original request identifiers. Unrelated saved fields stay intact. For fields changed in both versions, this action deliberately chooses your pending edit. If the saved file changes again, the revision check stops the edit for another review.</p><p className="modal-intro">No pending request is discarded and no revision fence is bypassed by closing this panel.</p></Modal>}
     {showDecisionPicker && <Modal title="Choose a migration decision" compact onClose={() => setShowDecisionPicker(false)}><p className="picker-intro">Your choice is autosaved. It never copies or deletes source files.</p><div className="decision-choices" role="group" aria-label="Migration decision">{DECISION_CHOICES.map(status => { const Icon = ICONS[status]; const isSelected = isDecisionChoiceSelected(effective, status); return <button key={status} className={`classification-button status-${status} ${isSelected ? 'selected' : ''}`} aria-pressed={isSelected} disabled={classificationUnavailable} onClick={() => { setShowDecisionPicker(false); if (!isSelected) void classify(status); }}><Icon size={18}/><span><strong>{decisionChoiceLabel(status)}</strong><small>{DESCRIPTIONS[status]}</small></span>{isSelected && <Check size={16}/>}</button>; })}</div></Modal>}
     {showContext && <Modal title="Review context & exceptions" onClose={() => setShowContext(false)}><p className="context-path">{selectedPath}</p><StatusBadge effective={effective}/><RollupCoverageDetails effective={effective}/><AuditDetails stats={details?.audit ?? selectedEntry?.audit} logicalFallback={selectedEntry?.kind === 'file' ? selectedEntry.size : undefined}/>{agentDecision && <div className="context-box"><Link2 size={16}/><div><p>Saved through MCP by {typeof activeProvenance?.actor === 'string' ? activeProvenance.actor : 'an agent'}{typeof activeProvenance?.at === 'string' ? ` · ${new Date(activeProvenance.at).toLocaleString()}` : ''}.</p>{typeof activeProvenance?.reason === 'string' && <p>{activeProvenance.reason}</p>}</div></div>}{pathSuggestions.length > 0 && <section className="assistant-proposals"><h3>Assistant proposals · not applied</h3><p>Suggestions are separate from saved decisions. No proposal below changes a classification.</p>{pathSuggestions.map(suggestion => <article key={suggestion.id}><StatusBadge effective={{ ...EMPTY_EFFECTIVE, status: suggestion.status }}/><p>{suggestion.reason}</p><small>{suggestion.actor} · MCP suggestion{suggestion.createdAt ? ` · ${new Date(suggestion.createdAt).toLocaleString()}` : ''}</small></article>)}</section>}{effective.inheritedFrom && <div className="context-box"><Info size={16}/>{effective.originalStatus === 'on-external' ? <p>The parent <strong>{effective.inheritedFrom}</strong> has a manual F: assertion. This child needs its own review. Backup assertions are not inherited.</p> : effective.originalStatus === 'manual-confirmed' ? <p>The parent <strong>{effective.inheritedFrom}</strong> has your manual-backup confirmation for that path. Review this child separately.</p> : <p>Inherited from <strong>{effective.inheritedFrom}</strong>. Choosing a decision creates a specific child exception.</p>}</div>}{effective.stale && <div className="context-box warning"><TriangleAlert size={16}/><p>Source metadata changed or new content was discovered after the decision. Review it again. The earlier claim remains in history.</p></div>}{details && !details.exists && <div className="context-box warning"><TriangleAlert size={16}/><p>This path is missing or unavailable. Its saved decision is retained. You can edit notes; classification is unavailable until the path can be read again.</p></div>}{selectedPath !== view.path && !selectedEntry && !loading && <p className="modal-intro">The selected path is outside the current page or filter. Its decision remains open.</p>}{activeDecision?.decidedAt && <p className="decision-date">Decision recorded {new Date(activeDecision.decidedAt).toLocaleString()}</p>}<div className="evidence-note"><ShieldCheck size={18}/><p>Manual marks record your pending copy or your confirmation. Source checksums, destination-copy receipts and restore checks provide separate evidence. The green Already on F: mark retains your manual F: assertion.</p></div>{details && details.overrides.length > 0 ? <div className="overrides"><h3>Specific child decisions · {details.overrides.length} recorded</h3>{details.overrides.map((decision, index) => { const location = resolveDecisionPath(decision, boot.volumes); return <div key={`${decision.path}-${index}`}><button disabled={!location.path} title={decision.path} onClick={() => { if (!location.path) return; setShowContext(false); const parent = parentPath(location.path); navigate(parent ?? location.path, parent ? location.path : null); }}><span className={`decision-dot status-${decision.status}`}/><span>{decision.path}</span><ChevronRight size={13}/></button>{location.explanation && <p className="unavailable-record">{location.explanation}</p>}</div>; })}</div> : <p className="modal-intro context-empty">No specific child exceptions are recorded for this path.</p>}</Modal>}
@@ -1945,6 +1986,29 @@ function ReviewedUndoTarget({ document }: { document: Document }) {
   const previous = typeof event.before === 'object' && event.before !== null && !Array.isArray(event.before) ? record(event.before) : null;
   const current = typeof event.after === 'object' && event.after !== null && !Array.isArray(event.after) ? record(event.after) : null;
   return <div className="conflict-saved-summary"><h3>Undo latest saved change</h3><p>Applying pending Undo targets this reviewed change, which may be from another reviewer. A later saved change stops the request for another review.</p><strong>{typeof event.path === 'string' ? event.path : 'Path not recorded'}</strong><p>{event.type === 'note' ? 'Notes update' : 'Classification change'}{typeof event.at === 'string' ? ` · ${new Date(event.at).toLocaleString()}` : ''}{typeof event.id === 'string' ? ` · event ${event.id}` : ''}</p>{event.type === 'note' ? <p>Restore notes to: {typeof previous?.notes === 'string' ? previous.notes || '(empty)' : '(no earlier notes)'}</p> : <p>{isStatus(current?.status) ? LABELS[current.status] : 'No explicit decision'} → {isStatus(previous?.status) ? LABELS[previous.status] : 'No explicit decision'}</p>}</div>;
+}
+
+function DiscardChangeModal({ review, onKeep, onDiscard, fallbackFocus }: {
+  review: { operation: Operation; error: string }; onKeep: () => void; onDiscard: () => void; fallbackFocus: () => void;
+}) {
+  const description = describeOperation(review.operation, status => LABELS[status as Status]);
+  const view = description.kind === 'view position';
+  return <Modal title={view ? 'Discard this view-position save?' : 'Discard this change?'} compact onClose={onKeep} fallbackFocus={fallbackFocus}>
+    <p className="modal-intro">{view ? 'This only remembers where you were looking. No decision or note is lost.'
+      : 'This one change could not be saved and is blocking everything behind it. Discarding it means it is never saved.'}</p>
+    <div className="context-box warning"><div>
+      <p><strong>{description.summary}</strong></p>
+      {description.paths.slice(0, 8).map(path => <p key={path} className="context-path">{path}</p>)}
+      {description.paths.length > 8 && <p>and {(description.paths.length - 8).toLocaleString()} more</p>}
+      {description.detail && <p>{'“' + description.detail + '”'}</p>}
+      <p>Error: {review.error}</p>
+    </div></div>
+    <p className="modal-intro">Other pending changes will then be saved in order.</p>
+    <div className="conflict-recovery-actions">
+      <button className="primary" onClick={onKeep}>Keep it</button>
+      <button onClick={onDiscard}>Discard this one change</button>
+    </div>
+  </Modal>;
 }
 
 function Modal({ title, onClose, children, compact = false, closeDisabled = false, fallbackFocus, className = '' }: {

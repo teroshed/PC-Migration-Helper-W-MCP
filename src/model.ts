@@ -265,6 +265,9 @@ export function parseDetails(value: unknown): Details {
   return { path: v.path, exists: v.exists, effective: parseEffective(v.effective), decision: v.decision === null ? null : parseDecision(v.decision), overrides: v.overrides.map(parseDecision), history: v.history, audit: parseAuditStats(v.audit) };
 }
 
+/** Rejection reason of a request whose failed save the owner chose to discard. */
+export const DISCARDED_BY_USER = 'This change was discarded by the user.';
+export function isDiscardedByUser(cause: unknown): boolean { return cause instanceof Error && cause.message === DISCARDED_BY_USER; }
 interface PendingMutation { id: string; operation: Operation; resolve: (doc: Document) => void; reject: (error: Error) => void }
 export interface QueueState { pending: number; saving: boolean; error: string | null }
 export type MutationTransport = (revision: number, id: string, operation: Operation) => Promise<unknown>;
@@ -293,6 +296,21 @@ export class MutationQueue {
   get idle(): boolean { return !this.running && !this.pending.length && !this.failure && !this.externalHold; }
   get retainedOperations(): readonly Operation[] { return this.pending.map(item => item.operation); }
   get retainedRequests(): readonly { id: string; operation: Operation }[] { return this.pending.map(({ id, operation }) => ({ id, operation })); }
+  /** The operation that failed to save and now blocks the queue, or null when the failure is not about a head operation. */
+  get failedOperation(): Operation | null {
+    return this.failure && !this.running && !this.externalHold && !this.externalReadFailed ? this.pending[0]?.operation ?? null : null;
+  }
+  /** Owner-confirmed: drops only the failed head operation (never one that has not failed) and resumes the rest in order. */
+  discardFailed(): Operation {
+    const item = this.pending[0];
+    if (!item || !this.failedOperation) throw new Error('There is no failed change to discard.');
+    this.pending.shift();
+    this.failure = null;
+    item.reject(new Error(DISCARDED_BY_USER));
+    this.notify();
+    void this.drain();
+    return item.operation;
+  }
   acceptExternal(value: unknown): boolean {
     if (!this.idle) return false;
     const document = parseDocument(value);

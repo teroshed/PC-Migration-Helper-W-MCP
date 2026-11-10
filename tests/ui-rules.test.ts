@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -120,4 +120,26 @@ test('EZ handled label keeps counting past the history cap', () => {
 test('approve button names the decision it approves', () => {
   assert.equal(approveButtonText('To Redownload', false), 'Approve: To Redownload');
   assert.equal(approveButtonText('Migrate now', true), 'Approve keep: Migrate now');
+});
+
+test('describeOperation says in plain words what a queued edit does', () => {
+  const label = (status: string) => 'L:' + status;
+  assert.deepEqual(describeOperation({ type: 'classify', path: 'E:\a', status: 'erase' }, label), { kind: 'mark', summary: 'Mark \u201cL:erase\u201d', paths: ['E:\a'], detail: null });
+  assert.equal(describeOperation({ type: 'assistAnswer', path: 'E:\a', questionId: 'q', status: 'redownload' }, label).kind, 'mark');
+  const long = 'x'.repeat(300);
+  const note = describeOperation({ type: 'note', path: 'E:\a', notes: long }, label);
+  assert.equal(note.kind, 'note');
+  assert.equal(note.detail, 'x'.repeat(NOTE_PREVIEW_CHARS) + '\u2026');
+  assert.equal(describeOperation({ type: 'note', path: 'E:\a', notes: 'short' }, label).detail, 'short');
+  assert.equal(describeOperation({ type: 'note', path: 'E:\a', notes: '' }, label).detail, null);
+  const view = describeOperation({ type: 'view', patch: {} }, label);
+  assert.equal(view.kind, 'view position');
+  assert.deepEqual(view.paths, []);
+  const group = describeOperation({ type: 'bulkClassify', targets: [{ path: 'E:\a', volumeId: 'v', relativePath: 'a' }, { path: 'E:\b', volumeId: 'v', relativePath: 'b' }], status: 'migrate-now', confirmed: true, acknowledgeQueueEffects: true }, label);
+  assert.equal(group.kind, 'group mark');
+  assert.deepEqual(group.paths, ['E:\a', 'E:\b']);
+  assert.match(group.summary, /2 entries/);
+  assert.equal(describeOperation({ type: 'undo' }, label).kind, 'undo');
+  assert.deepEqual(describeOperation({ type: 'assist', action: 'defer', path: 'E:\a', questionId: 'q' }, label), { kind: 'other', summary: 'Other change (assist)', paths: ['E:\a'], detail: null });
+  assert.deepEqual(describeOperation({ type: 'inventoryPriority', deferMarked: true }, label).paths, []);
 });
