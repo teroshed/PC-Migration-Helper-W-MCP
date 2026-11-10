@@ -120,3 +120,10 @@ dialog.modal.compact-modal{height:fit-content}
     bottom: 84px;
   }
 }
+.entry-unsupported {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--attention);
+  font-weight: 600;
+}

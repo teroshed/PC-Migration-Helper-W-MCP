@@ -84,6 +84,7 @@ export interface Entry {
   size: number;
   modified: string;
   problem: string | null;
+  unsupportedName?: boolean;
   fingerprint: string;
   effective: Effective;
   audit?: AuditStats;
@@ -252,7 +253,7 @@ export function parseListing(value: unknown): Listing {
 export function parseEntry(value: unknown): Entry {
   const e = record(value);
   if (typeof e.path !== 'string' || typeof e.name !== 'string' || typeof e.kind !== 'string' || typeof e.size !== 'number') throw new Error('Invalid folder entry.');
-  return { path: e.path, name: e.name, kind: e.kind, size: e.size, modified: typeof e.modified === 'string' ? e.modified : '', fingerprint: typeof e.fingerprint === 'string' ? e.fingerprint : '', problem: typeof e.problem === 'string' ? e.problem : null, effective: parseEffective(e.effective), audit: parseAuditStats(e.audit) };
+  return { path: e.path, name: e.name, kind: e.kind, size: e.size, modified: typeof e.modified === 'string' ? e.modified : '', fingerprint: typeof e.fingerprint === 'string' ? e.fingerprint : '', problem: typeof e.problem === 'string' ? e.problem : null, ...(e.unsupportedName === true ? { unsupportedName: true } : {}), effective: parseEffective(e.effective), audit: parseAuditStats(e.audit) };
 }
 export function parseDetails(value: unknown): Details {
   const v = record(value);

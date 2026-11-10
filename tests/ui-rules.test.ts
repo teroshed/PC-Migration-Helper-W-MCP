@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, POLICY_SKIP_MESSAGES, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -174,4 +174,14 @@ test('finished note says plainly that entries were skipped on purpose', () => {
   assert.equal(copyFinishedNote('complete', 1, 0), 'Finished. 1 entry was skipped on purpose (links, cloud-only files, app files) and is listed in the log.');
   assert.equal(copyFinishedNote('complete', 2, 0), 'Finished. 2 entries were skipped on purpose (links, cloud-only files, app files) and are listed in the log.');
   assert.match(copyFinishedNote('partial', 2, 1) ?? '', /^Finished with failures\. 2 entries were/);
+});
+
+test('entries with an unsupported name cannot be marked, group-selected, previewed or noted', () => {
+  const free = { canMark: true, canGroupSelect: true, canPreview: true, canNote: true, reason: null };
+  assert.deepEqual(entryActionState(null), free);
+  assert.deepEqual(entryActionState({ problem: null }), free);
+  assert.deepEqual(entryActionState({ unsupportedName: false, problem: 'Access denied' }), free);
+  const blocked = entryActionState({ unsupportedName: true, problem: 'This name cannot be reviewed or saved: streams are not supported.' });
+  assert.deepEqual(blocked, { canMark: false, canGroupSelect: false, canPreview: false, canNote: false, reason: 'This name cannot be reviewed or saved: streams are not supported.' });
+  assert.equal(entryActionState({ unsupportedName: true, problem: null }).reason, UNSUPPORTED_NAME_REASON);
 });

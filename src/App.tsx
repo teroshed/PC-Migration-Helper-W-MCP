@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { clampedPage, describeOperation, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
+import { clampedPage, describeOperation, entryActionState, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
 import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
@@ -893,7 +893,7 @@ export default function App() {
     return current;
   }
   function previewFolder(entry: Entry, fromDepth: number): void {
-    if (entry.kind !== 'folder' || entry.problem || !viewRef.current) return;
+    if (entry.kind !== 'folder' || entry.problem || !entryActionState(entry).canPreview || !viewRef.current) return;
     flushBuffers();
     const columns = previewBranch(viewRef.current.previewColumns, fromDepth, entry.path);
     setSelectedEntryInfo(entry);
@@ -1601,7 +1601,8 @@ export default function App() {
   const ActiveIcon = ICONS[effective.status];
   const selectedMark = selectedPath ? feedbackForMark(selectedPath) : undefined;
   const selectedMarkPending = selectedMark?.phase === 'saving' || selectedMark?.phase === 'waiting';
-  const classificationUnavailable = readOnly || !selectedPath || detailsLoading || !details || details.exists === false;
+  const selectedActions = entryActionState(selectedEntry);
+  const classificationUnavailable = readOnly || !selectedPath || detailsLoading || !details || details.exists === false || !selectedActions.canMark;
   const manualContext = effective.status === 'manual-pending' ? 'Manual backup pending · confirm after copying'
     : effective.status === 'manual-confirmed' ? 'Your manual-backup confirmation · checksum verification separate' : null;
   const incompleteRollup = effective.rollup?.kind === 'unknown' && !effective.rollup.coverage?.complete;
@@ -1702,7 +1703,7 @@ export default function App() {
     suggestionFor: showAssistance ? (entry: Entry) => assistanceSuggestions.get(reviewPathKey(entry.path)) ?? localRowSuggestion(entry) : undefined,
     onSelect: selectEntry,
     onToggleSelect: toggleEntry,
-    canGroupSelect: (entry: Entry) => !readOnly && Boolean(selectionTarget(entry, selectionRoot)),
+    canGroupSelect: (entry: Entry) => !readOnly && entryActionState(entry).canGroupSelect && Boolean(selectionTarget(entry, selectionRoot)),
     isGroupSelected: (entry: Entry) => {
       const target = selectionTarget(entry, selectionRoot);
       return target !== undefined && groupKeys.has(selectionKey(target));
@@ -1723,6 +1724,7 @@ export default function App() {
   };
   const menuMark = rowMenu ? feedbackForMark(rowMenu.entry.path) : undefined;
   const rowMenuDisabled = readOnly ? 'Recover the saved data before changing decisions.'
+    : rowMenu?.entry.unsupportedName ? entryActionState(rowMenu.entry).reason
     : rowMenu?.entry.problem ? 'This path is unavailable. Its saved record is retained; review its notes from Saved records.'
     : menuMark?.phase === 'waiting' ? 'This mark is waiting for saving to resume.'
     : menuMark?.phase === 'saving' ? 'Saving this mark in the background.' : null;
@@ -1882,13 +1884,13 @@ export default function App() {
         <div className="selected-title"><div className="selected-icon">{selectedEntry?.kind === 'file' ? <File size={26}/> : selectedEntry?.kind === 'link' ? <Link2 size={26}/> : <Folder size={26}/>}</div><div><h2 title={selectedPath ?? ''}>{selectedPath ? baseName(selectedPath) : 'Select a folder'}</h2><p title={selectedPath ?? ''}>{selectedPath}</p></div></div>
         <div className="review-location-row">{selectedPath === view.path ? <span>Reviewing this folder itself</span> : <button className="text-button" onClick={() => updateView({ selectedPath: null }, true)}><ArrowLeft size={13}/>Review this folder instead</button>}{detailsLoading && <LoaderCircle size={13} className="spin" aria-label="Reading decision"/>}</div>
         <button className={`decision-picker-trigger status-${effective.status}`} aria-haspopup="dialog" aria-expanded={showDecisionPicker}
-          disabled={classificationUnavailable} aria-disabled={selectedMarkPending || undefined}
+          disabled={classificationUnavailable} title={selectedActions.reason ?? undefined} aria-disabled={selectedMarkPending || undefined}
           onClick={() => { if (!selectedMarkPending) setShowDecisionPicker(true); }}>
           <ActiveIcon size={20}/><span><strong>{effective.manualEvidence === 'mirror-verified' ? reviewStatusLabel(effective) : LABELS[effective.status]}{effective.status === 'migrate-now' ? ' · pending' : ''}</strong>
             {selectedMark ? <MarkSaveBadge key={selectedMark.phase} feedback={selectedMark}/> : <small>Change decision</small>}</span><ChevronRight size={17}/>
         </button>
         <button className={`context-summary ${details?.exists === false || effective.stale || incompleteRollup ? 'warning' : ''}`} onClick={() => setShowContext(true)} title={contextSummary}><Info size={14}/><span>{contextSummary}</span><ChevronRight size={13}/></button>
-        <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={!noteState.editable} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/>{noteState.reason && <small className="unavailable-record">{noteState.reason}</small>}</div>
+        <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={!noteState.editable || !selectedActions.canNote} title={selectedActions.reason ?? undefined} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/>{(noteState.reason || selectedActions.reason) && <small className="unavailable-record">{noteState.reason ?? selectedActions.reason}</small>}</div>
         <div className="detail-actions"><button onClick={() => setShowContext(true)} title={pathSuggestions.length ? `${pathSuggestions.length} assistant proposals; separate from your decisions` : 'Review context and child exceptions'}><ListFilter size={14}/><span>Context{effective.mixed ? ` · ${effective.mixed}` : pathSuggestions.length ? ` · ${pathSuggestions.length} proposals` : ''}</span></button><button onClick={() => setShowHistory(true)}><History size={14}/><span>History</span></button></div>
         <p className="compact-safety">{effective.status === 'manual-pending'
           ? 'Manual copy is still pending. Confirm it after you finish copying.'

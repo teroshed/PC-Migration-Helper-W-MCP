@@ -34,6 +34,15 @@ export function cappedListNote(shown: number, total: number, noun: string, fullL
   return fullListPath ? `${note} Full list: ${fullListPath}` : note;
 }
 
+// An entry whose name the app cannot handle is listed but cannot be marked, group-selected,
+// previewed as a folder or given a note; it can still be selected so its details show why.
+export interface EntryActionState { canMark: boolean; canGroupSelect: boolean; canPreview: boolean; canNote: boolean; reason: string | null }
+export const UNSUPPORTED_NAME_REASON = 'This name cannot be reviewed or saved. It needs attention outside the app.';
+export function entryActionState(entry: { unsupportedName?: boolean; problem?: string | null } | null | undefined): EntryActionState {
+  if (!entry?.unsupportedName) return { canMark: true, canGroupSelect: true, canPreview: true, canNote: true, reason: null };
+  return { canMark: false, canGroupSelect: false, canPreview: false, canNote: false, reason: entry.problem || UNSUPPORTED_NAME_REASON };
+}
+
 // Copy panel: failures and deliberate policy skips are reported apart, so a pass that skipped
 // links, cloud-only files or app files never reads as "everything copied".
 export interface CopyCounts { copied: number; skipped: number; failed: number; skippedByPolicy?: number }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MutationQueue, isDiscardedByUser, parseDocument, baseName, parentPath, normalizeReviewPath, parseEffective, parseGateway, previewBranch, closePreviewBranch } from '../src/model.ts';
+import { MutationQueue, parseEntry, isDiscardedByUser, parseDocument, baseName, parentPath, normalizeReviewPath, parseEffective, parseGateway, previewBranch, closePreviewBranch } from '../src/model.ts';
 import type { Document, Operation } from '../src/model.ts';
 import { changeSelection, latestUndoEvent, loadSelection, reportSelectionTarget, replaceSelection,
   resolvedSelection, rootForSelection, savedGroup, selectedFoldersWithDescendants, selectedFor,
@@ -506,4 +506,14 @@ test('discardFailed leaves a still-failing queue blocked on the next failed oper
   assert.deepEqual(sent, ['one', 'two']);
   assert.deepEqual(queue.failedOperation, { type: 'note', path: 'E:\b', notes: 'two' });
   assert.equal(queue.state.pending, 1);
+});
+
+test('parseEntry keeps the unsupported-name flag only when the backend sets it', () => {
+  const base = { path: 'E:\\a', name: 'a', kind: 'file', size: 1, effective: { status: 'attention', own: false, stale: false, mixed: 0 } };
+  assert.equal(parseEntry(base).unsupportedName, undefined);
+  assert.equal('unsupportedName' in parseEntry(base), false);
+  assert.equal(parseEntry({ ...base, unsupportedName: false }).unsupportedName, undefined);
+  const flagged = parseEntry({ ...base, unsupportedName: true, problem: 'This name cannot be reviewed or saved: x' });
+  assert.equal(flagged.unsupportedName, true);
+  assert.equal(flagged.problem, 'This name cannot be reviewed or saved: x');
 });

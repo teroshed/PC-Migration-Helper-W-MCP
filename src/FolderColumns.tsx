@@ -10,6 +10,7 @@ import { isStaleRead } from './read-cache';
 import { DECISION_CHOICES, DESCRIPTIONS, ICONS, MarkSaveBadge, decisionChoiceLabel, isDecisionChoiceSelected, reviewStatusLabel, StatusBadge } from './classifications';
 import type { MarkSaveFeedback } from './classifications';
 import { focusAdjacentRow } from './ReviewKeyboard';
+import { entryActionState } from './ui-rules';
 import { OverflowIndicators } from './OverflowIndicators';
 import { ResizeGrip } from './ReviewLayout';
 import { allocatedLabel, auditDescription, AuditProgress } from './Audit';
@@ -192,13 +193,13 @@ export function DirectoryColumn(props: DirectoryColumnProps) {
     if (event.key === 'Escape') {
       accept();
       props.onEscapeRows();
-    } else if (event.key === 'ArrowRight' && entry?.kind === 'folder') {
+    } else if (event.key === 'ArrowRight' && entry?.kind === 'folder' && entryActionState(entry).canPreview) {
       accept();
       if (!event.repeat) props.onPreviewByKey(entry, props.depth);
     } else if (event.key === 'ArrowLeft' && props.depth > 0) {
       accept();
       if (!event.repeat) props.onCloseByKey(props.depth);
-    } else if (event.key === 'Enter' && target.classList.contains('entry-select') && entry?.kind === 'folder') {
+    } else if (event.key === 'Enter' && target.classList.contains('entry-select') && entry?.kind === 'folder' && entryActionState(entry).canPreview) {
       accept();
       if (!event.repeat) props.onOpenByKey(entry.path);
     } else if (event.key === 'Enter' && known?.dataset.entryPath) {
@@ -340,6 +341,7 @@ function EntryRow({ entry, selected, groupSelected, canGroupSelect, menuOpen, pi
   const showsChoice = markFeedback?.phase === 'saving' || markFeedback?.phase === 'saved';
   const status = showsChoice ? markFeedback.status : entry.effective.status;
   const entryFeedbackId = useId();
+  const actions = entryActionState(entry);
   const nameLabel = useRef<HTMLElement>(null);
   function prepareNameMarquee(): void {
     const label = nameLabel.current;
@@ -369,15 +371,15 @@ function EntryRow({ entry, selected, groupSelected, canGroupSelect, menuOpen, pi
   }}>
     <button type="button" className="entry-group-toggle" aria-pressed={groupSelected} disabled={!canGroupSelect}
       aria-label={`Select ${entry.name} for group marking`}
-      title={canGroupSelect ? 'Toggle group selection (Ctrl+Space)' : 'This entry cannot be added to a group'}
+      title={canGroupSelect ? 'Toggle group selection (Ctrl+Space)' : actions.reason ?? 'This entry cannot be added to a group'}
       onClick={onGroupToggle}>{groupSelected ? <SquareCheck size={15} aria-hidden="true"/> : <Square size={15} aria-hidden="true"/>}</button>
     <button className="entry-select" data-entry-path={entry.path} aria-current={selected ? 'true' : undefined}
       aria-expanded={entry.kind === 'folder' ? previewing : undefined}
-      aria-label={`${entry.kind === 'folder' ? 'Preview folder' : 'Review file'} ${entry.name}, ${reviewStatusLabel(entry.effective)}${suggestion ? `, ${suggestionLabel}: ${suggestion.label}` : ''}${reviewLabel ? `, ${reviewLabel}` : ''}`}
+      aria-label={`${entry.kind === 'folder' ? 'Preview folder' : 'Review file'} ${entry.name}, ${reviewStatusLabel(entry.effective)}${suggestion ? `, ${suggestionLabel}: ${suggestion.label}` : ''}${reviewLabel ? `, ${reviewLabel}` : ''}${actions.reason ? `, Unsupported name: ${actions.reason}` : ''}`}
       aria-describedby={markFeedback ? entryFeedbackId : undefined}
-      title={suggestion ? `${entry.path}\n${suggestionLabel}: ${suggestion.reason}` : `${entry.path}\n${auditDescription(entry.audit, entry.kind === 'file' ? entry.size : undefined)}${reviewLabel ? `\n${reviewLabel}` : ''}`}
-      onFocus={prepareNameMarquee} onPointerEnter={prepareNameMarquee} onClick={entry.kind === 'folder' ? onPreview : onSelect}>
-      <span className="entry-icon"><AuditProgress stats={entry.audit} size={27}><Icon size={14}/></AuditProgress></span><span className="entry-name"><strong className="entry-name-label" ref={nameLabel}><span>{entry.name}</span></strong><small className="entry-allocation">{entry.problem ?? `Disk ${allocatedLabel(entry.audit)}`}{entry.effective.inheritedFrom ? entry.effective.originalStatus === 'on-external' ? ' · parent F: claim' : entry.effective.originalStatus === 'manual-confirmed' ? ' · parent manual claim' : ' · inherited' : ''}{entry.effective.stale ? ' · changed' : ''}</small>{pinned && <small className="review-row-label">Revealed · outside current results</small>}</span>
+      title={actions.reason ? `${entry.path}\n${actions.reason}` : suggestion ? `${entry.path}\n${suggestionLabel}: ${suggestion.reason}` : `${entry.path}\n${auditDescription(entry.audit, entry.kind === 'file' ? entry.size : undefined)}${reviewLabel ? `\n${reviewLabel}` : ''}`}
+      onFocus={prepareNameMarquee} onPointerEnter={prepareNameMarquee} onClick={entry.kind === 'folder' && actions.canPreview ? onPreview : onSelect}>
+      <span className="entry-icon"><AuditProgress stats={entry.audit} size={27}><Icon size={14}/></AuditProgress></span><span className="entry-name"><strong className="entry-name-label" ref={nameLabel}><span>{entry.name}</span></strong><small className="entry-allocation">{actions.reason ? <span className="entry-unsupported" title={actions.reason}><TriangleAlert size={11} aria-hidden="true"/> Unsupported name</span> : entry.problem ?? `Disk ${allocatedLabel(entry.audit)}`}{entry.effective.inheritedFrom ? entry.effective.originalStatus === 'on-external' ? ' · parent F: claim' : entry.effective.originalStatus === 'manual-confirmed' ? ' · parent manual claim' : ' · inherited' : ''}{entry.effective.stale ? ' · changed' : ''}</small>{pinned && <small className="review-row-label">Revealed · outside current results</small>}</span>
       {suggestion && <span className="assistance-row-suggestion" data-source={suggestion.source} title={suggestion.reason}>
         {suggestion.source === 'ai' && <Sparkles size={11} aria-hidden="true"/>}
         <span>{suggestionLabel} · {suggestion.label}</span>
@@ -386,8 +388,8 @@ function EntryRow({ entry, selected, groupSelected, canGroupSelect, menuOpen, pi
         ? <MarkSaveBadge key={markFeedback.phase} id={entryFeedbackId} feedback={markFeedback}/>
         : <StatusBadge effective={entry.effective} compact/>}{activityLabel && <small className="review-row-label">{activityLabel}</small>}</span>
     </button>
-    {entry.kind === 'folder' && <button className="entry-preview" disabled={Boolean(entry.problem)} title={`Center on ${entry.name}`} aria-label={`Center on folder ${entry.name}`} onClick={onOpen}><Focus size={17}/></button>}
-    <button className="entry-more" title={`Mark ${entry.name}`} aria-label={`Mark ${entry.name}: more actions`} aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? 'row-classification-menu' : undefined} onClick={event => menu(event.currentTarget)}><MoreHorizontal size={17}/></button>
+    {entry.kind === 'folder' && <button className="entry-preview" disabled={Boolean(entry.problem) || !actions.canPreview} title={actions.reason ?? `Center on ${entry.name}`} aria-label={`Center on folder ${entry.name}`} onClick={onOpen}><Focus size={17}/></button>}
+    <button className="entry-more" disabled={!actions.canMark} title={actions.reason ?? `Mark ${entry.name}`} aria-label={`Mark ${entry.name}: more actions`} aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? 'row-classification-menu' : undefined} onClick={event => menu(event.currentTarget)}><MoreHorizontal size={17}/></button>
     {activity?.pulse && <i key={activity.pulse.sequence} className="review-activity-pulse" aria-hidden="true"/>}
   </div>;
 }
