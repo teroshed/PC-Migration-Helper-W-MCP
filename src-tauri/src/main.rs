@@ -367,6 +367,8 @@ async fn get_review_entry(state: State<'_, Shared>, path: String) -> Result<Valu
         .map_err(error)?
 }
 
+const UNSUPPORTED_NAME_PROBLEM: &str = "This name cannot be reviewed or saved: names ending in a space or period, relative segments and streams are not supported. It is listed so it is not overlooked, and it needs attention outside the app.";
+
 fn list_folder_service(
     s: &AppState,
     path: String,
@@ -419,7 +421,13 @@ fn list_folder_service(
             name_sample.push(entry.name.clone());
         }
         if total >= page.saturating_mul(100) && entries.len() < 100 {
+            let unusable = filesystem::normalize(&entry.path).is_err();
             let mut value = serde_json::to_value(entry).unwrap();
+            if unusable {
+                // Listed, never dropped: the owner must see an entry the app cannot track.
+                value["unsupportedName"] = json!(true);
+                value["problem"] = json!(UNSUPPORTED_NAME_PROBLEM);
+            }
             value["effective"] = result;
             entries.push(value);
         }
@@ -428,12 +436,21 @@ fn list_folder_service(
     })?;
     let paths: Vec<String> = entries
         .iter()
+        .filter(|entry| entry["unsupportedName"] != true)
         .filter_map(|entry| entry["path"].as_str().map(String::from))
         .collect();
     let audit_stats = s.audit.stats(&paths)?;
     for entry in &mut entries {
         if let Some(path) = entry["path"].as_str().map(String::from) {
-            entry["audit"] = audit_stats[&path].clone();
+            entry["audit"] = if entry["unsupportedName"] == true {
+                // Checksum coverage is keyed by supported paths, so none exists for this name.
+                json!({"path":path,"kind":entry["kind"],"discoveredLeaves":0,"countedLeaves":0,"hashedLeaves":0,
+                    "failedLeaves":0,"logicalBytes":0,"allocatedBytes":0,"allocationUnknown":0,"coverageGaps":0,
+                    "totalKnown":false,"complete":false,"phase":"idle","hashState":"not-scanned",
+                    "problem":UNSUPPORTED_NAME_PROBLEM})
+            } else {
+                audit_stats[&path].clone()
+            };
         }
     }
     let info = s.index.directory_info(&path)?;
@@ -946,8 +963,8 @@ fn run_mutation_as(
                 } else {
                     None
                 };
-                let path =
-                    filesystem::normalize(op["path"].as_str().ok_or("Missing decision path")?)?;
+                let raw = op["path"].as_str().ok_or("Missing decision path")?;
+                let path = filesystem::normalize(raw).map_err(|problem| format!("{problem} Entry: {raw}"))?;
                 let (volume, relative, key) = filesystem::identify(&path, &s.volumes)?;
                 let before = doc["decisions"][&key].clone();
                 let mut after = decision_record(&before, &path, &volume.id, &relative, &provenance);
@@ -2047,6 +2064,57 @@ mod tests {
             op,
         )
         .unwrap()
+    }
+    fn list_all(s: &AppState, folder: &str) -> Value {
+        list_folder_service(s, folder.into(), true, String::new(), "all".into(), 0, false).unwrap()
+    }
+    #[test]
+    fn one_unusable_entry_name_does_not_hide_its_siblings() {
+        let s = fixture();
+        let folder = format!("{}\\Work\\Child", s.volumes[0].root);
+        std::fs::write(format!("{folder}\\good.txt"), "good").unwrap();
+        std::fs::create_dir(format!("{folder}\\good-folder")).unwrap();
+        // Windows accepts these names only through a verbatim path.
+        std::fs::write(format!(r"\\?\{folder}\trailing-dot."), "bad").unwrap();
+        std::fs::create_dir(format!(r"\\?\{folder}\trailing-space ")).unwrap();
+        let listing = list_all(&s, &folder);
+        let entries = listing["entries"].as_array().unwrap();
+        let find = |name: &str| entries.iter().find(|e| e["name"] == name);
+        assert_eq!(listing["total"], 4, "{listing}");
+        for good in ["good.txt", "good-folder"] {
+            let entry = find(good).unwrap_or_else(|| panic!("{good} missing: {listing}"));
+            assert!(entry["unsupportedName"].is_null(), "{entry}");
+        }
+        for bad in ["trailing-dot.", "trailing-space "] {
+            let entry = find(bad).unwrap_or_else(|| panic!("{bad:?} missing: {listing}"));
+            assert_eq!(entry["unsupportedName"], true, "{entry}");
+            assert!(entry["problem"].as_str().unwrap().contains("cannot be reviewed"), "{entry}");
+            assert_eq!(entry["effective"]["status"], "attention", "{entry}");
+        }
+        assert_eq!(find("trailing-dot.").unwrap()["kind"], "file");
+        assert_eq!(find("trailing-space ").unwrap()["kind"], "folder");
+        assert_eq!(listing["attention"], 4, "{listing}");
+        // A decision on the folder covers its usable entries but never the unusable ones.
+        apply(&s, "mark-folder", json!({"type":"classify","path":folder,"status":"erase"}));
+        let marked = list_all(&s, &folder);
+        let entries = marked["entries"].as_array().unwrap();
+        let status = |name: &str| entries.iter().find(|e| e["name"] == name).unwrap()["effective"]["status"].clone();
+        assert_eq!(status("good.txt"), "erase", "{marked}");
+        assert_eq!(status("trailing-dot."), "attention", "{marked}");
+        assert_eq!(status("trailing-space "), "attention", "{marked}");
+        assert_eq!(marked["attention"], 2, "{marked}");
+        // Saving a decision for an unusable name fails clearly and writes nothing.
+        let before = document(&s).unwrap()["revision"].as_u64().unwrap();
+        let bad_path = find("trailing-dot.").unwrap()["path"].as_str().unwrap().to_string();
+        let refused = run_mutation(
+            &s,
+            before,
+            "mark-bad-name".into(),
+            json!({"type":"classify","path":bad_path,"status":"erase"}),
+        )
+        .unwrap_err();
+        assert!(refused.contains("not supported") && refused.contains("trailing-dot."), "{refused}");
+        assert_eq!(document(&s).unwrap()["revision"].as_u64().unwrap(), before);
     }
     #[test]
     fn inheritance_notes_exceptions_and_undo() {

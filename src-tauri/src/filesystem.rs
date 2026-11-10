@@ -207,7 +207,16 @@ pub fn inspect(path: &Path) -> Entry {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| text.clone());
-    match fs::symlink_metadata(path) {
+    // Windows drops a trailing space or period from an ordinary path, so such
+    // a name can only be read through a verbatim path.
+    let metadata = fs::symlink_metadata(path).or_else(|first| {
+        if text.ends_with([' ', '.']) && !text.starts_with(r"\\?\") {
+            fs::symlink_metadata(format!(r"\\?\{text}"))
+        } else {
+            Err(first)
+        }
+    });
+    match metadata {
         Ok(m) => {
             let kind = if reparse(&m) {
                 "link"
