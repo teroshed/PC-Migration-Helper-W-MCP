@@ -1008,7 +1008,7 @@ export default function App() {
       if (!valid()) return;
       const target = first ?? fallback;
       if (!target) {
-        setMessage('No entries need attention. This folder has no available rows.', 'notice');
+        setMessage('No entries need attention. This folder has no available rows.');
         return;
       }
       await queue.current?.flush();
@@ -1037,7 +1037,7 @@ export default function App() {
       const targetDepth = reviewPathKey(next.path) === reviewPathKey(folder) ? 0
         : next.previewColumns.findIndex(column => reviewPathKey(column.path) === reviewPathKey(folder)) + 1;
       keyboard.requestFocus({ depth: targetDepth, folder, target: 'row', path: target.path });
-      if (!first) setMessage('No entries need attention. Focused the first available row.', 'notice');
+      if (!first) setMessage('No entries need attention. Focused the first available row.');
     } catch (cause) {
       if (valid() && !isStaleRead(cause)) report(cause);
     }
