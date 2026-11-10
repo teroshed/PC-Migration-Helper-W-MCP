@@ -45,10 +45,11 @@ export function StatusBadge({ effective, compact = false }: { effective: Effecti
   const rolledUp = effective.rollup;
   const Icon = rolledUp?.kind === 'unknown' && !rolledUp.coverage?.complete ? TriangleAlert
     : rolledUp?.kind === 'mixed' ? CheckCircle2 : ICONS[effective.status];
+  const label = `${reviewStatusLabel(effective)}${effective.status === 'migrate-now' && !rolledUp ? ' · pending' : ''}`;
   return <span className={`status-badge status-${effective.status}${compact ? ' compact' : ''}${rolledUp?.kind === 'mixed' ? ' status-rollup-mixed' : ''}`}
-    title={rolledUp?.coverage?.problem ?? (rolledUp ? `Observed direct children · ${rolledUp.childCount.toLocaleString()}` : undefined)}>
+    title={rolledUp?.coverage?.problem ?? (rolledUp ? `Observed direct children · ${rolledUp.childCount.toLocaleString()}` : label)}>
     <Icon size={compact ? 13 : 14} aria-hidden="true" />
-    <span>{reviewStatusLabel(effective)}{effective.status === 'migrate-now' && !rolledUp ? ' · pending' : ''}</span>
+    <span>{label}</span>
     {effective.mixed > 0 && !rolledUp && <span className="mixed-tag">Mixed</span>}
     {effective.stale && <TriangleAlert size={13} aria-label="Changed since decision" />}
   </span>;
