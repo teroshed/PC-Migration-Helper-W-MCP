@@ -564,3 +564,16 @@
 .app-shell.review-layout .column-entry-list .status-badge > .mixed-tag {
   flex: none;
 }
+
+/* Problem 5: the scroll-hint pills (overflow.css) sit in an 18px band on the
+   top and bottom edges of scrollable lists and paint over whatever row is
+   there. They cannot move without hiding the hint, so keep keyboard focus and
+   scrollIntoView() from parking the row that is being shown inside the band:
+   scroll-padding gives the band's 18px plus 2px of clearance. */
+.app-shell.review-layout .column-entry-list {
+  scroll-padding-block: 20px;
+}
+
+.app-shell.review-layout .folder-columns-strip {
+  scroll-padding-inline: 20px;
+}
