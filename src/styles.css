@@ -127,3 +127,9 @@ dialog.modal.compact-modal{height:fit-content}
   color: var(--attention);
   font-weight: 600;
 }
+.backup-reminder .journal-export { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; }
+.backup-reminder .journal-export button { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; padding: 3px 8px; }
+.journal-export-text { user-select: text; overflow-wrap: anywhere; }
+.journal-export-summary dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin-bottom: 12px; }
+.journal-export-summary dt { color: #8ea6c8; }
+.journal-export-summary p { margin-top: 8px; }

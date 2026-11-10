@@ -57,6 +57,8 @@ import {
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
 import { clampedPage, describeOperation, entryActionState, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
+import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
+import type { JournalExport } from './journal-export';
 import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
@@ -130,6 +132,9 @@ export default function App() {
   const [buffered, setBuffered] = useState(false);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportOutcome, setExportOutcome] = useState<{ result: JournalExport } | { failure: string } | null>(null);
+  const [lastExport, setLastExport] = useState<{ exportedAt: string; revision: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [dataTick, setDataTick] = useState(0);
@@ -419,6 +424,24 @@ export default function App() {
   }
 
   function report(cause: unknown): void { if (mounted.current && !isDiscardedByUser(cause)) setError(cause instanceof Error ? cause.message : String(cause)); }
+  // A read of the journal: pending edits are saved first so the copy matches the screen, but the
+  // mutation queue is neither routed through nor held.
+  async function exportJournal(): Promise<void> {
+    if (exportBusy || readOnly) return;
+    setExportBusy(true);
+    try {
+      flushBuffers();
+      await queue.current?.flush();
+      const result = parseJournalExport(await invoke<unknown>('export_journal'));
+      if (!mounted.current) return;
+      setLastExport({ exportedAt: result.exportedAt, revision: result.revision });
+      setExportOutcome({ result });
+    } catch (cause) {
+      if (mounted.current) setExportOutcome({ failure: cause instanceof Error ? cause.message : String(cause) });
+    } finally {
+      if (mounted.current) setExportBusy(false);
+    }
+  }
   function receiveDocument(doc: Document, state: QueueState): void {
     if (!mounted.current) return;
     documentRef.current = doc;
@@ -1602,6 +1625,8 @@ export default function App() {
   const selectedMark = selectedPath ? feedbackForMark(selectedPath) : undefined;
   const selectedMarkPending = selectedMark?.phase === 'saving' || selectedMark?.phase === 'waiting';
   const selectedActions = entryActionState(selectedEntry);
+  const exportButton = exportButtonState({ readOnly, recovery: Boolean(boot.problem), busy: exportBusy });
+  const exportStatus = exportStatusLine(lastExport, document.revision);
   const classificationUnavailable = readOnly || !selectedPath || detailsLoading || !details || details.exists === false || !selectedActions.canMark;
   const manualContext = effective.status === 'manual-pending' ? 'Manual backup pending · confirm after copying'
     : effective.status === 'manual-confirmed' ? 'Your manual-backup confirmation · checksum verification separate' : null;
@@ -1777,7 +1802,11 @@ export default function App() {
         {closeState.phase === 'waiting' && <><button onClick={() => { void closeSession.current?.request().catch(report); }}>Retry Exit</button>
           <button onClick={() => { void closeSession.current?.cancel().then(() => { setError(null); setMessage('Exit canceled. You can continue reviewing.'); }).catch(report); }}>Cancel Exit</button></>}
       </div></div>}
-      <div className="backup-reminder"><Info size={16}/><span><strong>Review journal.</strong> Include migration_master_data.json in your external backup.</span></div>
+      <div className="backup-reminder"><Info size={16}/><span><strong>Review journal.</strong> Include migration_master_data.json in your external backup.</span>
+        <span className="journal-export">
+          <button type="button" disabled={exportButton.disabled} title={exportButton.reason ?? undefined} onClick={() => void exportJournal()}>{exportBusy && <LoaderCircle size={12} className="spin" aria-hidden="true"/>}{exportButton.label}</button>
+          {exportButton.reason && <small>{exportButton.reason}</small>}
+          {exportStatus && <small role="status">{exportStatus}</small>}</span></div>
       {boot.problem && <div className="recovery-banner" role="alert"><TriangleAlert size={20}/><div><strong>Saved data needs recovery</strong><p>{boot.problem}</p>{boot.recoveryAvailable && <button onClick={() => { void invoke<unknown>('recover').then(parseDocument).then(doc => { setDocument(doc); documentRef.current = doc; setView(doc.view); viewRef.current = doc.view; setBoot({ ...boot, document: doc, problem: null }); queue.current = new MutationQueue(doc, (revision, operationId, operation) => invoke('mutate', { expectedRevision: revision, operationId, operation }), receiveDocument); setDataTick(v => v + 1); setMessage('Recovered the last-known-good copy. The malformed original was preserved separately.'); }).catch(report); }}>Recover last-known-good copy</button>}</div></div>}
       {visibleError && <div className="error-banner" role="alert"><TriangleAlert size={17}/><span>{visibleError}{revisionConflict && <small>Your pending edits remain in this window. A newer saved version is protected; nothing will be reapplied automatically.</small>}</span>{revisionConflict ? <button onClick={openConflictReview}>Review conflict</button> : saveError ? <button onClick={() => queue.current?.retry()}>Retry saving</button> : <button aria-label="Dismiss error" onClick={() => setError(null)}><X size={16}/></button>}{saveError && queue.current?.failedOperation && <button onClick={openDiscardReview}>{queue.current.failedOperation.type === 'view' ? 'Discard this view-position save' : 'Discard this change…'}</button>}</div>}
       <section className="browser-panel">
@@ -1916,6 +1945,22 @@ export default function App() {
       }}/>}
     {message && <div className={messageMeta.kind === 'notice' ? 'toast notice' : 'toast'} role="status" onMouseEnter={() => setToastHover(true)} onMouseLeave={() => setToastHover(false)} onFocus={() => setToastFocus(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setToastFocus(false); }}>{messageMeta.kind === 'notice' ? <Info size={16}/> : <CheckCircle2 size={16}/>}<span>{message}</span><button onClick={() => setMessage(null)} aria-label="Dismiss status"><X size={14}/></button></div>}
     <span className="mark-save-announcement" role="status" aria-atomic="true">{markAnnouncement}</span>
+    {exportOutcome && <Modal title={'result' in exportOutcome ? 'Journal exported to backup drive' : 'Journal was not exported'} compact onClose={() => setExportOutcome(null)}>
+      {'result' in exportOutcome ? <div className="journal-export-summary">
+        <dl>
+          <dt>Export folder</dt><dd className="journal-export-text">{exportOutcome.result.folder}</dd>
+          <dt>Files</dt><dd className="journal-export-text">{exportOutcome.result.journalFile}, {exportOutcome.result.hashFile}, {exportOutcome.result.listFile}</dd>
+          <dt>Saved decisions</dt><dd>{exportOutcome.result.decisionCount.toLocaleString()}{exportOutcome.result.noteOnlyCount > 0 ? ` (${exportOutcome.result.noteOnlyCount.toLocaleString()} with a note only)` : ''}</dd>
+          <dt>Journal revision</dt><dd>{exportOutcome.result.revision.toLocaleString()}</dd>
+          <dt>SHA-256</dt><dd className="journal-export-text">{exportOutcome.result.sha256}</dd>
+        </dl>
+        <p>{exportOutcome.result.verifiedByReadback ? 'Verified by reading the copy back.' : 'This copy was not verified by reading it back.'}</p>
+        <p>{exportKeepNote(exportOutcome.result.exportedAt)}</p>
+      </div> : <div className="journal-export-summary" role="alert">
+        <p>The journal was not exported. {exportOutcome.failure}</p>
+        <p>Do not rely on this attempt as a backup. Your decisions are unchanged.</p>
+      </div>}
+    </Modal>}
     {showMcp && <Modal title="Local MCP gateway" compact onClose={() => setShowMcp(false)}><div className={`mcp-state-line mcp-${gateway.state}`}><Link2 size={19}/><strong>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'Gateway needs attention' : 'Gateway unavailable'}</strong></div><p className="modal-intro">Keep the native app open while using an MCP client. This indicator shows the local gateway’s readiness.</p>{gateway.problem && <div className="context-box warning"><TriangleAlert size={16}/><p>{gateway.problem}</p></div>}{gateway.endpoint && <label className="gateway-endpoint">Local endpoint<input aria-label="Local MCP gateway endpoint" readOnly value={gateway.endpoint}/></label>}<p className="modal-intro gateway-instructions">Register the included local stdio server with your MCP client. The bridge shares the app’s saved decisions and revision checks. Agent proposals remain separate from decisions; accepted edits retain their provenance.</p><details className="gateway-diagnostics" open={gatewayDetailsOpen} onToggle={event => setGatewayDetailsOpen(event.currentTarget.open)}><summary>Session details</summary>{gateway.startedAt && <p>Gateway started: {new Date(gateway.startedAt).toLocaleString()}</p>}{gateway.instanceId && <p>Instance: {gateway.instanceId}</p>}<p>Authentication credentials are never displayed here.</p></details></Modal>}
     {discardReview && <DiscardChangeModal review={discardReview} onKeep={() => setDiscardReview(null)} onDiscard={confirmDiscard}
       fallbackFocus={() => window.document.querySelector<HTMLElement>('.error-banner button, #decision-notes')?.focus()}/>}
