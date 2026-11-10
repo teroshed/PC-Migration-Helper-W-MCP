@@ -493,9 +493,7 @@ impl CopyQueue {
             state.current_path = None;
             match result {
                 Ok(()) if self.cancel.load(Ordering::SeqCst) => state.phase = "paused".into(),
-                Ok(()) if state.failed == 0 && state.skipped_by_policy == 0 => {
-                    state.phase = "complete".into()
-                }
+                Ok(()) if state.failed == 0 => state.phase = "complete".into(),
                 Ok(()) => state.phase = "partial".into(),
                 Err(problem) if problem == PAUSED => state.phase = "paused".into(),
                 Err(problem) => {
@@ -665,11 +663,7 @@ impl CopyQueue {
             })?;
         }
         self.check_cancel()?;
-        let clean = {
-            let progress = self.progress.lock().map_err(error)?;
-            progress.failed == 0 && progress.skipped_by_policy == 0
-        };
-        if clean {
+        if self.progress.lock().map_err(error)?.failed == 0 {
             let at = now();
             for mark in eligible {
                 db.execute(
@@ -1961,6 +1955,57 @@ mod tests {
         assert_eq!(lines[0]["kind"], "skipped");
         assert!(lines[0]["reason"].as_str().unwrap().contains("Links"), "{lines:?}");
         assert!(chrono::DateTime::parse_from_rfc3339(lines[0]["at"].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_junction_inside_a_marked_folder_is_a_reported_skip_not_a_failure() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(source.join("real")).unwrap();
+        fs::write(source.join(r"real\a.txt"), b"a").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(source.join("linked"))
+            .arg(source.join("real"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes, destination, "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["copied"], 1, "{status}");
+        assert_eq!(status["failed"], 0, "{status}");
+        assert_eq!(status["skippedByPolicy"], 1, "{status}");
+    }
+
+    #[test]
+    fn only_policy_skips_complete_the_pass_and_a_failure_still_leaves_it_pending() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        fs::create_dir_all(source.join("real")).unwrap();
+        fs::write(source.join(r"real\a.txt"), b"a").unwrap();
+        junction(&source.join("linked"), &source.join("real"));
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["pendingMigrateNow"], 1);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["phase"], "complete", "{status}");
+        assert_eq!(status["skippedByPolicy"], 1, "{status}");
+        let snapshot = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(snapshot["pendingMigrateNow"], 0, "{snapshot}");
+        assert_eq!(snapshot["migrateNow"][0]["state"], "previously-checked");
+        // A real failure in the same folder still keeps the mark pending.
+        fs::write(source.join("b.txt"), b"source").unwrap();
+        fs::write(root.join(r"destination\Project\b.txt"), b"different").unwrap();
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:01Z", false);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "all", None).unwrap();
+        let status = wait(&queue);
+        assert_eq!(status["phase"], "partial", "{status}");
+        assert_eq!(status["failed"], 1, "{status}");
+        let snapshot = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(snapshot["migrateNow"][0]["state"], "pending", "{snapshot}");
     }
 
     #[test]
