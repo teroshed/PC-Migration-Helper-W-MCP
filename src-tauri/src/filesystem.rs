@@ -113,11 +113,10 @@ pub fn normalize(path: &str) -> Result<String, String> {
             "Relative segments, streams and ambiguous Windows paths are not supported.".into(),
         );
     }
-    Ok(if p.len() == 3 {
-        p
-    } else {
-        p.trim_end_matches('\\').into()
-    })
+    // Repeated separators name the same folder as one; keep a single spelling
+    // so a saved decision is found under the key the folder tree looks up.
+    let rest = p[3..].split('\\').filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    Ok(format!("{}{}", &p[..3], rest.join("\\")))
 }
 pub fn under(path: &str, root: &str) -> bool {
     let p = path.to_lowercase();
@@ -262,5 +261,23 @@ mod tests {
         assert!(normalize(r"E:\foo\..\bar").is_err());
         assert!(normalize(r"E:\foo:secret").is_err());
         assert!(normalize(r"\\server\share").is_err());
+    }
+    #[test]
+    fn doubled_separators_are_rejected_or_collapsed() {
+        for raw in [r"E:\Work\\Child", "E:/Work//Child"] {
+            if let Ok(path) = normalize(raw) {
+                assert_eq!(path, r"E:\Work\Child", "{raw} produced a distinct spelling");
+            }
+        }
+    }
+    #[test]
+    fn repeated_separators_collapse_at_the_end_and_at_the_drive_root() {
+        assert_eq!(normalize(r"E:\Work\Child\\").unwrap(), r"E:\Work\Child");
+        assert_eq!(normalize("E://Work///Child//").unwrap(), r"E:\Work\Child");
+        assert_eq!(normalize(r"E:\\").unwrap(), r"E:\");
+        assert_eq!(normalize("E://").unwrap(), r"E:\");
+        assert_eq!(normalize(r"E:\").unwrap(), r"E:\");
+        assert_eq!(normalize(r"E:\\Work").unwrap(), r"E:\Work");
+        assert!(normalize(r"E:\Work\\..\x").is_err());
     }
 }
