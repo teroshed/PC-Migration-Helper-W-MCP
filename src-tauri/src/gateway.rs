@@ -624,6 +624,7 @@ fn state_summary(state: &AppState) -> Result<Value, String> {
     let undo_target = doc["history"].as_array().and_then(|history| history.iter().rev().find(|event| {
         matches!(event["type"].as_str(), Some("classify" | "note" | "bulkClassify"))
             && event["undoneAt"].is_null()
+            && crate::undo_actor(event) == Some("agent")
     })).map(|event| json!({"kind":event["type"],"id":event["id"],"memberCount":event["memberCount"]}));
     Ok(
         json!({"api":api_capabilities(),"revision":doc["revision"],"schemaVersion":doc["schemaVersion"],"view":view,

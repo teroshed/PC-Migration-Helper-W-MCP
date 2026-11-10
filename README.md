@@ -77,7 +77,7 @@ Normal Close saves pending edits, stops work safely, and checkpoints local data 
 
 Use <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> to move between controls. On a folder row, <kbd>Enter</kbd> opens the folder and <kbd>→</kbd> previews it. In a preview, <kbd>←</kbd> closes that preview and returns to its parent. Use <kbd>↑</kbd> and <kbd>↓</kbd> to move through entries, or press <kbd>↓</kbd> from a column heading to find an entry that needs attention.
 
-<kbd>Space</kbd> and <kbd>Shift</kbd>+<kbd>F10</kbd> open a row’s decision menu. <kbd>Ctrl</kbd>+<kbd>Space</kbd> toggles the row’s selection. Use <kbd>Esc</kbd> to close a menu or dialog. From a row, <kbd>Esc</kbd> goes to search, and from the search toolbar it returns to the drive buttons. <kbd>Ctrl</kbd>+<kbd>Z</kbd> outside an editing field undoes the previous decision or note.
+<kbd>Space</kbd> and <kbd>Shift</kbd>+<kbd>F10</kbd> open a row’s decision menu. <kbd>Ctrl</kbd>+<kbd>Space</kbd> toggles the row’s selection. Use <kbd>Esc</kbd> to close a menu or dialog. From a row, <kbd>Esc</kbd> goes to search, and from the search toolbar it returns to the drive buttons. <kbd>Ctrl</kbd>+<kbd>Z</kbd> outside an editing field undoes your previous decision or note; changes made by an AI agent are left to the agent's own Undo. Undo is refused when the other side changed the same path afterwards.
 
 Selection is separate from keyboard focus and the details panel. It stays with the review drive across pages, filters and previews. **Review selection** shows the exact entries and hidden count before applying a grouped mark. Grouped Undo reviews and restores the entire eligible group together.
 

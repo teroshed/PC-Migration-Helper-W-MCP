@@ -591,6 +591,16 @@ impl MutationOrigin {
     }
 }
 
+/// Who made a history entry, for Undo: "owner" for the app window (entries without
+/// provenance predate provenance and are the owner's), "agent" for an MCP agent.
+fn undo_actor(event: &Value) -> Option<&'static str> {
+    match event["provenance"]["kind"].as_str() {
+        None | Some("manual-ui") => Some("owner"),
+        Some("agent-mcp") => Some("agent"),
+        Some(_) => None,
+    }
+}
+
 fn canonical_json(value: &Value) -> Value {
     match value {
         Value::Object(fields) => {
@@ -1023,16 +1033,23 @@ fn run_mutation_as(
                 doc["history"].as_array_mut().unwrap().push(event);
             }
             "undo" => {
-                let position = doc["history"]
-                    .as_array()
-                    .unwrap()
+                // Each actor undoes only its own newest edit: the app window the owner's,
+                // an agent an agent's.
+                let actor = if is_agent { "agent" } else { "owner" };
+                let undoable = |h: &Value| {
+                    matches!(h["type"].as_str(), Some("classify" | "note" | "bulkClassify"))
+                        && h["undoneAt"].is_null()
+                };
+                let history = doc["history"].as_array().unwrap();
+                let position = history
                     .iter()
-                    .rposition(|h| {
-                        matches!(h["type"].as_str(), Some("classify" | "note" | "bulkClassify"))
-                            && h["undoneAt"].is_null()
-                    })
-                    .ok_or("There is no classification or note change to undo")?;
-                let original = doc["history"][position].clone();
+                    .rposition(|h| undoable(h) && undo_actor(h) == Some(actor))
+                    .ok_or(if is_agent {
+                        "There is no classification or note change made by an agent to undo. The owner's changes are undone only from the app window."
+                    } else {
+                        "There is no classification or note change of yours to undo. Changes made by an AI agent are not undone from the app window."
+                    })?;
+                let original = history[position].clone();
                 if original["type"] == "bulkClassify" {
                     return Err("The latest edit is a grouped mark. Review the group before using grouped Undo.".into());
                 }
@@ -1040,6 +1057,18 @@ fn run_mutation_as(
                 let key = original["key"]
                     .as_str()
                     .ok_or("History entry cannot be undone")?;
+                let touches = |h: &Value| {
+                    h["key"] == key
+                        || h["members"].as_array().is_some_and(|members| members.iter().any(|m| m["key"] == key))
+                };
+                if history[position + 1..].iter().any(|h| undoable(h) && undo_actor(h) != Some(actor) && touches(h)) {
+                    let path = original["path"].as_str().unwrap_or(key);
+                    return Err(if is_agent {
+                        format!("Undo refused: {path} was changed by the owner in the app window after the agent's change. The newer change was kept; review that path first.")
+                    } else {
+                        format!("Undo refused: {path} was changed by an AI agent after your change. The newer change was kept; review that path first.")
+                    });
+                }
                 let before = doc["decisions"][key].clone();
                 if original["before"].is_null() {
                     doc["decisions"].as_object_mut().unwrap().remove(key);
@@ -2205,6 +2234,101 @@ mod tests {
         wait_recheck(&s);
         background::cancel_exit(&s, ticket).unwrap();
         assert_eq!(effective_status(&s, &work), "attention", "a requested exit stops the re-check");
+    }
+
+    #[test]
+    fn interface_undo_reverts_the_users_own_last_change() {
+        let s = fixture();
+        let work = format!("{}\\Work", s.volumes[0].root);
+        let child = format!("{}\\Work\\Child", s.volumes[0].root);
+        apply(&s, "manual-mark", json!({"type":"classify","path":work,"status":"migrate-now"}));
+        let revision = document(&s).unwrap()["revision"].as_u64().unwrap();
+        run_mutation_as(
+            &s,
+            revision,
+            "agent-mark".into(),
+            json!({"type":"classify","path":child,"status":"erase"}),
+            MutationOrigin::Agent { basis: "user_instruction".into(), reason: "Fixture instruction".into() },
+        )
+        .unwrap();
+        apply(&s, "manual-undo", json!({"type":"undo"}));
+        let doc = document(&s).unwrap();
+        let key = |p: &str| filesystem::identify(p, &s.volumes).unwrap().2;
+        assert!(doc["decisions"][key(&work)].is_null(), "Ctrl+Z should undo the user's own mark");
+        assert_eq!(doc["decisions"][key(&child)]["status"], "erase", "the agent's mark should be untouched");
+    }
+
+    fn as_agent(s: &AppState, id: &str, op: Value) -> Result<Value, String> {
+        let revision = document(s).unwrap()["revision"].as_u64().unwrap();
+        run_mutation_as(s, revision, id.into(), op, MutationOrigin::Agent {
+            basis: "user_instruction".into(), reason: "Fixture instruction".into() })
+    }
+    fn as_owner(s: &AppState, id: &str, op: Value) -> Result<Value, String> {
+        run_mutation(s, document(s).unwrap()["revision"].as_u64().unwrap(), id.into(), op)
+    }
+    fn saved_status(s: &AppState, path: &str) -> Value {
+        document(s).unwrap()["decisions"][filesystem::identify(path, &s.volumes).unwrap().2]["status"].clone()
+    }
+
+    #[test]
+    fn agent_undo_reverts_the_agents_own_change_and_not_a_newer_owner_change() {
+        let s = fixture();
+        let work = format!("{}\\Work", s.volumes[0].root);
+        let child = format!("{}\\Work\\Child", s.volumes[0].root);
+        as_agent(&s, "agent-mark", json!({"type":"classify","path":work,"status":"erase"})).unwrap();
+        apply(&s, "owner-mark", json!({"type":"classify","path":child,"status":"migrate-now"}));
+        as_agent(&s, "agent-undo", json!({"type":"undo"})).unwrap();
+        assert!(saved_status(&s, &work).is_null(), "the agent's own mark is undone");
+        assert_eq!(saved_status(&s, &child), "migrate-now", "the owner's newer mark stays");
+        let undo = document(&s).unwrap()["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(undo["undoes"], "agent-mark");
+        assert_eq!(undo["provenance"]["kind"], "agent-mcp");
+    }
+
+    #[test]
+    fn undo_is_refused_when_the_other_actor_changed_the_same_path_later() {
+        let s = fixture();
+        let work = format!("{}\\Work", s.volumes[0].root);
+        apply(&s, "owner-mark", json!({"type":"classify","path":work,"status":"migrate-now"}));
+        as_agent(&s, "agent-mark", json!({"type":"classify","path":work,"status":"erase"})).unwrap();
+        let before = document(&s).unwrap();
+        let refused = as_owner(&s, "owner-undo", json!({"type":"undo"})).unwrap_err();
+        assert_eq!(refused, format!("Undo refused: {work} was changed by an AI agent after your change. The newer change was kept; review that path first."));
+        assert_eq!(document(&s).unwrap(), before, "nothing was saved");
+
+        let s = fixture();
+        let work = format!("{}\\Work", s.volumes[0].root);
+        as_agent(&s, "agent-note",json!({"type":"note","path":work,"notes":"agent note"})).unwrap();
+        apply(&s, "owner-mark", json!({"type":"classify","path":work,"status":"last-moment"}));
+        let refused = as_agent(&s, "agent-undo", json!({"type":"undo"})).unwrap_err();
+        assert_eq!(refused, format!("Undo refused: {work} was changed by the owner in the app window after the agent's change. The newer change was kept; review that path first."));
+        assert_eq!(saved_status(&s, &work), "last-moment");
+        // Once the owner undoes that newer change, the agent's own undo may proceed.
+        apply(&s, "owner-undo", json!({"type":"undo"}));
+        as_agent(&s, "agent-undo-again", json!({"type":"undo"})).unwrap();
+        assert!(saved_status(&s, &work).is_null());
+    }
+
+    #[test]
+    fn entries_without_provenance_are_the_owners_and_an_empty_undo_says_so() {
+        let s = fixture();
+        let work = format!("{}\\Work", s.volumes[0].root);
+        assert_eq!(as_owner(&s, "owner-undo-nothing", json!({"type":"undo"})).unwrap_err(),
+            "There is no classification or note change of yours to undo. Changes made by an AI agent are not undone from the app window.");
+        apply(&s, "legacy-mark", json!({"type":"classify","path":work,"status":"redownload"}));
+        {
+            let mut store = s.store.lock().unwrap();
+            let history = store.as_mut().unwrap().doc["history"].as_array_mut().unwrap();
+            history.last_mut().unwrap().as_object_mut().unwrap().remove("provenance");
+        }
+        assert_eq!(as_agent(&s, "agent-undo-nothing", json!({"type":"undo"})).unwrap_err(),
+            "There is no classification or note change made by an agent to undo. The owner's changes are undone only from the app window.");
+        assert_eq!(saved_status(&s, &work), "redownload");
+        apply(&s, "owner-undo-legacy", json!({"type":"undo"}));
+        assert!(saved_status(&s, &work).is_null(), "an entry without provenance is the owner's to undo");
+        as_agent(&s, "agent-mark", json!({"type":"classify","path":work,"status":"erase"})).unwrap();
+        assert_eq!(as_owner(&s, "owner-undo-agent", json!({"type":"undo"})).unwrap_err(),
+            "There is no classification or note change of yours to undo. Changes made by an AI agent are not undone from the app window.");
     }
     /// Process-unique suffix for test folders: the counter keeps names distinct
     /// even when two tests read the same nanosecond.

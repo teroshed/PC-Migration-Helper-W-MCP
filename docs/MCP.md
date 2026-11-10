@@ -125,7 +125,10 @@ mark may apply to unmarked descendants; explicit child exceptions are kept.
 Confirm the folder and Auto-copy effects after review. Each manual confirmation
 remains a separate assertion for its selected path.
 
-`get_review_state.latestUndo` identifies the newest eligible edit. For a
+`get_review_state.latestUndo` identifies the newest eligible edit made by an
+agent. An agent's ordinary Undo reverts only an agent's edit; the owner's
+edits are undone from the app window. Undo is refused, naming the path, when
+the other side changed that path afterwards. For a
 group, `read_review_group` lists the exact entries, previous and saved marks,
 and per-member text record IDs. Bind the returned revision on subsequent pages.
 `undo_review_group` restores the group only if every target and its saved
