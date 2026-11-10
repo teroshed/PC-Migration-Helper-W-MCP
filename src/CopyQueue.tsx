@@ -4,7 +4,7 @@ import { Copy, ListOrdered, Pause, TriangleAlert, X } from 'lucide-react';
 import { record } from './model';
 import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
-import { cappedListNote, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, plural } from './ui-rules';
+import { cappedListNote, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, plural, zoneLabelsLine } from './ui-rules';
 
 type CopyMode = 'ordered' | 'all' | 'last-moment';
 
@@ -22,6 +22,7 @@ interface QueueStatus {
   failed: number;
   problem: string;
   skippedByPolicy: number;
+  zoneLabelsLeftBehind: number;
   issueLog: string;
   issueLogProblem: string;
   issues: { path: string; problem: string; kind?: string }[];
@@ -142,6 +143,7 @@ function snapshot(value: unknown): QueueSnapshot {
       failed: count(status.failed),
       problem: string(status.problem),
       skippedByPolicy: count(status.skippedByPolicy),
+      zoneLabelsLeftBehind: count(status.zoneLabelsLeftBehind),
       issueLog: string(status.issueLog),
       issueLogProblem: string(status.issueLogProblem),
       issues: Array.isArray(status.issues) ? status.issues.slice(0, 50).map(record).map(item => ({
@@ -389,6 +391,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
   const issueTotal = status ? copyIssueTotal(status.failed, status.skippedByPolicy) : 0;
   const issuesNote = status ? cappedListNote(status.issues.length, issueTotal, 'issues', status.issueLog) : null;
   const finishedNote = status ? copyFinishedNote(status.phase, status.skippedByPolicy, status.failed) : null;
+  const zoneNote = status ? zoneLabelsLine(status.zoneLabelsLeftBehind) : null;
   const lastMomentNote = queue ? cappedListNote(queue.lastMoment.length, queue.lastMomentCount, 'Last Moment entries') : null;
   const copyProblem = issue || status?.problem || firstIssue?.problem;
   return <section className="copy-queue" aria-label="Migration copy queue" onKeyDown={event => {
@@ -428,6 +431,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
     {phase === 'paused' && !copyProblem && <p className="copy-queue-status" role="status">Copy paused. You can start another pass or close the window.</p>}
     {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : copyCountsLine(status ?? { copied: 0, skipped: 0, failed: 0 })}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
     {finishedNote && <p className="copy-queue-status" role="status">{finishedNote}</p>}
+    {zoneNote && (status?.phase === 'complete' || status?.phase === 'partial') && <p className="copy-queue-status" role="status">{zoneNote}</p>}
     {status?.issueLogProblem && <p className="copy-queue-status" role="status">{status.issueLogProblem}</p>}
     {status?.issueLog && issueTotal > 0 && !copying && <p className="copy-queue-status">Log: <span className="copy-queue-log-path">{status.issueLog}</span></p>}
     {details && <div className="copy-queue-popover">
@@ -436,6 +440,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
         <p>{queue?.destination.problem || 'Copies retain the path below the source drive. Existing files with different contents are left in place.'}</p>
         <p>A copy run uses the marks saved when it starts. Auto-copy starts off each time the window opens, and Pause turns it off.</p>
         {status && phase !== 'idle' && <p>{copyCountsLine(status)}</p>}
+        {status && phase !== 'idle' && zoneNote && <p>{zoneNote}</p>}
       </div>
       <div className="copy-queue-list-frame">
         <div ref={listRef} className="copy-queue-list" tabIndex={0} aria-label="Marked copy entries">

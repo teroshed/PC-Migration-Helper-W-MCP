@@ -50,6 +50,13 @@ export function copyCountsLine(counts: CopyCounts): string {
   const policy = counts.skippedByPolicy ?? 0;
   return `${counts.copied} copied · ${counts.skipped} already present${policy > 0 ? ` · ${policy} skipped by policy` : ''} · ${counts.failed} failed`;
 }
+// Files copied without their Windows "downloaded from the internet" label. Not an issue and not a skip.
+export function zoneLabelsLine(count: number): string | null {
+  if (!(count > 0)) return null;
+  return count === 1
+    ? "1 downloaded file was copied without its Windows 'from the internet' label."
+    : `${count.toLocaleString('en-US')} downloaded files were copied without their Windows 'from the internet' label.`;
+}
 // Entries listed under "issues" are failures plus policy skips.
 export function copyIssueTotal(failed: number, skippedByPolicy = 0): number {
   return failed + skippedByPolicy;

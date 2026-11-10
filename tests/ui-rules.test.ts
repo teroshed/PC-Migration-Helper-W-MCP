@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -149,6 +149,12 @@ test('copy counts line reports failures and policy skips apart', () => {
   assert.equal(copyCountsLine({ copied: 3, skipped: 2, failed: 1, skippedByPolicy: 0 }), '3 copied · 2 already present · 1 failed');
   assert.equal(copyCountsLine({ copied: 3, skipped: 2, failed: 4, skippedByPolicy: 1 }), '3 copied · 2 already present · 1 skipped by policy · 4 failed');
   assert.equal(copyCountsLine({ copied: 0, skipped: 0, failed: 0, skippedByPolicy: 9 }), '0 copied · 0 already present · 9 skipped by policy · 0 failed');
+});
+
+test('zone label line: none for 0, singular for 1, grouped count for many', () => {
+  assert.equal(zoneLabelsLine(0), null);
+  assert.equal(zoneLabelsLine(1), "1 downloaded file was copied without its Windows 'from the internet' label.");
+  assert.equal(zoneLabelsLine(1204), "1,204 downloaded files were copied without their Windows 'from the internet' label.");
 });
 
 test('copy issue kind: explicit kind wins, else the three exact skip messages', () => {
