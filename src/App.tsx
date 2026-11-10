@@ -56,6 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
+import { noteEditState } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
 const FOLLOW_PREFERENCE = 'migration-master.follow-ai';
@@ -1510,6 +1511,7 @@ export default function App() {
   const activeProvenance = typeof activeDecision?.provenance === 'object' && activeDecision.provenance !== null && !Array.isArray(activeDecision.provenance) ? record(activeDecision.provenance) : null;
   const agentDecision = activeProvenance?.kind === 'agent-mcp' || activeProvenance?.kind === 'mcp-agent';
   const noteText = selectedPath ? notes[selectedPath] ?? activeDecision?.notes ?? '' : '';
+  const noteState = noteEditState({ readOnly, selectedPath, detailsPath: details?.path, detailsLoading, hasDraft: selectedPath !== null && notes[selectedPath] !== undefined });
   const up = parentPath(view.path);
   const driveHome = rootForSelection(view.path, boot.volumes)?.root;
   const canUp = up !== null && driveHome !== undefined && reviewPathKey(view.path) !== reviewPathKey(driveHome);
@@ -1826,7 +1828,7 @@ export default function App() {
             {selectedMark ? <MarkSaveBadge key={selectedMark.phase} feedback={selectedMark}/> : <small>Change decision</small>}</span><ChevronRight size={17}/>
         </button>
         <button className={`context-summary ${details?.exists === false || effective.stale || incompleteRollup ? 'warning' : ''}`} onClick={() => setShowContext(true)} title={contextSummary}><Info size={14}/><span>{contextSummary}</span><ChevronRight size={13}/></button>
-        <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={readOnly || !selectedPath || detailsLoading} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/></div>
+        <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={!noteState.editable} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/>{noteState.reason && <small className="unavailable-record">{noteState.reason}</small>}</div>
         <div className="detail-actions"><button onClick={() => setShowContext(true)} title={pathSuggestions.length ? `${pathSuggestions.length} assistant proposals; separate from your decisions` : 'Review context and child exceptions'}><ListFilter size={14}/><span>Context{effective.mixed ? ` · ${effective.mixed}` : pathSuggestions.length ? ` · ${pathSuggestions.length} proposals` : ''}</span></button><button onClick={() => setShowHistory(true)}><History size={14}/><span>History</span></button></div>
         <p className="compact-safety">{effective.status === 'manual-pending'
           ? 'Manual copy is still pending. Confirm it after you finish copying.'
