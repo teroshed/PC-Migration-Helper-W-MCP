@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, POLICY_SKIP_MESSAGES, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -142,4 +142,36 @@ test('describeOperation says in plain words what a queued edit does', () => {
   assert.equal(describeOperation({ type: 'undo' }, label).kind, 'undo');
   assert.deepEqual(describeOperation({ type: 'assist', action: 'defer', path: 'E:\a', questionId: 'q' }, label), { kind: 'other', summary: 'Other change (assist)', paths: ['E:\a'], detail: null });
   assert.deepEqual(describeOperation({ type: 'inventoryPriority', deferMarked: true }, label).paths, []);
+});
+
+test('copy counts line reports failures and policy skips apart', () => {
+  assert.equal(copyCountsLine({ copied: 3, skipped: 2, failed: 0 }), '3 copied · 2 already present · 0 failed');
+  assert.equal(copyCountsLine({ copied: 3, skipped: 2, failed: 1, skippedByPolicy: 0 }), '3 copied · 2 already present · 1 failed');
+  assert.equal(copyCountsLine({ copied: 3, skipped: 2, failed: 4, skippedByPolicy: 1 }), '3 copied · 2 already present · 1 skipped by policy · 4 failed');
+  assert.equal(copyCountsLine({ copied: 0, skipped: 0, failed: 0, skippedByPolicy: 9 }), '0 copied · 0 already present · 9 skipped by policy · 0 failed');
+});
+
+test('copy issue kind: explicit kind wins, else the three exact skip messages', () => {
+  for (const message of POLICY_SKIP_MESSAGES) assert.equal(copyIssueKind({ problem: message }), 'skipped');
+  assert.equal(POLICY_SKIP_MESSAGES.length, 3);
+  assert.equal(copyIssueKind({ problem: 'Access is denied.' }), 'failed');
+  assert.equal(copyIssueKind({ problem: 'Access is denied.', kind: 'skipped' }), 'skipped');
+  assert.equal(copyIssueKind({ problem: POLICY_SKIP_MESSAGES[0], kind: 'failed' }), 'failed');
+  assert.equal(copyIssueKind({ problem: POLICY_SKIP_MESSAGES[0], kind: 'other' }), 'skipped');
+  assert.equal(copyIssueKind({ problem: '', kind: null }), 'failed');
+});
+
+test('copy issue total and capped note count failures plus policy skips', () => {
+  assert.equal(copyIssueTotal(2, 3), 5);
+  assert.equal(copyIssueTotal(2), 2);
+  assert.equal(cappedListNote(24, copyIssueTotal(0, 30), 'issues', 'E:\\log.jsonl'), 'Showing the first 24 of 30 issues. Full list: E:\\log.jsonl');
+  assert.equal(cappedListNote(24, copyIssueTotal(0, 24), 'issues'), null);
+});
+
+test('finished note says plainly that entries were skipped on purpose', () => {
+  assert.equal(copyFinishedNote('complete', 0, 0), null);
+  assert.equal(copyFinishedNote('copying', 5, 0), null);
+  assert.equal(copyFinishedNote('complete', 1, 0), 'Finished. 1 entry was skipped on purpose (links, cloud-only files, app files) and is listed in the log.');
+  assert.equal(copyFinishedNote('complete', 2, 0), 'Finished. 2 entries were skipped on purpose (links, cloud-only files, app files) and are listed in the log.');
+  assert.match(copyFinishedNote('partial', 2, 1) ?? '', /^Finished with failures\. 2 entries were/);
 });

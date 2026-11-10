@@ -133,3 +133,5 @@
   .copy-queue { padding: 4px 6px; margin-bottom: 5px; }
   .copy-queue-toolbar, .copy-queue-actions { gap: 4px 6px; }
 }
+.copy-queue-status .copy-queue-log-path { user-select: text; white-space: normal; overflow-wrap: anywhere; }
+.copy-issue-kind { font-weight: 600; }

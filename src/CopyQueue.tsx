@@ -4,7 +4,7 @@ import { Copy, ListOrdered, Pause, TriangleAlert, X } from 'lucide-react';
 import { record } from './model';
 import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
-import { cappedListNote, plural } from './ui-rules';
+import { cappedListNote, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, plural } from './ui-rules';
 
 type CopyMode = 'ordered' | 'all' | 'last-moment';
 
@@ -21,8 +21,10 @@ interface QueueStatus {
   skipped: number;
   failed: number;
   problem: string;
+  skippedByPolicy: number;
   issueLog: string;
-  issues: { path: string; problem: string }[];
+  issueLogProblem: string;
+  issues: { path: string; problem: string; kind?: string }[];
 }
 
 interface QueueSnapshot {
@@ -139,10 +141,13 @@ function snapshot(value: unknown): QueueSnapshot {
       skipped: count(status.skipped),
       failed: count(status.failed),
       problem: string(status.problem),
+      skippedByPolicy: count(status.skippedByPolicy),
       issueLog: string(status.issueLog),
+      issueLogProblem: string(status.issueLogProblem),
       issues: Array.isArray(status.issues) ? status.issues.slice(0, 50).map(record).map(item => ({
         path: string(item.path),
         problem: string(item.message),
+        kind: string(item.kind) || undefined,
       })) : [],
     },
   };
@@ -380,8 +385,10 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
   const status = queue?.status;
   const marked = queue?.migrateNowCount ?? 0;
   const authority = queue?.copyAuthority;
-  const firstIssue = status?.issues.find(item => item.problem);
-  const issuesNote = status ? cappedListNote(status.issues.length, status.failed, 'issues', status.issueLog) : null;
+  const firstIssue = status?.issues.find(item => item.problem && copyIssueKind(item) === 'failed');
+  const issueTotal = status ? copyIssueTotal(status.failed, status.skippedByPolicy) : 0;
+  const issuesNote = status ? cappedListNote(status.issues.length, issueTotal, 'issues', status.issueLog) : null;
+  const finishedNote = status ? copyFinishedNote(status.phase, status.skippedByPolicy, status.failed) : null;
   const lastMomentNote = queue ? cappedListNote(queue.lastMoment.length, queue.lastMomentCount, 'Last Moment entries') : null;
   const copyProblem = issue || status?.problem || firstIssue?.problem;
   return <section className="copy-queue" aria-label="Migration copy queue" onKeyDown={event => {
@@ -419,13 +426,16 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
         onClick={() => setSeparateSource(firstIssue.path)}>Review separate copy</button>}
     </div>}
     {phase === 'paused' && !copyProblem && <p className="copy-queue-status" role="status">Copy paused. You can start another pass or close the window.</p>}
-    {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : `${status?.copied ?? 0} copied · ${status?.skipped ?? 0} already present · ${status?.failed ?? 0} ${plural(status?.failed ?? 0, 'issue', 'issues')}`}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
+    {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : copyCountsLine(status ?? { copied: 0, skipped: 0, failed: 0 })}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
+    {finishedNote && <p className="copy-queue-status" role="status">{finishedNote}</p>}
+    {status?.issueLogProblem && <p className="copy-queue-status" role="status">{status.issueLogProblem}</p>}
+    {status?.issueLog && issueTotal > 0 && !copying && <p className="copy-queue-status">Log: <span className="copy-queue-log-path">{status.issueLog}</span></p>}
     {details && <div className="copy-queue-popover">
       <div className="copy-queue-destination">
         <strong>{queue?.destination.available ? `Destination ${queue.destination.root}` : 'Destination unavailable'}</strong>
         <p>{queue?.destination.problem || 'Copies retain the path below the source drive. Existing files with different contents are left in place.'}</p>
         <p>A copy run uses the marks saved when it starts. Auto-copy starts off each time the window opens, and Pause turns it off.</p>
-        {status && phase !== 'idle' && <p>{status.copied} copied · {status.skipped} already present · {status.failed} {plural(status.failed, 'issue', 'issues')}</p>}
+        {status && phase !== 'idle' && <p>{copyCountsLine(status)}</p>}
       </div>
       <div className="copy-queue-list-frame">
         <div ref={listRef} className="copy-queue-list" tabIndex={0} aria-label="Marked copy entries">
@@ -437,8 +447,8 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
           {queue?.lastMoment.map(item => <div className="copy-queue-item" key={item.path}><span title={item.path}>{item.path}</span><button type="button" disabled={!ready} onClick={() => void control('start', 'last-moment', item.path).catch(() => {})}>Copy last moment</button></div>)}
           {!queue?.lastMomentCount && <p>No last-moment entries.</p>}
           {lastMomentNote && <p>{lastMomentNote}</p>}
-          {Boolean(status?.issues.length) && <><h3>Copy issues</h3>{status?.issues.map((item, index) =>
-            <div className="copy-issue" key={`${item.path}:${index}`}><p>{item.path} · {item.problem}</p>
+          {Boolean(status?.issues.length) && <><h3>Copy issues ({issueTotal.toLocaleString()})</h3>{status?.issues.map((item, index) =>
+            <div className="copy-issue" key={`${item.path}:${index}`}><p><span className="copy-issue-kind">{copyIssueKind(item) === 'skipped' ? 'Skipped' : 'Failed'}</span> {item.path} · {item.problem}</p>
               {isDifferentFile(item.problem) && <button type="button" aria-haspopup="dialog" disabled={!ready}
                 onClick={() => setSeparateSource(item.path)}>Review separate copy</button>}</div>
           )}{issuesNote && <p>{issuesNote}</p>}</>}

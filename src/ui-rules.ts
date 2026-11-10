@@ -34,6 +34,35 @@ export function cappedListNote(shown: number, total: number, noun: string, fullL
   return fullListPath ? `${note} Full list: ${fullListPath}` : note;
 }
 
+// Copy panel: failures and deliberate policy skips are reported apart, so a pass that skipped
+// links, cloud-only files or app files never reads as "everything copied".
+export interface CopyCounts { copied: number; skipped: number; failed: number; skippedByPolicy?: number }
+export function copyCountsLine(counts: CopyCounts): string {
+  const policy = counts.skippedByPolicy ?? 0;
+  return `${counts.copied} copied · ${counts.skipped} already present${policy > 0 ? ` · ${policy} skipped by policy` : ''} · ${counts.failed} failed`;
+}
+// Entries listed under "issues" are failures plus policy skips.
+export function copyIssueTotal(failed: number, skippedByPolicy = 0): number {
+  return failed + skippedByPolicy;
+}
+// The backend's in-memory issue entries carry no kind; these are its three exact skip messages
+// (LINK_SKIP, APP_SKIP_PLAN, APP_SKIP_COPY in copy_queue.rs). An explicit kind on an entry wins.
+export const POLICY_SKIP_MESSAGES = [
+  'Links, reparse paths and offline data are outside the copy scope',
+  'App artifacts are outside the copy scope',
+  'This entry is excluded from migration copying.',
+];
+export function copyIssueKind(entry: { kind?: string | null; problem: string }): 'skipped' | 'failed' {
+  if (entry.kind === 'skipped' || entry.kind === 'failed') return entry.kind;
+  return POLICY_SKIP_MESSAGES.includes(entry.problem) ? 'skipped' : 'failed';
+}
+// Plain statement shown once a pass has finished with policy skips; null when nothing was skipped.
+export function copyFinishedNote(phase: string, skippedByPolicy: number, failed: number): string | null {
+  if ((phase !== 'complete' && phase !== 'partial') || !(skippedByPolicy > 0)) return null;
+  const lead = phase === 'partial' || failed > 0 ? 'Finished with failures.' : 'Finished.';
+  return `${lead} ${skippedByPolicy.toLocaleString()} ${plural(skippedByPolicy, 'entry was', 'entries were')} skipped on purpose (links, cloud-only files, app files) and ${plural(skippedByPolicy, 'is', 'are')} listed in the log.`;
+}
+
 // Known-folder search returns at most this many results (see the Search known folders button).
 export const KNOWN_SEARCH_LIMIT = 500;
 export function knownResultsFooter(count: number | null): string {
