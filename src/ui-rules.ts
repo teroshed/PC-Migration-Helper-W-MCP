@@ -25,3 +25,18 @@ export const SUCCESS_TOAST_MS = 6000;
 export function toastDismissDelay(kind: MessageKind, held: boolean): number | null {
   return kind === 'success' && !held ? SUCCESS_TOAST_MS : null;
 }
+
+// Lists that render only the first part of a larger set must say so.
+export function cappedListNote(shown: number, total: number, noun: string, fullListPath = ''): string | null {
+  if (shown <= 0 || !(total > shown)) return null;
+  const note = `Showing the first ${shown.toLocaleString()} of ${total.toLocaleString()} ${noun}.`;
+  return fullListPath ? `${note} Full list: ${fullListPath}` : note;
+}
+
+// Known-folder search returns at most this many results (see the Search known folders button).
+export const KNOWN_SEARCH_LIMIT = 500;
+export function knownResultsFooter(count: number | null): string {
+  if (count === null) return 'Searching…';
+  if (count >= KNOWN_SEARCH_LIMIT) return `First ${KNOWN_SEARCH_LIMIT.toLocaleString()} results`;
+  return `${count.toLocaleString()} ${count === 1 ? 'result' : 'results'}`;
+}

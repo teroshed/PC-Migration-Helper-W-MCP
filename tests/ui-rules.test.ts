@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SUCCESS_TOAST_MS, isUndoShortcut, noteEditState, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, isUndoShortcut, knownResultsFooter, noteEditState, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -42,4 +42,22 @@ test('success toasts dismiss after 6 seconds unless held; notices never dismiss 
   assert.equal(toastDismissDelay('success', true), null);
   assert.equal(toastDismissDelay('notice', false), null);
   assert.equal(toastDismissDelay('notice', true), null);
+});
+
+test('capped lists say they are capped and name the full list when one exists', () => {
+  assert.equal(cappedListNote(24, 24, 'issues'), null);
+  assert.equal(cappedListNote(0, 5, 'issues'), null);
+  assert.equal(cappedListNote(24, 31, 'issues'), 'Showing the first 24 of 31 issues.');
+  assert.equal(cappedListNote(24, 31, 'issues', 'E:\logs\issues.log'), 'Showing the first 24 of 31 issues. Full list: E:\logs\issues.log');
+  assert.equal(cappedListNote(24, 1234, 'issues'), `Showing the first 24 of ${(1234).toLocaleString()} issues.`);
+  assert.equal(cappedListNote(24, 31, 'issues', ''), 'Showing the first 24 of 31 issues.');
+});
+
+test('known-folder search footer shows the result count and the 500 cap', () => {
+  assert.equal(KNOWN_SEARCH_LIMIT, 500);
+  assert.equal(knownResultsFooter(null), 'Searching…');
+  assert.equal(knownResultsFooter(0), '0 results');
+  assert.equal(knownResultsFooter(1), '1 result');
+  assert.equal(knownResultsFooter(499), '499 results');
+  assert.equal(knownResultsFooter(500), 'First 500 results');
 });

@@ -15,6 +15,7 @@ import { ResizeGrip } from './ReviewLayout';
 import { allocatedLabel, auditDescription, AuditProgress } from './Audit';
 import { isRestoredScroll, restoreReviewScroll, reviewActivityLabel, reviewPathKey, showReviewRow } from './ReviewActivity';
 import type { ActivityRow, ReviewActivitySnapshot } from './ReviewActivity';
+import { knownResultsFooter } from './ui-rules';
 
 const AUTO_COLUMN_MAX = 520;
 let nameMeasure: CanvasRenderingContext2D | null | undefined;
@@ -251,7 +252,7 @@ export function DirectoryColumn(props: DirectoryColumnProps) {
       {!props.knownSearch && listing && !listing.entries.length && <div className="empty-state"><FolderOpen size={25}/><h3>No matching entries</h3><p>This folder may be empty, or the current search and filter hide its entries.</p></div>}
       {props.error && !props.loading && <div className="column-error"><TriangleAlert size={23}/><h3>Folder could not be read</h3><p>{props.error}</p><p>The gap is retained. Other columns remain usable.</p><button onClick={props.onRefresh}>Try reading again</button></div>}
     </div><OverflowIndicators targetRef={listRef} axis="vertical" refreshKey={pinned ?? listing}/></div>
-    <div className="column-footer"><span>{props.loading ? 'Reading…' : `${(listing?.total ?? 0).toLocaleString()} items`}</span>{!props.knownSearch && <div className="pagination"><button aria-label={`Previous page in ${props.path}`} disabled={!props.page || props.loading} onClick={() => props.onPage(Math.max(0, props.page - 1))}><ChevronLeft size={15}/></button><span>{props.page + 1} / {pages}</span><button aria-label={`Next page in ${props.path}`} disabled={props.page + 1 >= pages || props.loading} onClick={() => props.onPage(props.page + 1)}><ChevronRight size={15}/></button></div>}</div>
+    <div className="column-footer"><span>{props.loading ? 'Reading…' : props.knownSearch ? knownResultsFooter(props.knownResults?.length ?? null) : `${(listing?.total ?? 0).toLocaleString()} items`}</span>{!props.knownSearch && <div className="pagination"><button aria-label={`Previous page in ${props.path}`} disabled={!props.page || props.loading} onClick={() => props.onPage(Math.max(0, props.page - 1))}><ChevronLeft size={15}/></button><span>{props.page + 1} / {pages}</span><button aria-label={`Next page in ${props.path}`} disabled={props.page + 1 >= pages || props.loading} onClick={() => props.onPage(props.page + 1)}><ChevronRight size={15}/></button></div>}</div>
     {props.fillDepth !== props.depth && <ResizeGrip label={`Resize folder column ${props.depth + 1}`}
       controls={columnId} min={MIN_COLUMN} max={MAX_COLUMN} size={() => columnRef.current?.getBoundingClientRect().width ?? width}
       target={() => columnRef.current} variable="--drag-column-width" edgeLabel="Release to fill the folder pane"

@@ -4,6 +4,7 @@ import { Copy, ListOrdered, Pause, TriangleAlert, X } from 'lucide-react';
 import { record } from './model';
 import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
+import { cappedListNote } from './ui-rules';
 
 type CopyMode = 'ordered' | 'all' | 'last-moment';
 
@@ -20,6 +21,7 @@ interface QueueStatus {
   skipped: number;
   failed: number;
   problem: string;
+  issueLog: string;
   issues: { path: string; problem: string }[];
 }
 
@@ -137,6 +139,7 @@ function snapshot(value: unknown): QueueSnapshot {
       skipped: count(status.skipped),
       failed: count(status.failed),
       problem: string(status.problem),
+      issueLog: string(status.issueLog),
       issues: Array.isArray(status.issues) ? status.issues.slice(0, 50).map(record).map(item => ({
         path: string(item.path),
         problem: string(item.message),
@@ -378,6 +381,8 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
   const marked = queue?.migrateNowCount ?? 0;
   const authority = queue?.copyAuthority;
   const firstIssue = status?.issues.find(item => item.problem);
+  const issuesNote = status ? cappedListNote(status.issues.length, status.failed, 'issues', status.issueLog) : null;
+  const lastMomentNote = queue ? cappedListNote(queue.lastMoment.length, queue.lastMomentCount, 'Last Moment entries') : null;
   const copyProblem = issue || status?.problem || firstIssue?.problem;
   return <section className="copy-queue" aria-label="Migration copy queue" onKeyDown={event => {
     if (details && !separateSource && !authorityReview && event.key === 'Escape') {
@@ -431,11 +436,12 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
           <h3>Migrate Last Moment</h3>
           {queue?.lastMoment.map(item => <div className="copy-queue-item" key={item.path}><span title={item.path}>{item.path}</span><button type="button" disabled={!ready} onClick={() => void control('start', 'last-moment', item.path).catch(() => {})}>Copy last moment</button></div>)}
           {!queue?.lastMomentCount && <p>No last-moment entries.</p>}
+          {lastMomentNote && <p>{lastMomentNote}</p>}
           {Boolean(status?.issues.length) && <><h3>Copy issues</h3>{status?.issues.map((item, index) =>
             <div className="copy-issue" key={`${item.path}:${index}`}><p>{item.path} · {item.problem}</p>
               {isDifferentFile(item.problem) && <button type="button" aria-haspopup="dialog" disabled={!ready}
                 onClick={() => setSeparateSource(item.path)}>Review separate copy</button>}</div>
-          )}</>}
+          )}{issuesNote && <p>{issuesNote}</p>}</>}
         </div>
         <OverflowIndicators targetRef={listRef} axis="vertical" refreshKey={queue}/>
       </div>
