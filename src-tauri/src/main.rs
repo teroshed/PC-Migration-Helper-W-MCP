@@ -11,6 +11,7 @@ mod copy_queue;
 mod filesystem;
 mod gateway;
 mod index;
+mod journal_export;
 mod manual_backup;
 mod mirror;
 mod mirror_service;
@@ -1661,6 +1662,7 @@ fn main() {
             mirror_service::prepare_mirror_confirmation,
             copy_queue_snapshot,
             control_copy_queue,
+            journal_export::export_journal,
             copy_control::preview_copy_conflict,
             copy_control::reconcile_copy_history,
             copy_control::read_copy_effect_history,
@@ -2056,7 +2058,7 @@ mod tests {
             copy_inspection_only: false,
         }
     }
-    fn apply(s: &AppState, id: &str, op: Value) -> Value {
+    pub(crate) fn apply(s: &AppState, id: &str, op: Value) -> Value {
         run_mutation(
             s,
             document(s).unwrap()["revision"].as_u64().unwrap(),

@@ -1280,7 +1280,7 @@ pub(crate) fn verify_source_volume(volume: &Volume, guards: &[File]) -> Result<(
     Ok(())
 }
 
-fn validate_destination(dest: &Volume, sources: &[Volume], fixture: bool) -> Result<(), String> {
+pub(crate) fn validate_destination(dest: &Volume, sources: &[Volume], fixture: bool) -> Result<(), String> {
     if !dest.available {
         return Err(dest
             .problem
