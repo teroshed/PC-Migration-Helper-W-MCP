@@ -87,3 +87,8 @@ export function ezPrimaryButton(state: EzPrimaryState): { label: string; disable
 export function ezHandledLabel(handled: number): string {
   return handled > 0 ? handled.toLocaleString() + ' handled' : 'One question at a time';
 }
+
+// Visible text of the AI Assistance approve button; also used as its aria-label/title.
+export function approveButtonText(statusLabel: string, adaptive: boolean): string {
+  return adaptive ? `Approve keep: ${statusLabel}` : `Approve: ${statusLabel}`;
+}

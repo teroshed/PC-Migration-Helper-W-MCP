@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, SUCCESS_TOAST_MS, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -115,4 +115,9 @@ test('EZ handled label keeps counting past the history cap', () => {
   assert.equal(ezHandledLabel(0), 'One question at a time');
   assert.equal(ezHandledLabel(128), '128 handled');
   assert.equal(ezHandledLabel(300), '300 handled');
+});
+
+test('approve button names the decision it approves', () => {
+  assert.equal(approveButtonText('To Redownload', false), 'Approve: To Redownload');
+  assert.equal(approveButtonText('Migrate now', true), 'Approve keep: Migrate now');
 });

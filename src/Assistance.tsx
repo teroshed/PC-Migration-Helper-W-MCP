@@ -10,6 +10,7 @@ import { inventoryElapsed, inventoryProgressLabel, parseInventoryProgress } from
 import type { InventoryProgress } from './assistance-progress';
 import { OverflowIndicators } from './OverflowIndicators';
 import { reviewPathKey } from './ReviewActivity';
+import { approveButtonText } from './ui-rules';
 import { ResizeGrip } from './ReviewLayout';
 import './assistance.css';
 
@@ -329,8 +330,8 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     : reviewStage(interview);
   const showDetails = detailsOpen || choosing || Boolean(problem || actionProblem);
   const approveLabel = question?.manualConfirmation ? 'Compare manual backup' : question?.adaptive
-    ? `Approve keep · ${LABELS[question.status]}`
-    : question ? `Approve ${decisionChoiceLabel(question.status)}` : 'Approve';
+    ? approveButtonText(LABELS[question.status], true)
+    : question ? approveButtonText(decisionChoiceLabel(question.status), false) : 'Approve';
   const scopeActions = <div className="assistance-actions assistance-scope-actions">
     {inventoryReview && <button className="primary" disabled={locked}
       title={`Review ready folders in ${inventoryReview.scope} while inventory continues`} onClick={inventoryReview.start}>
@@ -491,7 +492,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
           onClick={() => edit({ type: 'assist', action: 'defer', path: question.path, questionId: question.id })}>Skip for now</button>
         <button className="primary" aria-label={approveLabel} title={approveLabel} disabled={locked || Boolean(problem)}
           onClick={() => { if (question.manualConfirmation) compareManualBackup(question); else answer(question.status); }}>
-          <Check size={16} aria-hidden="true"/>{question.manualConfirmation ? 'Compare backup' : 'Approve'}
+          <Check size={16} aria-hidden="true"/>{question.manualConfirmation ? 'Compare backup' : approveLabel}
         </button>
       </div>}
     </div>, footerHost)}
