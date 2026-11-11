@@ -1997,7 +1997,7 @@ export default function App() {
     </aside>
     </ReviewSidebar>
     {rowMenu && <RowClassificationMenu key={rowMenu.id} target={rowMenu} disabledReason={rowMenuDisabled} savedMark={menuMark?.phase === 'saved' ? menuMark.status : undefined} onDismiss={dismissRowMenu}
-      onCenterFolder={rowMenu.entry.kind === 'folder' && !rowMenu.entry.problem ? () => centerFolder(rowMenu.entry.path) : undefined}
+      onCenterFolder={rowMenu.entry.kind === 'folder' && !rowMenu.entry.problem && entryActionState(rowMenu.entry).canPreview ? () => centerFolder(rowMenu.entry.path) : undefined}
       onChoose={status => {
         const target = rowMenu;
         setSelectedEntryInfo(target.entry);

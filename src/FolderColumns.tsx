@@ -10,7 +10,7 @@ import { isStaleRead } from './read-cache';
 import { DECISION_CHOICES, DESCRIPTIONS, ICONS, MarkSaveBadge, decisionChoiceLabel, isDecisionChoiceSelected, reviewStatusLabel, StatusBadge } from './classifications';
 import type { MarkSaveFeedback } from './classifications';
 import { focusAdjacentRow } from './ReviewKeyboard';
-import { entryActionState } from './ui-rules';
+import { entryActionState, entryRowActionName, unsupportedMarkerLabel } from './ui-rules';
 import { OverflowIndicators } from './OverflowIndicators';
 import { ResizeGrip } from './ReviewLayout';
 import { allocatedLabel, auditDescription, AuditProgress } from './Audit';
@@ -374,12 +374,12 @@ function EntryRow({ entry, selected, groupSelected, canGroupSelect, menuOpen, pi
       title={canGroupSelect ? 'Toggle group selection (Ctrl+Space)' : actions.reason ?? 'This entry cannot be added to a group'}
       onClick={onGroupToggle}>{groupSelected ? <SquareCheck size={15} aria-hidden="true"/> : <Square size={15} aria-hidden="true"/>}</button>
     <button className="entry-select" data-entry-path={entry.path} aria-current={selected ? 'true' : undefined}
-      aria-expanded={entry.kind === 'folder' ? previewing : undefined}
-      aria-label={`${entry.kind === 'folder' ? 'Preview folder' : 'Review file'} ${entry.name}, ${reviewStatusLabel(entry.effective)}${suggestion ? `, ${suggestionLabel}: ${suggestion.label}` : ''}${reviewLabel ? `, ${reviewLabel}` : ''}${actions.reason ? `, Unsupported name: ${actions.reason}` : ''}`}
+      aria-expanded={entry.kind === 'folder' && actions.canPreview ? previewing : undefined}
+      aria-label={`${entryRowActionName(entry.kind, actions.canPreview)} ${entry.name}, ${reviewStatusLabel(entry.effective)}${suggestion ? `, ${suggestionLabel}: ${suggestion.label}` : ''}${reviewLabel ? `, ${reviewLabel}` : ''}${actions.reason ? `, Unsupported name: ${actions.reason}` : ''}`}
       aria-describedby={markFeedback ? entryFeedbackId : undefined}
       title={actions.reason ? `${entry.path}\n${actions.reason}` : suggestion ? `${entry.path}\n${suggestionLabel}: ${suggestion.reason}` : `${entry.path}\n${auditDescription(entry.audit, entry.kind === 'file' ? entry.size : undefined)}${reviewLabel ? `\n${reviewLabel}` : ''}`}
       onFocus={prepareNameMarquee} onPointerEnter={prepareNameMarquee} onClick={entry.kind === 'folder' && actions.canPreview ? onPreview : onSelect}>
-      <span className="entry-icon"><AuditProgress stats={entry.audit} size={27}><Icon size={14}/></AuditProgress></span><span className="entry-name"><strong className="entry-name-label" ref={nameLabel}><span>{entry.name}</span></strong><small className="entry-allocation">{actions.reason ? <span className="entry-unsupported" title={actions.reason}><TriangleAlert size={11} aria-hidden="true"/> Unsupported name</span> : entry.problem ?? `Disk ${allocatedLabel(entry.audit)}`}{entry.effective.inheritedFrom ? entry.effective.originalStatus === 'on-external' ? ' · parent F: claim' : entry.effective.originalStatus === 'manual-confirmed' ? ' · parent manual claim' : ' · inherited' : ''}{entry.effective.stale ? ' · changed' : ''}</small>{pinned && <small className="review-row-label">Revealed · outside current results</small>}</span>
+      <span className="entry-icon"><AuditProgress stats={entry.audit} size={27}><Icon size={14}/></AuditProgress></span><span className="entry-name"><strong className="entry-name-label" ref={nameLabel}><span>{entry.name}</span></strong><small className="entry-allocation">{actions.reason ? <span className="entry-unsupported" title={unsupportedMarkerLabel(actions.reason)} aria-label={unsupportedMarkerLabel(actions.reason)}><TriangleAlert size={11} aria-hidden="true"/> Unsupported name</span> : entry.problem ?? `Disk ${allocatedLabel(entry.audit)}`}{entry.effective.inheritedFrom ? entry.effective.originalStatus === 'on-external' ? ' · parent F: claim' : entry.effective.originalStatus === 'manual-confirmed' ? ' · parent manual claim' : ' · inherited' : ''}{entry.effective.stale ? ' · changed' : ''}</small>{pinned && <small className="review-row-label">Revealed · outside current results</small>}</span>
       {suggestion && <span className="assistance-row-suggestion" data-source={suggestion.source} title={suggestion.reason}>
         {suggestion.source === 'ai' && <Sparkles size={11} aria-hidden="true"/>}
         <span>{suggestionLabel} · {suggestion.label}</span>

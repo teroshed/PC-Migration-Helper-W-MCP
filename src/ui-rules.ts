@@ -183,3 +183,13 @@ export const GENERATED_FOLDERS_NOTE = 'Checked by names, sizes and dates. Genera
 export function showsGeneratedFoldersNote(status: string, kind: string | null | undefined): boolean {
   return kind === 'folder' && (status === 'on-external' || status === 'manual-confirmed');
 }
+
+// Row button name: an entry that cannot be previewed (unsupported name) is only selected by its row
+// button, so it must not be announced as "Preview folder".
+export function entryRowActionName(kind: string, canPreview: boolean): string {
+  return kind === 'folder' && canPreview ? 'Preview folder' : kind === 'folder' ? 'Review folder' : 'Review file';
+}
+// Full text of the "Unsupported name" marker (its visible text can be cut short by the row width).
+export function unsupportedMarkerLabel(reason: string): string {
+  return `Unsupported name: ${reason}`;
+}

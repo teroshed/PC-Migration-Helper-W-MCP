@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, showsGeneratedFoldersNote, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, showsGeneratedFoldersNote, entryRowActionName, unsupportedMarkerLabel, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -205,4 +205,13 @@ test('the generated-folders sentence shows for on-external and manual-confirmed 
   assert.equal(showsGeneratedFoldersNote('manual-confirmed', 'folder'), true);
   for (const status of ['manual-pending', 'migrate-now', 'attention', 'skip']) assert.equal(showsGeneratedFoldersNote(status, 'folder'), false);
   for (const kind of ['file', 'link', '', null, undefined]) assert.equal(showsGeneratedFoldersNote('on-external', kind), false);
+});
+
+test('unsupported-name rows are not announced as previewable and keep the full marker text', () => {
+  assert.equal(entryRowActionName('folder', true), 'Preview folder');
+  assert.equal(entryRowActionName('folder', false), 'Review folder');
+  assert.equal(entryRowActionName('file', true), 'Review file');
+  assert.equal(entryRowActionName('file', false), 'Review file');
+  assert.equal(unsupportedMarkerLabel(UNSUPPORTED_NAME_REASON), 'Unsupported name: This name cannot be reviewed or saved. It needs attention outside the app.');
+  assert.equal(entryActionState({ unsupportedName: true, kind: 'folder' } as never).canPreview, false);
 });
