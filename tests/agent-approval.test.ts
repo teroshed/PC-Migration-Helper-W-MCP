@@ -37,7 +37,14 @@ test('wording: indicator, category and expiry', () => {
   assert.equal(categoryLabel('something-new'), 'Sensitive change');
   const now = Date.parse('2026-11-11T10:00:00Z');
   assert.equal(expiresLabel('2026-11-11T10:10:00Z', now), 'Expires in 10 minutes');
-  assert.equal(expiresLabel('2026-11-11T10:00:30Z', now), 'Expires in under a minute');
+  assert.equal(expiresLabel('2026-11-11T10:00:30Z', now), 'Expires in less than a minute');
+  assert.equal(expiresLabel('2026-11-11T10:00:59Z', now), 'Expires in less than a minute');
+  assert.equal(expiresLabel('2026-11-11T10:01:00Z', now), 'Expires in 1 minute');
+  assert.equal(expiresLabel('2026-11-11T10:01:59Z', now), 'Expires in 1 minute');
+  assert.equal(expiresLabel('2026-11-11T10:09:59Z', now), 'Expires in 9 minutes');
+  assert.equal(expiresLabel('2026-11-11T10:00:00Z', now), 'Expiring now');
+  // A 10-minute lifetime read as 11 minutes when rounded up.
+  assert.equal(expiresLabel('2026-11-11T10:10:00Z', now - 1), 'Expires in 10 minutes');
   assert.equal(expiresLabel('2026-11-11T09:59:00Z', now), 'Expiring now');
   assert.equal(expiresLabel('not a time', now), 'Expires in a few minutes');
 });
@@ -75,10 +82,13 @@ test('answering the last request closes the dialog with a toast; Denied is a not
 });
 
 test('the outcome line shows only for the unchanged list, never beside a different request, for 6 seconds', () => {
-  const outcome = { approvalId: 'a', allow: true, at: 1000, pendingIds: ['b'] };
+  const outcome = { approvalId: 'a', allow: true, at: 1000, pendingIds: ['b'], summary: 'Start copying to F:' };
   assert.equal(outcomeLine(null, ['b'], 1000), null);
-  assert.match(outcomeLine(outcome, ['b'], 1000) ?? '', /^Allowed once\./);
-  assert.equal(outcomeLine({ ...outcome, allow: false }, ['b'], 1000 + OUTCOME_LINE_MS - 1), 'Denied. Nothing was changed.');
+  assert.equal(outcomeLine(outcome, ['b'], 1000), 'Allowed once: Start copying to F:. The assistant can repeat exactly that request one time.');
+  assert.equal(outcomeLine({ ...outcome, allow: false }, ['b'], 1000 + OUTCOME_LINE_MS - 1), 'Denied: Start copying to F:. Nothing was changed.');
+  assert.equal(outcomeLine({ ...outcome, summary: undefined }, ['b'], 1000), 'Allowed once: AI request. The assistant can repeat exactly that request one time.');
+  assert.equal(outcomeLine({ ...outcome, summary: 'x'.repeat(300) }, ['b'], 1000), `Allowed once: ${'x'.repeat(120)}…. The assistant can repeat exactly that request one time.`);
+  assert.equal(outcomeLine({ ...outcome, summary: 'x'.repeat(120) }, ['b'], 1000), `Allowed once: ${'x'.repeat(120)}. The assistant can repeat exactly that request one time.`);
   assert.equal(outcomeLine(outcome, ['b'], 1000 + OUTCOME_LINE_MS), null);
   assert.equal(outcomeLine(outcome, ['b', 'c'], 1500), null);
   assert.equal(outcomeLine(outcome, ['c'], 1500), null);

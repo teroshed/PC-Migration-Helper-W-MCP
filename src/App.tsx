@@ -1186,7 +1186,7 @@ export default function App() {
       const pendingIds = list.map(item => item.approvalId).filter(id => id !== approvalId);
       const next = answerFollowUp({ allow, summary, remainingIds: pendingIds });
       if (next.closeDialog) { setShowApprovals(false); setApprovalNote(null); setAnsweredOutcome(null); setMessage(next.toast.text, next.toast.kind); }
-      else setAnsweredOutcome({ approvalId, allow, at: Date.now(), pendingIds });
+      else setAnsweredOutcome({ approvalId, allow, at: Date.now(), pendingIds, summary });
     } catch (cause) {
       setApprovalNote(String(cause));
     } finally { setApprovalBusy(false); }

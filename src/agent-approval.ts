@@ -66,10 +66,12 @@ export function reasonExcerpt(reason: string, limit = REASON_PREVIEW_CHARS): str
 export function expiresLabel(expiresAt: string, now: number): string {
   const at = Date.parse(expiresAt);
   if (!Number.isFinite(at)) return 'Expires in a few minutes';
-  const minutes = Math.ceil((at - now) / 60_000);
-  if (minutes <= 0) return 'Expiring now';
-  if (minutes === 1) return 'Expires in under a minute';
-  return `Expires in ${minutes} minutes`;
+  const remaining = at - now;
+  if (remaining <= 0) return 'Expiring now';
+  // Rounded down, so a request never claims more time than it has left.
+  const minutes = Math.floor(remaining / 60_000);
+  if (minutes < 1) return 'Expires in less than a minute';
+  return minutes === 1 ? 'Expires in 1 minute' : `Expires in ${minutes} minutes`;
 }
 
 // The dialog opens by itself for a request it has not announced yet, unless the owner is
@@ -99,9 +101,12 @@ export function answerFollowUp(input: { allow: boolean; summary: string; remaini
 // The outcome line of an answered request stays only while the list of waiting requests is still
 // exactly the one seen when it was set (so it can never sit above a different request) and for 6 seconds.
 export const OUTCOME_LINE_MS = 6000;
-export interface AnsweredOutcome { approvalId: string; allow: boolean; at: number; pendingIds: readonly string[] }
+export interface AnsweredOutcome { approvalId: string; allow: boolean; at: number; pendingIds: readonly string[]; summary?: string }
+export const OUTCOME_SUMMARY_CHARS = 120;
 export function outcomeLine(outcome: AnsweredOutcome | null, currentIds: readonly string[], now: number): string | null {
   if (!outcome || now - outcome.at >= OUTCOME_LINE_MS || currentIds.includes(outcome.approvalId)) return null;
   if (currentIds.length !== outcome.pendingIds.length || currentIds.some(id => !outcome.pendingIds.includes(id))) return null;
-  return outcome.allow ? 'Allowed once. The assistant can now repeat exactly this request one time.' : 'Denied. Nothing was changed.';
+  // The line names the answered request: it sits above the requests that are still waiting.
+  const summary = reasonExcerpt(outcome.summary ?? '', OUTCOME_SUMMARY_CHARS) || 'AI request';
+  return outcome.allow ? `Allowed once: ${summary}. The assistant can repeat exactly that request one time.` : `Denied: ${summary}. Nothing was changed.`;
 }
