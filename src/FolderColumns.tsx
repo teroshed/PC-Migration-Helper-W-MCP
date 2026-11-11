@@ -386,7 +386,7 @@ function EntryRow({ entry, selected, groupSelected, canGroupSelect, menuOpen, pi
       </span>}
       <span className="review-row-status">{markFeedback
         ? <MarkSaveBadge key={markFeedback.phase} id={entryFeedbackId} feedback={markFeedback}/>
-        : <StatusBadge effective={entry.effective} compact/>}{activityLabel && <small className="review-row-label">{activityLabel}</small>}</span>
+        : <StatusBadge effective={entry.effective} compact kind={entry.kind}/>}{activityLabel && <small className="review-row-label">{activityLabel}</small>}</span>
     </button>
     {entry.kind === 'folder' && <button className="entry-preview" disabled={Boolean(entry.problem) || !actions.canPreview} title={actions.reason ?? `Center on ${entry.name}`} aria-label={`Center on folder ${entry.name}`} onClick={onOpen}><Focus size={17}/></button>}
     <button className="entry-more" disabled={!actions.canMark} title={actions.reason ?? `Mark ${entry.name}`} aria-label={`Mark ${entry.name}: more actions`} aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? 'row-classification-menu' : undefined} onClick={event => menu(event.currentTarget)}><MoreHorizontal size={17}/></button>
@@ -444,7 +444,7 @@ export function RowClassificationMenu({ target, disabledReason, savedMark, onCho
       return <button key={status} role="menuitemradio" aria-checked={chosen} tabIndex={-1}
         disabled={disabledReason !== null} className={`row-menu-item status-${status}`} title={DESCRIPTIONS[status]}
         onClick={() => { if (chosen) onDismiss(true); else onChoose(status); }}>
-        <Icon size={17}/><span>{decisionChoiceLabel(status)}{status === 'migrate-now' && target.entry.effective.status === 'migrate-now' ? migrateNowCopySuffix(target.entry.effective.copyState).suffix : ''}</span>
+        <Icon size={17}/><span>{decisionChoiceLabel(status)}{status === 'migrate-now' && target.entry.effective.status === 'migrate-now' ? migrateNowCopySuffix(target.entry.effective.copyState, { kind: target.entry.kind, inheritedFrom: target.entry.effective.inheritedFrom }).suffix : ''}</span>
         {chosen && <Check size={15}/>}
       </button>;
     })}

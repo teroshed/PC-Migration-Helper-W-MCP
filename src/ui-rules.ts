@@ -171,7 +171,11 @@ export function describeOperation(operation: Operation, statusLabel: (status: st
 
 // Suffix (and tooltip) after a "Migrate now" label. Only a known copy state may be stated:
 // when the backend sent none, the app does not know and must not claim "pending".
-export function migrateNowCopySuffix(copyState: CopyState | undefined): { suffix: string; tooltip: string | null } {
+// A link or junction that only inherits its folder's mark was skipped on purpose by the copy, so it
+// never reads "copy checked" (or "pending").
+export const LINK_NOT_COPIED_TOOLTIP = 'Links and junctions are not followed or copied. This one is listed in the copy pass log as skipped.';
+export function migrateNowCopySuffix(copyState: CopyState | undefined, context?: { kind?: string; inheritedFrom?: string | null }): { suffix: string; tooltip: string | null } {
+  if (context?.kind === 'link' && context.inheritedFrom) return { suffix: ' · link, not copied', tooltip: LINK_NOT_COPIED_TOOLTIP };
   if (copyState === 'checked') return { suffix: ' · copy checked', tooltip: 'A copy pass over this mark finished with no failures. Entries skipped on purpose (links, cloud-only files, app files) are listed in that pass\'s log.' };
   if (copyState === 'pending') return { suffix: ' · pending', tooltip: null };
   return { suffix: '', tooltip: null };

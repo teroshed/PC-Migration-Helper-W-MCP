@@ -42,11 +42,11 @@ export function reviewStatusLabel(effective: Effective): string {
   return LABELS[effective.status];
 }
 
-export function StatusBadge({ effective, compact = false }: { effective: Effective; compact?: boolean }) {
+export function StatusBadge({ effective, compact = false, kind }: { effective: Effective; compact?: boolean; kind?: string }) {
   const rolledUp = effective.rollup;
   const Icon = rolledUp?.kind === 'unknown' && !rolledUp.coverage?.complete ? TriangleAlert
     : rolledUp?.kind === 'mixed' ? CheckCircle2 : ICONS[effective.status];
-  const copy = effective.status === 'migrate-now' && !rolledUp ? migrateNowCopySuffix(effective.copyState) : { suffix: '', tooltip: null };
+  const copy = effective.status === 'migrate-now' && !rolledUp ? migrateNowCopySuffix(effective.copyState, { kind, inheritedFrom: effective.inheritedFrom }) : { suffix: '', tooltip: null };
   const label = `${reviewStatusLabel(effective)}${copy.suffix}`;
   return <span className={`status-badge status-${effective.status}${compact ? ' compact' : ''}${rolledUp?.kind === 'mixed' ? ' status-rollup-mixed' : ''}`}
     title={rolledUp?.coverage?.problem ?? (rolledUp ? `Observed direct children · ${rolledUp.childCount.toLocaleString()}` : copy.tooltip ? `${label}. ${copy.tooltip}` : label)}>
