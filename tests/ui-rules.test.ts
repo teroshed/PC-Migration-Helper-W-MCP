@@ -227,6 +227,12 @@ test('pass summary is one line built from the status', () => {
   assert.equal(copyPassSummary({ ...st, phase: 'failed', failed: 1 })?.text.startsWith('Finished with failures'), true);
   assert.deepEqual(copyPassSummary({ ...st, phase: 'paused' }), { text: 'Paused · 3 copied · 300 already present · 1 skipped on purpose · 0 failed', warning: false });
   for (const phase of ['idle', 'copying', 'running', 'planning', 'stopping', '']) assert.equal(copyPassSummary({ ...st, phase }), null);
+  const why = 'A decision inside this copy changed. Start another pass to use the current marks.';
+  assert.deepEqual(copyPassSummary({ ...st, phase: 'paused', pauseReason: why }), { text: 'Paused: a decision inside this copy changed · 3 copied · 300 already present · 1 skipped on purpose · 0 failed', warning: false, title: `Paused: a decision inside this copy changed · 3 copied · 300 already present · 1 skipped on purpose · 0 failed · ${why}` });
+  assert.equal(copyPassSummary({ ...st, phase: 'paused', pauseReason: '' })?.text.startsWith('Paused · 3 copied'), true);
+  assert.equal(copyPassSummary({ ...st, phase: 'paused' })?.title, undefined);
+  assert.equal(copyPassSummary({ ...st, pauseReason: why })?.text, 'Finished · 3 copied · 300 already present · 1 skipped on purpose · 0 failed');
+  assert.equal(copyPassSummary({ ...st, pauseReason: why })?.title, undefined);
 });
 
 test('detail lines carry what the bar no longer shows', () => {
@@ -242,6 +248,10 @@ test('detail lines carry what the bar no longer shows', () => {
   assert.equal(copyPassDetailLines({ ...st, issueLogProblem: 'Could not write the log.' }, false, false).logProblem, 'Could not write the log.');
   assert.equal(copyPassDetailLines({ ...st, phase: 'paused' }, false, false).pausedNote, 'Copy paused. You can start another pass or close the window.');
   assert.equal(copyPassDetailLines({ ...st, phase: 'paused' }, false, true).pausedNote, null);
+  const why = 'A decision inside this copy changed. Start another pass to use the current marks.';
+  assert.equal(copyPassDetailLines({ ...st, phase: 'paused', pauseReason: why }, false, false).pausedNote, why);
+  assert.equal(copyPassDetailLines({ ...st, phase: 'paused', pauseReason: why }, false, true).pausedNote, null);
+  assert.equal(copyPassDetailLines({ ...st, phase: 'complete', pauseReason: why }, false, false).pausedNote, null);
   assert.equal(copyPassDetailLines({ ...st, phase: 'partial', skippedByPolicy: 2, failed: 1 }, false, false).finishedNote?.startsWith('Finished with failures.'), true);
 });
 

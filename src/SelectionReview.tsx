@@ -83,7 +83,7 @@ export function SelectionReview({ review, attempted, busy, error, onSubmit, onRe
       </label>}
       <label>
         <input type="checkbox" checked={queueAcknowledged} disabled={disabled} onChange={event => setQueueAcknowledged(event.target.checked)}/>
-        <span>I reviewed the copy queue effects. Changing Migrate now entries can start a pass when Auto-copy is already enabled. An active pass may pause while the queue is rechecked.</span>
+        <span>I reviewed the copy queue effects. Changing Migrate now entries can start a pass when Auto-copy is already enabled. An active pass pauses only if a selected entry is inside what it is copying.</span>
       </label>
       {error && <p className="group-review-error" role="alert"><AlertTriangle size={15} aria-hidden="true"/>{error}</p>}
       <div className="group-review-actions">

@@ -25,6 +25,7 @@ interface QueueStatus {
   zoneLabelsLeftBehind: number;
   issueLog: string;
   issueLogProblem: string;
+  pauseReason?: string;
   issues: { path: string; problem: string; kind?: string }[];
 }
 
@@ -146,6 +147,7 @@ function snapshot(value: unknown): QueueSnapshot {
       zoneLabelsLeftBehind: count(status.zoneLabelsLeftBehind),
       issueLog: string(status.issueLog),
       issueLogProblem: string(status.issueLogProblem),
+      pauseReason: string(status.pauseReason) || undefined,
       issues: Array.isArray(status.issues) ? status.issues.slice(0, 50).map(record).map(item => ({
         path: string(item.path),
         problem: string(item.message),
@@ -438,7 +440,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
     </div>}
     {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : copyCountsLine(status ?? { copied: 0, skipped: 0, failed: 0 })}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
     {summary && <p className={summary.warning ? 'copy-queue-status copy-queue-summary copy-queue-summary-warning' : 'copy-queue-status copy-queue-summary'} role="status">
-      <span title={`${summary.text} · details`}>{summary.text}</span> · <button type="button" className="copy-queue-details-link" aria-expanded={details} onClick={() => setDetails(!details)}>details</button>
+      <span title={`${summary.title ?? summary.text} · details`}>{summary.text}</span> · <button type="button" className="copy-queue-details-link" aria-expanded={details} onClick={() => setDetails(!details)}>details</button>
     </p>}
     {details && <div className="copy-queue-popover">
       <div className="copy-queue-destination">
