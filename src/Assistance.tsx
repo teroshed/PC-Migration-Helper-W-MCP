@@ -14,8 +14,8 @@ import { approveButtonText } from './ui-rules';
 import { ResizeGrip } from './ReviewLayout';
 import { parseChildDecisions, staleAnswerNote } from './ez-choices';
 import type { ChildDecisions } from './ez-choices';
-import { classifyQuestionChange, clickAllowed, clickGuardUntil, ownerActionFinished, questionChangedNote } from './question-change';
-import type { OwnerAction } from './question-change';
+import { announcesChange, clickAllowed, NO_QUESTION_TRACKED, ownerActionFinished, questionChangedNote, trackQuestion } from './question-change';
+import type { OwnerAction, QuestionTracker } from './question-change';
 import { interviewPhaseText, scanActionLabel } from './interview-phase';
 import type { PhaseText } from './interview-phase';
 import { BUSY_REVIEW_READ, retryBusyRead } from './busy-read';
@@ -184,29 +184,29 @@ export function useAssistedInterview(revision: number, scanSignal?: string, enab
   return { interview, reading, problem, refresh };
 }
 
-// Tracks the live question: a replacement the owner did not cause in this window is reported
-// (`swapped`) and clicks are ignored briefly after any question appears or is replaced.
-export function useQuestionChangeGuard(liveId: string | null) {
-  const last = useRef<string | null>(null);
+// Tracks the live question: a replacement by another entry's question that the owner did not
+// cause in this window is reported (`swapped`); a question appearing where none was shown is not.
+// Clicks are ignored briefly after any question appears or is replaced.
+export function useQuestionChangeGuard(live: { id: string; path: string } | null | undefined) {
+  const tracker = useRef<QuestionTracker>(NO_QUESTION_TRACKED);
   const action = useRef<OwnerAction | null>(null);
-  const guard = useRef(0);
   const [swappedId, setSwappedId] = useState<string | null>(null);
+  const liveId = live?.id ?? null;
   // Before paint, so a click can never reach a replaced question that is not yet guarded.
   useLayoutEffect(() => {
-    const now = Date.now();
-    const change = classifyQuestionChange(last.current, liveId, action.current, now);
-    last.current = liveId;
-    if (change === 'same') return;
-    if (change === 'owner') action.current = null;
-    guard.current = clickGuardUntil(change, now, guard.current);
-    setSwappedId(change === 'swapped' ? liveId : null);
+    const next = live ? { id: live.id, path: live.path } : null;
+    const result = trackQuestion(tracker.current, next, action.current, Date.now());
+    tracker.current = result.tracker;
+    if (result.change === 'same') return;
+    if (result.change === 'owner') action.current = null;
+    setSwappedId(announcesChange(result.change) ? liveId : null);
   }, [liveId]);
   return {
     swapped: liveId !== null && swappedId === liveId,
-    clickAllowed: () => clickAllowed(guard.current, Date.now()),
+    clickAllowed: () => clickAllowed(tracker.current.guardUntil, Date.now()),
     finished: (fromId: string | null, succeeded: boolean) => { action.current = ownerActionFinished(fromId, succeeded, Date.now()); },
     /** Forget the last question, e.g. while the view is hidden; its return is not a swap. */
-    forget: () => { last.current = null; setSwappedId(null); },
+    forget: () => { tracker.current = { ...NO_QUESTION_TRACKED, guardUntil: tracker.current.guardUntil }; setSwappedId(null); },
   };
 }
 
@@ -244,7 +244,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const questionId = question?.id;
   // A question replaced without the owner's action here offers every decision with none
   // approved by one click, and a click already on its way is ignored.
-  const change = useQuestionChangeGuard(questionId ?? null);
+  const change = useQuestionChangeGuard(question);
   const swapped = change.swapped && Boolean(question) && !question?.manualConfirmation;
   const choosing = questionId !== undefined && overrideQuestion === questionId;
   const changedChoice = choosing && overrideDraft?.questionId === questionId ? overrideDraft.status : null;

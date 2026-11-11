@@ -58,7 +58,7 @@ export function EzAssistance({
   const live = interview?.question;
   // A live question replaced without the owner's action here selects nothing until the owner
   // picks, and a click already on its way is ignored.
-  const change = useQuestionChangeGuard(live?.id ?? null);
+  const change = useQuestionChangeGuard(live);
   const question = past?.question ?? live;
   const questionId = question?.id;
   const choices = question ? choicesFor(question) : [];
