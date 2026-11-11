@@ -176,3 +176,10 @@ export function migrateNowCopySuffix(copyState: CopyState | undefined): { suffix
   if (copyState === 'pending') return { suffix: ' · pending', tooltip: null };
   return { suffix: '', tooltip: null };
 }
+
+// "Already on F:" and manual confirmations on a folder are rechecked by names, sizes and dates;
+// generated folders the app deliberately does not read are outside that check, and the panel says so.
+export const GENERATED_FOLDERS_NOTE = 'Checked by names, sizes and dates. Generated folders (node_modules, caches, build output) are not read and not part of this check.';
+export function showsGeneratedFoldersNote(status: string, kind: string | null | undefined): boolean {
+  return kind === 'folder' && (status === 'on-external' || status === 'manual-confirmed');
+}

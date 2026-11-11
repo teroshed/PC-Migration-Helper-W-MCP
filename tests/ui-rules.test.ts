@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, showsGeneratedFoldersNote, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -198,4 +198,11 @@ test('Migrate now suffix states only the copy state the backend reported', () =>
   assert.equal(checked.suffix, ' · copy checked');
   assert.equal(checked.tooltip, 'A copy pass over this mark finished with no failures. Entries skipped on purpose (links, cloud-only files, app files) are listed in that pass\'s log.');
   assert.deepEqual(migrateNowCopySuffix(undefined), { suffix: '', tooltip: null });
+});
+
+test('the generated-folders sentence shows for on-external and manual-confirmed folders only', () => {
+  assert.equal(showsGeneratedFoldersNote('on-external', 'folder'), true);
+  assert.equal(showsGeneratedFoldersNote('manual-confirmed', 'folder'), true);
+  for (const status of ['manual-pending', 'migrate-now', 'attention', 'skip']) assert.equal(showsGeneratedFoldersNote(status, 'folder'), false);
+  for (const kind of ['file', 'link', '', null, undefined]) assert.equal(showsGeneratedFoldersNote('on-external', kind), false);
 });

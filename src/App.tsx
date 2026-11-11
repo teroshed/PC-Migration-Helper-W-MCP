@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { clampedPage, describeOperation, entryActionState, isUndoShortcut, migrateNowCopySuffix, noteEditState, plural, toastDismissDelay } from './ui-rules';
+import { clampedPage, describeOperation, entryActionState, isUndoShortcut, migrateNowCopySuffix, noteEditState, plural, GENERATED_FOLDERS_NOTE, showsGeneratedFoldersNote, toastDismissDelay } from './ui-rules';
 import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
 import type { JournalExport } from './journal-export';
 import { answerFollowUp, categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, OUTCOME_LINE_MS, outcomeLine, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
@@ -1984,6 +1984,7 @@ export default function App() {
             {selectedMark ? <MarkSaveBadge key={selectedMark.phase} feedback={selectedMark}/> : <small>Change decision</small>}</span><ChevronRight size={17}/>
         </button>
         <button className={`context-summary ${details?.exists === false || effective.stale || incompleteRollup ? 'warning' : ''}`} onClick={() => setShowContext(true)} title={contextSummary}><Info size={14}/><span>{contextSummary}</span><ChevronRight size={13}/></button>
+        {showsGeneratedFoldersNote(effective.status, selectedEntry ? selectedEntry.kind : selectedPath === view.path ? 'folder' : null) && <small className="unavailable-record">{GENERATED_FOLDERS_NOTE}</small>}
         <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={!noteState.editable || !selectedActions.canNote} title={selectedActions.reason ?? undefined} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/>{(noteState.reason || selectedActions.reason) && <small className="unavailable-record">{noteState.reason ?? selectedActions.reason}</small>}</div>
         <div className="detail-actions"><button onClick={() => setShowContext(true)} title={pathSuggestions.length ? `${pathSuggestions.length} assistant proposals; separate from your decisions` : 'Review context and child exceptions'}><ListFilter size={14}/><span>Context{effective.mixed ? ` · ${effective.mixed}` : pathSuggestions.length ? ` · ${pathSuggestions.length} proposals` : ''}</span></button><button onClick={() => setShowHistory(true)}><History size={14}/><span>History</span></button></div>
         <p className="compact-safety">{effective.status === 'manual-pending'
