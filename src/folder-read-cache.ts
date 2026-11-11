@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { parseListing } from './model.ts';
 import type { Listing } from './model.ts';
 import { ReadCache, FolderObservations, StaleReadError, folderQueryKey } from './read-cache.ts';
+import { BUSY_FOLDER_READ, retryBusyRead } from './busy-read.ts';
 import type { FolderQuery } from './read-cache.ts';
 
 type NativeListingRead = (query: FolderQuery & { refresh: boolean }) => Promise<Listing>;
@@ -13,7 +14,9 @@ export class FolderReadCache extends ReadCache<Listing> {
   private sourceScope = '';
   private derivedScope = '';
   private metadataPending = new Map<string, MetadataRead>();
-  constructor(nativeRead: NativeListingRead = async query => parseListing(await invoke('list_folder', { ...query })), now = Date.now) {
+  // A listing refused while the inventory holds the database is retried before anything shows.
+  constructor(nativeRead: NativeListingRead = query => retryBusyRead(async () => parseListing(await invoke('list_folder', { ...query })),
+    BUSY_FOLDER_READ), now = Date.now) {
     super(64, 8 * 1024 * 1024, 15_000, now);
     this.observations = new FolderObservations(now);
     this.nativeRead = nativeRead;

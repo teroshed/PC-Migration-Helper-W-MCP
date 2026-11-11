@@ -129,7 +129,8 @@ function EzPreviewColumn({ column, depth, cache, context, nextPath, retry, onRet
       setResult({ page, value });
       setFailure(null);
     }).catch(cause => {
-      if (current && !isStaleRead(cause)) setFailure({ page, text: String(cause) });
+      // A busy database was already retried; what remains reads as a plain sentence.
+      if (current && !isStaleRead(cause)) setFailure({ page, text: cause instanceof Error ? cause.message : String(cause) });
     });
     list.current?.scrollTo({ top: 0 });
     return () => { current = false; };

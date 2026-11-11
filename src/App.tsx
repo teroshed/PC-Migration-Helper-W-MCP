@@ -30,6 +30,7 @@ import { AssistanceInterview } from './Assistance';
 import { EzAssistance } from './EzAssistance';
 import { ResizeGrip, ReviewSidebar } from './ReviewLayout';
 import { FolderReadCache } from './folder-read-cache';
+import { BUSY_DETAILS_READ, retryBusyRead } from './busy-read';
 import { centerOpenFolder, keepFolderOnBack } from './folder-column-navigation';
 import { useFolderColumnMotion } from './folder-column-motion';
 import { isStaleRead, reviewContentKey } from './read-cache';
@@ -1285,7 +1286,7 @@ export default function App() {
     let active = true;
     if (loadedDetailsPath.current !== selectedPath) setDetailsLoading(true);
     activeAuditReads.current += 1;
-    void invoke<unknown>('get_details', { path: selectedPath }).then(parseDetails).then(value => {
+    void retryBusyRead(() => invoke<unknown>('get_details', { path: selectedPath }), BUSY_DETAILS_READ).then(parseDetails).then(value => {
       if (active) { loadedDetailsPath.current = selectedPath; setDetails(value); setDetailsLoading(false); }
     }).catch(cause => { if (active) { setDetails(null); setDetailsLoading(false); report(cause); } }).finally(() => { activeAuditReads.current = Math.max(0, activeAuditReads.current - 1); });
     return () => { active = false; };

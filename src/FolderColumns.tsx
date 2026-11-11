@@ -308,7 +308,7 @@ export function PreviewFolderColumn(props: PreviewFolderProps) {
       if (!active) return;
       loadedContext.current = contextKey; setListing(result); setLoading(false); setError(null);
       clampStalePage(result);
-    }).catch(cause => { if (active) { if (!isStaleRead(cause)) { if (foreground) setListing(null); setError(String(cause)); } setLoading(false); } }).finally(() => props.onReadPendingChange(-1));
+    }).catch(cause => { if (active) { if (!isStaleRead(cause)) { if (foreground) setListing(null); setError(cause instanceof Error ? cause.message : String(cause)); } setLoading(false); } }).finally(() => props.onReadPendingChange(-1));
     return () => { active = false; };
   }, [props.column.path, props.column.page, props.refreshToken, refresh]);
   return <DirectoryColumn {...props} path={props.column.path} width={props.column.width} page={props.column.page} scrollTop={props.column.scrollTop} listing={listing} loading={loading} error={error} listRef={listRef} onScroll={scrollTop => props.onChange({ scrollTop })} onPage={page => props.onChange({ page, scrollTop: 0 })} onRefresh={() => { forceRefresh.current = true; setRefresh(value => value + 1); }}/>

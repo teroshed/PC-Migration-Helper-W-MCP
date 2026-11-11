@@ -18,6 +18,7 @@ import { classifyQuestionChange, clickAllowed, clickGuardUntil, ownerActionFinis
 import type { OwnerAction } from './question-change';
 import { interviewPhaseText, scanActionLabel } from './interview-phase';
 import type { PhaseText } from './interview-phase';
+import { BUSY_REVIEW_READ, retryBusyRead } from './busy-read';
 import './assistance.css';
 
 export interface Question {
@@ -157,7 +158,7 @@ export function useAssistedInterview(revision: number, scanSignal?: string, enab
     setReading(true);
     async function read(): Promise<void> {
       try {
-        const result = parseInterview(await invoke<unknown>('get_assisted_review'));
+        const result = parseInterview(await retryBusyRead(() => invoke<unknown>('get_assisted_review'), BUSY_REVIEW_READ));
         if (!active) return;
         setInterview(result);
         setProblem(null);
@@ -166,7 +167,7 @@ export function useAssistedInterview(revision: number, scanSignal?: string, enab
           timer = setTimeout(read, external ? 1600 : 1200);
         }
       } catch (error) {
-        if (active) setProblem(String(error));
+        if (active) setProblem(error instanceof Error ? error.message : String(error));
         if (active && external) timer = setTimeout(read, 2200);
       } finally {
         if (active) setReading(false);
