@@ -577,3 +577,48 @@
 .app-shell.review-layout .folder-columns-strip {
   scroll-padding-inline: 20px;
 }
+
+/* Problem 7: the journal reminder gained an "Export journal to backup drive"
+   button and a "Last exported ..." status line, which made the banner wrap to
+   two to four lines. Keep it one row: icon, sentence, button (compact padding)
+   and status sit on a single flex row. When the width runs out the sentence
+   shrinks first (down to its bold lead-in) and the status after it, both ending
+   in an ellipsis. Below 940px the banner may wrap again. Neither text carries a
+   title attribute yet (see report), so a truncated text is not reachable. */
+@media (min-width: 940px) {
+  .app-shell.review-layout .workspace .backup-reminder {
+    flex-wrap: nowrap;
+    min-width: 0;
+    gap: 5px;
+    padding-inline: 8px;
+  }
+
+  .app-shell.review-layout .workspace .backup-reminder > span:not(.journal-export) {
+    flex: 0 3 auto;
+    min-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-shell.review-layout .workspace .backup-reminder .journal-export {
+    flex: 0 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .app-shell.review-layout .workspace .backup-reminder .journal-export button {
+    flex: none;
+    padding: 2px 8px;
+    white-space: nowrap;
+  }
+
+  .app-shell.review-layout .workspace .backup-reminder .journal-export small {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
