@@ -37,6 +37,8 @@ pub struct Index {
     worker_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     priority_plan: Arc<Mutex<PriorityPlan>>,
     priority_applied: Arc<Mutex<Option<u64>>>,
+    /// Called on the inventory thread after a run ends and `running` is false.
+    finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 impl Index {
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -49,6 +51,7 @@ impl Index {
             worker_handle: Arc::new(Mutex::new(None)),
             priority_plan: Arc::new(Mutex::new(PriorityPlan::default())),
             priority_applied: Arc::new(Mutex::new(None)),
+            finished: Arc::new(Mutex::new(None)),
         };
         let db = s.connect()?;
         db.execute_batch("PRAGMA journal_mode=WAL;
@@ -344,6 +347,13 @@ impl Index {
             return Err("The running inventory owns branch enumeration.".into());
         }
         self.refresh_with_limit(path, volumes, None, true, Some(entry_limit))
+    }
+
+    /// Run `hook` each time an inventory run ends, whether it completed, paused or failed.
+    pub(crate) fn on_run_finished(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut finished) = self.finished.lock() {
+            *finished = Some(hook);
+        }
     }
 
     /// Re-observe one directory outside the inventory queue, as a background check.
@@ -857,6 +867,7 @@ impl Index {
             worker_handle: self.worker_handle.clone(),
             priority_plan: self.priority_plan.clone(),
             priority_applied: self.priority_applied.clone(),
+            finished: self.finished.clone(),
         };
         *self.priority_applied.lock().map_err(error)? = None;
         let spawn = std::thread::Builder::new().name("migration-inventory".into()).spawn(move || {
@@ -869,6 +880,11 @@ impl Index {
                 }
             }
             worker.running.store(false, Ordering::SeqCst);
+            // No index lock is held here; the hook may start work that refreshes folders.
+            let finished = worker.finished.lock().ok().and_then(|hook| hook.clone());
+            if let Some(finished) = finished {
+                finished();
+            }
         });
         match spawn {
             Ok(handle) => *coordinator = Some(handle),

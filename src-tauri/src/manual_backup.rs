@@ -184,6 +184,17 @@ pub fn start_recheck(state: &crate::Shared) {
     }
 }
 
+/// Start the walk again whenever an inventory run ends: a walk refused while it ran left
+/// assertions without a baseline. Holds only a weak handle, so it never keeps the app alive.
+pub fn recheck_after_inventories(state: &crate::Shared) {
+    let weak = std::sync::Arc::downgrade(state);
+    state.index.on_run_finished(std::sync::Arc::new(move || {
+        if let Some(state) = weak.upgrade() {
+            start_recheck(&state);
+        }
+    }));
+}
+
 enum Walk {
     Completed,
     Unreadable,

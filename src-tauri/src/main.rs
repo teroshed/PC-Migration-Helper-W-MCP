@@ -1716,6 +1716,7 @@ fn main() {
         copy_inspection_only,
     });
     let _ = state.this.set(Arc::downgrade(&state));
+    manual_backup::recheck_after_inventories(&state);
     tauri::Builder::default()
         .manage(state.clone())
         .on_window_event(|_window, event| {
@@ -2860,6 +2861,91 @@ mod tests {
             wait_recheck(&s);
             assert_eq!(listed_status(&s, &backed, false), "attention", "{status}: removal while closed");
             assert_eq!(effective_status(&s, &backed), "attention", "{status}: removal while closed, details");
+        }
+    }
+
+    fn work_baseline(s: &AppState, work: &std::path::Path) -> Option<String> {
+        let decided = document(s).unwrap()["decisions"][filesystem::identify(&work.to_string_lossy(), &s.volumes).unwrap().2]["decidedAt"]
+            .as_str().unwrap().to_string();
+        s.index.assertion_baseline(&work.to_string_lossy(), &decided).unwrap()
+    }
+    /// Run an inventory of `folder` to its end (paused right away if `pause`), then let
+    /// the walk that its end starts finish.
+    fn inventory_ends(s: &AppState, folder: &std::path::Path, pause: bool) {
+        s.index.start(vec![folder.to_string_lossy().into()], s.volumes.clone(), false, false).unwrap();
+        if pause {
+            s.index.cancel.store(true, Ordering::SeqCst);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while s.index.running.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "inventory did not end");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        s.index.join_stopped().unwrap(); // the hook has run once the thread is joined
+        wait_recheck(s);
+    }
+    /// `Work` inventoried, then confirmed while another inventory is running.
+    fn confirmed_during_an_inventory(status: &str) -> (Arc<AppState>, PathBuf) {
+        let s = Arc::new(fixture());
+        manual_backup::recheck_after_inventories(&s);
+        let work = PathBuf::from(&s.volumes[0].root).join("Work");
+        std::fs::write(work.join("content.txt"), b"same bytes").unwrap();
+        std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+        observe_tree(&s, &work);
+        pause();
+        s.index.running.store(true, Ordering::SeqCst); // an inventory owns enumeration
+        apply(&s, "confirm-during-scan", json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
+        manual_backup::start_recheck(&s);
+        wait_recheck(&s);
+        assert_eq!(work_baseline(&s, &work), None, "{status}: the walk yields to the inventory");
+        assert_eq!(effective_status(&s, &work), status, "{status}: current during the session");
+        s.index.running.store(false, Ordering::SeqCst);
+        (s, work)
+    }
+
+    #[test]
+    fn a_confirmation_made_during_an_inventory_gets_its_baseline_when_the_inventory_ends() {
+        for status in ASSERTIONS {
+            for pause_it in [false, true] {
+                let (s, work) = confirmed_during_an_inventory(status);
+                inventory_ends(&s, &work, pause_it);
+                assert!(work_baseline(&s, &work).is_some(), "{status} paused={pause_it}: baseline after the inventory");
+                assert_eq!(effective_status(&s, &work), status);
+                for restart in 0..2 {
+                    restart_gap(&s);
+                    manual_backup::start_recheck(&s);
+                    wait_recheck(&s);
+                    assert_eq!(effective_status(&s, &work), status, "{status} paused={pause_it}: restart {restart}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_inventory_neither_hides_a_change_nor_redoes_a_baseline() {
+        for status in ASSERTIONS {
+            // A change during the scan, after the confirmation, stays a change.
+            let (s, work) = confirmed_during_an_inventory(status);
+            std::fs::write(work.join("Child").join("added.txt"), b"new").unwrap();
+            s.audit.record_watch_change(&work.join("Child").join("added.txt").to_string_lossy(), "created").unwrap();
+            inventory_ends(&s, &work, false);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: changed during the scan");
+
+            // An assertion that already has its baseline keeps it.
+            let (s, work) = confirmed_during_an_inventory(status);
+            inventory_ends(&s, &work, false);
+            let baseline = work_baseline(&s, &work);
+            assert!(baseline.is_some());
+            pause();
+            inventory_ends(&s, &work, false);
+            assert_eq!(work_baseline(&s, &work), baseline, "{status}: nothing to redo");
+
+            // Exit requested while the inventory ends: the walk stops without a baseline.
+            let (s, work) = confirmed_during_an_inventory(status);
+            let ticket = background::begin_exit(&s).unwrap()["ticket"].as_u64().unwrap();
+            inventory_ends(&s, &work, false);
+            assert_eq!(work_baseline(&s, &work), None, "{status}: exit stops the walk");
+            background::cancel_exit(&s, ticket).unwrap();
         }
     }
 
