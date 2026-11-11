@@ -4,7 +4,7 @@ import { Copy, ListOrdered, Pause, TriangleAlert, X } from 'lucide-react';
 import { record } from './model';
 import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
-import { cappedListNote, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, copyPassFinished, plural, zoneLabelsLine } from './ui-rules';
+import { cappedListNote, copyCountsLine, copyIssueKind, copyIssueTotal, copyPassDetailLines, copyPassFinished, copyPassSummary, isRestartNotice, plural, zoneLabelsLine } from './ui-rules';
 
 type CopyMode = 'ordered' | 'all' | 'last-moment';
 
@@ -396,10 +396,12 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
   const firstIssue = status?.issues.find(item => item.problem && copyIssueKind(item) === 'failed');
   const issueTotal = status ? copyIssueTotal(status.failed, status.skippedByPolicy) : 0;
   const issuesNote = status ? cappedListNote(status.issues.length, issueTotal, 'issues', status.issueLog) : null;
-  const finishedNote = status ? copyFinishedNote(status.phase, status.skippedByPolicy, status.failed) : null;
   const zoneNote = status ? zoneLabelsLine(status.zoneLabelsLeftBehind) : null;
   const lastMomentNote = queue ? cappedListNote(queue.lastMoment.length, queue.lastMomentCount, 'Last Moment entries') : null;
   const copyProblem = issue || status?.problem || firstIssue?.problem;
+  const restartNotice = isRestartNotice(copyProblem);
+  const summary = status && !copying ? copyPassSummary(status) : null;
+  const detailLines = status ? copyPassDetailLines(status, copying, Boolean(copyProblem)) : null;
   return <section className="copy-queue" aria-label="Migration copy queue" onKeyDown={event => {
     if (details && !separateSource && !authorityReview && event.key === 'Escape') {
       event.preventDefault();
@@ -430,16 +432,14 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
         disabled={!enabled || copying || busy || !queue?.destination.available}
         onClick={() => setAuthorityReview(queue)}>Review copy effects</button>}
     </div>}
-    {copyProblem && <div className="copy-queue-problem" role="status"><TriangleAlert size={15}/><span>{copyProblem}</span>
+    {copyProblem && <div className={restartNotice ? 'copy-queue-problem copy-queue-problem-oneline' : 'copy-queue-problem'} role="status"><TriangleAlert size={15}/><span title={restartNotice ? copyProblem : undefined}>{copyProblem}</span>
       {firstIssue && isDifferentFile(firstIssue.problem) && <button type="button" aria-haspopup="dialog" disabled={!ready}
         onClick={() => setSeparateSource(firstIssue.path)}>Review separate copy</button>}
     </div>}
-    {phase === 'paused' && !copyProblem && <p className="copy-queue-status" role="status">Copy paused. You can start another pass or close the window.</p>}
     {copying && <p className="copy-queue-status" role="status">{phase === 'planning' ? 'Preparing the copy queue…' : copyCountsLine(status ?? { copied: 0, skipped: 0, failed: 0 })}{status?.currentPath && <span title={status.currentPath}>{status.currentPath}</span>}</p>}
-    {finishedNote && <p className="copy-queue-status" role="status">{finishedNote}</p>}
-    {zoneNote && (status?.phase === 'complete' || status?.phase === 'partial') && <p className="copy-queue-status" role="status">{zoneNote}</p>}
-    {status?.issueLogProblem && <p className="copy-queue-status" role="status">{status.issueLogProblem}</p>}
-    {status?.issueLog && issueTotal > 0 && !copying && <p className="copy-queue-status">Log: <span className="copy-queue-log-path">{status.issueLog}</span></p>}
+    {summary && <p className={summary.warning ? 'copy-queue-status copy-queue-summary copy-queue-summary-warning' : 'copy-queue-status copy-queue-summary'} role="status">
+      <span title={`${summary.text} · details`}>{summary.text}</span> · <button type="button" className="copy-queue-details-link" aria-expanded={details} onClick={() => setDetails(!details)}>details</button>
+    </p>}
     {details && <div className="copy-queue-popover">
       <div className="copy-queue-destination">
         <strong>{queue?.destination.available ? `Destination ${queue.destination.root}` : 'Destination unavailable'}</strong>
@@ -447,6 +447,11 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
         <p>A copy run uses the marks saved when it starts. Auto-copy starts off each time the window opens, and Pause turns it off.</p>
         {status && phase !== 'idle' && <p>{copyCountsLine(status)}</p>}
         {status && phase !== 'idle' && zoneNote && <p>{zoneNote}</p>}
+        {detailLines?.finishedNote && <p>{detailLines.finishedNote}</p>}
+        {detailLines?.pausedNote && <p>{detailLines.pausedNote}</p>}
+        {restartNotice && <p>{copyProblem}</p>}
+        {detailLines?.logProblem && <p>{detailLines.logProblem}</p>}
+        {detailLines?.logPath && <p>Log: <span className="copy-queue-log-path">{detailLines.logPath}</span></p>}
       </div>
       <div className="copy-queue-list-frame">
         <div ref={listRef} className="copy-queue-list" tabIndex={0} aria-label="Marked copy entries">

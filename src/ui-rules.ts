@@ -79,6 +79,37 @@ export function copyFinishedNote(phase: string, skippedByPolicy: number, failed:
   return `${lead} ${skippedByPolicy.toLocaleString()} ${plural(skippedByPolicy, 'entry was', 'entries were')} skipped on purpose (links, cloud-only files, app files) and ${plural(skippedByPolicy, 'is', 'are')} listed in the log.`;
 }
 
+// After a pass the bar shows one summary line; the longer informational lines live in the details popover.
+export interface CopyPassStatus {
+  phase: string; copied: number; skipped: number; failed: number; skippedByPolicy: number;
+  issueLog?: string; issueLogProblem?: string;
+}
+export function copyPassSummary(status: CopyPassStatus): { text: string; warning: boolean } | null {
+  const { phase, copied, skipped, failed, skippedByPolicy } = status;
+  if (phase !== 'complete' && phase !== 'partial' && phase !== 'paused' && phase !== 'failed') return null;
+  const warning = phase === 'partial' || phase === 'failed' || failed > 0;
+  const lead = phase === 'paused' ? 'Paused' : warning ? 'Finished with failures' : 'Finished';
+  const parts = [lead, `${copied.toLocaleString('en-US')} copied`, `${skipped.toLocaleString('en-US')} already present`];
+  if (skippedByPolicy > 0) parts.push(`${skippedByPolicy.toLocaleString('en-US')} skipped on purpose`);
+  parts.push(`${failed.toLocaleString('en-US')} failed`);
+  return { text: parts.join(' · '), warning };
+}
+// Informational lines that used to sit in the bar after a pass; each is null when it does not apply.
+// The "downloaded files copied without their label" line is already in the popover (zoneLabelsLine).
+export function copyPassDetailLines(status: CopyPassStatus, copying: boolean, hasProblem: boolean) {
+  return {
+    finishedNote: copyFinishedNote(status.phase, status.skippedByPolicy, status.failed),
+    pausedNote: status.phase === 'paused' && !hasProblem ? 'Copy paused. You can start another pass or close the window.' : null,
+    logPath: status.issueLog && copyIssueTotal(status.failed, status.skippedByPolicy) > 0 && !copying ? status.issueLog : null,
+    logProblem: status.issueLogProblem || null,
+  };
+}
+// The backend's note for a job with no worker status; it is long, so the bar keeps it to one line.
+export const RESTART_NOTICE_PREFIX = 'This job has no current worker status.';
+export function isRestartNotice(problem: string | null | undefined): boolean {
+  return Boolean(problem?.startsWith(RESTART_NOTICE_PREFIX));
+}
+
 // Known-folder search returns at most this many results (see the Search known folders button).
 export const KNOWN_SEARCH_LIMIT = 500;
 export function knownResultsFooter(count: number | null): string {

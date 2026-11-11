@@ -737,3 +737,13 @@
     padding-inline: 12px;
   }
 }
+
+/* Problem 10: after a pass the copy bar adds one summary line (and the restart
+   notice is one line), so keep that line tight at heights up to 740px. */
+@media (max-height: 740px) {
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-summary,
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-problem-oneline {
+    margin-block-start: 1px;
+    line-height: 15px;
+  }
+}

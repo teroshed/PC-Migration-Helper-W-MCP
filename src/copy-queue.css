@@ -135,3 +135,11 @@
 }
 .copy-queue-status .copy-queue-log-path { user-select: text; white-space: normal; overflow-wrap: anywhere; }
 .copy-issue-kind { font-weight: 600; }
+
+/* After a pass the bar shows one summary line; the rest is in the details popover. */
+.copy-queue-summary { white-space: nowrap; min-width: 0; line-height: 16px; margin-top: 3px; }
+.copy-queue-summary > span { flex: 0 1 auto; }
+.copy-queue-summary-warning { color: #ffd894; }
+.copy-queue-details-link { border: 0; background: none; color: #a9c8ff; padding: 0 2px; font-size: 12px; text-decoration: underline; min-height: 0; flex: none; }
+.copy-queue-problem-oneline > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+.copy-queue-popover .copy-queue-log-path { user-select: text; overflow-wrap: anywhere; }

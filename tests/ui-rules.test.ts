@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, showsGeneratedFoldersNote, entryRowActionName, unsupportedMarkerLabel, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyPassSummary, copyPassDetailLines, isRestartNotice, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, showsGeneratedFoldersNote, entryRowActionName, unsupportedMarkerLabel, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -214,4 +214,40 @@ test('unsupported-name rows are not announced as previewable and keep the full m
   assert.equal(entryRowActionName('file', false), 'Review file');
   assert.equal(unsupportedMarkerLabel(UNSUPPORTED_NAME_REASON), 'Unsupported name: This name cannot be reviewed or saved. It needs attention outside the app.');
   assert.equal(entryActionState({ unsupportedName: true, kind: 'folder' } as never).canPreview, false);
+});
+
+test('pass summary is one line built from the status', () => {
+  const st = { phase: 'complete', copied: 3, skipped: 300, failed: 0, skippedByPolicy: 1 };
+  assert.deepEqual(copyPassSummary(st), { text: 'Finished · 3 copied · 300 already present · 1 skipped on purpose · 0 failed', warning: false });
+  assert.equal(copyPassSummary({ ...st, skippedByPolicy: 0 })?.text, 'Finished · 3 copied · 300 already present · 0 failed');
+  assert.equal(copyPassSummary({ ...st, copied: 0, skipped: 0, skippedByPolicy: 2 })?.text, 'Finished · 0 copied · 0 already present · 2 skipped on purpose · 0 failed');
+  assert.equal(copyPassSummary({ ...st, copied: 1234, skippedByPolicy: 0 })?.text, 'Finished · 1,234 copied · 300 already present · 0 failed');
+  assert.deepEqual(copyPassSummary({ ...st, phase: 'partial', failed: 2 }), { text: 'Finished with failures · 3 copied · 300 already present · 1 skipped on purpose · 2 failed', warning: true });
+  assert.equal(copyPassSummary({ ...st, failed: 1 })?.warning, true);
+  assert.equal(copyPassSummary({ ...st, phase: 'failed', failed: 1 })?.text.startsWith('Finished with failures'), true);
+  assert.deepEqual(copyPassSummary({ ...st, phase: 'paused' }), { text: 'Paused · 3 copied · 300 already present · 1 skipped on purpose · 0 failed', warning: false });
+  for (const phase of ['idle', 'copying', 'running', 'planning', 'stopping', '']) assert.equal(copyPassSummary({ ...st, phase }), null);
+});
+
+test('detail lines carry what the bar no longer shows', () => {
+  const none = { finishedNote: null, pausedNote: null, logPath: null, logProblem: null };
+  const st = { phase: 'complete', copied: 3, skipped: 0, failed: 0, skippedByPolicy: 0 };
+  assert.deepEqual(copyPassDetailLines(st, false, false), none);
+  const skipped = copyPassDetailLines({ ...st, skippedByPolicy: 1, issueLog: 'C:\logs\issues.log' }, false, false);
+  assert.equal(skipped.finishedNote, copyFinishedNote('complete', 1, 0));
+  assert.equal(skipped.logPath, 'C:\logs\issues.log');
+  assert.equal(copyPassDetailLines({ ...st, failed: 2, issueLog: 'L' }, false, false).logPath, 'L');
+  assert.equal(copyPassDetailLines({ ...st, issueLog: 'L' }, false, false).logPath, null);
+  assert.equal(copyPassDetailLines({ ...st, failed: 2, issueLog: 'L' }, true, false).logPath, null);
+  assert.equal(copyPassDetailLines({ ...st, issueLogProblem: 'Could not write the log.' }, false, false).logProblem, 'Could not write the log.');
+  assert.equal(copyPassDetailLines({ ...st, phase: 'paused' }, false, false).pausedNote, 'Copy paused. You can start another pass or close the window.');
+  assert.equal(copyPassDetailLines({ ...st, phase: 'paused' }, false, true).pausedNote, null);
+  assert.equal(copyPassDetailLines({ ...st, phase: 'partial', skippedByPolicy: 2, failed: 1 }, false, false).finishedNote?.startsWith('Finished with failures.'), true);
+});
+
+test('restart notice is recognised by its opening sentence', () => {
+  assert.equal(isRestartNotice('This job has no current worker status. Its earlier effects may exist; inspect the destination.'), true);
+  assert.equal(isRestartNotice('Destination already contains a different file.'), false);
+  assert.equal(isRestartNotice(undefined), false);
+  assert.equal(isRestartNotice(''), false);
 });
