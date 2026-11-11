@@ -1007,21 +1007,11 @@ impl CopyQueue {
                         "Destination already contains a different file. It was left intact.".into(),
                     );
                 }
-                if let Err(problem) = remember(
-                    db,
-                    destination,
-                    job,
-                    source_stamp,
-                    target_stamp,
-                    &source_digest,
-                ) {
-                    self.issue(
-                        &job.source,
-                        format!(
-                            "Existing file verified, but its receipt could not be saved: {problem}"
-                        ),
-                    );
-                }
+                // A missing receipt is this file's one outcome: a failure, not also "already present".
+                remember(db, destination, job, source_stamp, target_stamp, &source_digest)
+                    .map_err(|problem| format!(
+                        "Existing file verified, but its receipt could not be saved: {problem}"
+                    ))?;
                 return Ok(Outcome::Existing);
             }
             Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
@@ -2071,7 +2061,7 @@ mod tests {
         junction(&source.join("linked"), &source.join("real"));
         let mut doc = json!({"revision":1,"decisions":{}});
         mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
-        queue.start(doc, volumes, destination, "all", None).unwrap();
+        queue.start(doc, volumes.clone(), destination.clone(), "all", None).unwrap();
         let status = wait(&queue);
         assert_eq!(status["skippedByPolicy"], 1, "{status}");
         assert_eq!(status["failed"], 0, "{status}");
@@ -2085,6 +2075,16 @@ mod tests {
         assert_eq!(lines[0]["kind"], "skipped");
         assert!(lines[0]["reason"].as_str().unwrap().contains("Links"), "{lines:?}");
         assert!(chrono::DateTime::parse_from_rfc3339(lines[0]["at"].as_str().unwrap()).is_ok());
+        // A second pass after one new file: the junction is a policy skip, not "already present".
+        fs::write(source.join("new.txt"), b"new").unwrap();
+        let mut doc = json!({"revision":2,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc, volumes.clone(), destination.clone(), "all", None).unwrap();
+        let again = wait(&queue);
+        assert_eq!(again["copied"], 1, "{again}");
+        assert_eq!(again["skipped"], 2, "{again}");
+        assert_eq!(again["skippedByPolicy"], 1, "{again}");
+        assert_eq!(again["failed"], 0, "{again}");
     }
 
     #[test]
