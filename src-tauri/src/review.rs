@@ -411,9 +411,12 @@ fn reveal_patch(s: &AppState, doc: &Value, view: &Value, target: &Value) -> Resu
     };
     let mut row_index = 0usize;
     let mut target_page = None;
+    // One per operation, so per-operation lookups (copy completion) are not repeated per row.
+    let confirmations = crate::manual_backup::ConfirmationCache::default();
+    let rollups = crate::rollup::Context::new(s, doc).ok();
     s.index.each_entry(&parent, search, |entry| {
         if filter != "all" {
-            let result = effective(s, doc, &entry);
+            let result = crate::effective_cached(s, doc, &entry, &confirmations, rollups.as_ref());
             if !crate::matches_review_filter(&result, filter) {
                 return true;
             }

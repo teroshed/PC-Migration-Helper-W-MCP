@@ -193,11 +193,27 @@ fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
 }
 
 /// Results are shared only during one read/planning operation, so later watcher
-/// events or source observations are always checked by the next operation.
+/// events or source observations are always checked by the next operation. The
+/// second field holds that operation's copy completion of Migrate now marks.
 #[derive(Default)]
-pub struct ConfirmationCache(RefCell<HashMap<String, bool>>);
+pub struct ConfirmationCache(
+    RefCell<HashMap<String, bool>>,
+    RefCell<Option<Option<HashMap<String, bool>>>>,
+);
 
 impl ConfirmationCache {
+    /// Whether the Migrate now mark with decision `key` has a complete pass for the
+    /// current copy destination under its current pass signature. Looked up once per
+    /// operation; None when the destination is unavailable or the state is unknown.
+    pub fn copy_checked(&self, s: &AppState, doc: &Value, key: &str) -> Option<bool> {
+        let mut checked = self.1.borrow_mut();
+        let checked = checked.get_or_insert_with(|| {
+            let destination = crate::copy_destination(s);
+            destination.available.then(|| s.copy_queue.migrate_now_checked(doc, &s.volumes, &destination).ok()).flatten()
+        });
+        checked.as_ref()?.get(key).copied()
+    }
+
     pub fn current(&self, s: &AppState, decision: &Value, volume: &Volume) -> bool {
         let Some(relative) = decision["relativePath"].as_str() else {
             return false;

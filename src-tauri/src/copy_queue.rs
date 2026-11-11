@@ -205,14 +205,7 @@ impl CopyQueue {
             .iter()
             .filter(|m| matches!(m.status.as_str(), "migrate-now" | "last-moment"))
         {
-            let completed = match &db {
-                Some(db) => db.query_row(
-                    "SELECT completed_at FROM passes WHERE destination=?1 AND decision=?2 AND decided_at=?3",
-                    params![destination.id, mark.key, pass_signature(mark, &marks)?],
-                    |row| row.get::<_, String>(0),
-                ).optional().map_err(error)?,
-                None => None,
-            };
+            let completed = completed_at(db.as_ref(), destination, mark, &marks)?;
             let mut item = serde_json::to_value(mark).map_err(error)?;
             item["state"] = json!(if completed.is_some() {
                 "previously-checked"
@@ -245,6 +238,29 @@ impl CopyQueue {
             "queueSignature": format!("{:x}", signature.finalize()),
             "status": self.status()?,
         }))
+    }
+
+    /// For each Migrate now mark, keyed by decision key: whether it has a recorded
+    /// complete pass for `destination` under its current pass signature, the condition
+    /// `snapshot` reports as "previously-checked". Read-only.
+    pub(crate) fn migrate_now_checked(
+        &self,
+        document: &Value,
+        volumes: &[Volume],
+        destination: &Volume,
+    ) -> Result<std::collections::HashMap<String, bool>, String> {
+        let marks = decisions(document, volumes);
+        let db = if self.database.is_file() {
+            Some(self.connect()?)
+        } else {
+            None
+        };
+        let mut checked = std::collections::HashMap::new();
+        for mark in marks.iter().filter(|m| m.status == "migrate-now") {
+            let completed = completed_at(db.as_ref(), destination, mark, &marks)?;
+            checked.insert(mark.key.clone(), completed.is_some());
+        }
+        Ok(checked)
     }
 
     pub fn status(&self) -> Result<Value, String> {
@@ -1159,6 +1175,25 @@ fn nearest(
         }
         relative.truncate(relative.rfind('\\').unwrap_or(0));
     }
+}
+
+/// When `mark` last completed a pass to `destination` under its current pass signature.
+fn completed_at(
+    db: Option<&Connection>,
+    destination: &Volume,
+    mark: &Decision,
+    marks: &[Decision],
+) -> Result<Option<String>, String> {
+    let Some(db) = db else {
+        return Ok(None);
+    };
+    db.query_row(
+        "SELECT completed_at FROM passes WHERE destination=?1 AND decision=?2 AND decided_at=?3",
+        params![destination.id, mark.key, pass_signature(mark, marks)?],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(error)
 }
 
 fn pass_signature(mark: &Decision, marks: &[Decision]) -> Result<String, String> {

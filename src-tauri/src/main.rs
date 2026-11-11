@@ -291,6 +291,9 @@ fn effective_cached(
     rollups: Option<&rollup::Context<'_>>,
 ) -> Value {
     let mut decision = recorded_effective_cached(s, doc, entry, confirmations);
+    // The Migrate now mark that governs this entry: its own, or the ancestor it inherits.
+    let governing = (decision["status"] == "migrate-now")
+        .then(|| decision["inheritedFrom"].as_str().unwrap_or(&entry.path).to_string());
     if let Some(summary) = rollups.and_then(|context| context.derive(entry, &decision, |child| {
         recorded_effective_cached(s, doc, child, confirmations)
     })) {
@@ -299,6 +302,14 @@ fn effective_cached(
             decision["mixed"] = json!(0);
         }
         decision["rollup"] = summary;
+    }
+    if decision["status"] == "migrate-now" {
+        let checked = governing
+            .and_then(|path| filesystem::locate(&path, &s.volumes).ok())
+            .and_then(|(_, _, key)| confirmations.copy_checked(s, doc, &key));
+        if let Some(checked) = checked {
+            decision["copyState"] = json!(if checked { "checked" } else { "pending" });
+        }
     }
     decision
 }
@@ -2229,6 +2240,65 @@ mod tests {
             wait_audit(&s);
             assert_eq!(effective_status(&s, &work), status, "{status}: an unchanged second pass keeps it current");
         }
+    }
+
+    fn run_copy_pass(s: &AppState) -> Value {
+        s.copy_queue.start(document(s).unwrap(), s.volumes.clone(), copy_destination(s), "all", None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = s.copy_queue.status().unwrap();
+            if status["running"] == false {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn copy_state(s: &AppState, path: &std::path::Path) -> Value {
+        details_service(s, path.to_string_lossy().into_owned()).unwrap()["effective"]["copyState"].clone()
+    }
+
+    #[test]
+    fn migrate_now_entries_say_whether_a_completed_copy_pass_covers_their_mark() {
+        let s = fixture();
+        let work = PathBuf::from(&s.volumes[0].root).join("Work");
+        let child = work.join("Child");
+        std::fs::write(child.join("kept.txt"), b"kept").unwrap();
+        apply(&s, "copy-work", json!({"type":"classify","path":work.to_string_lossy(),"status":"migrate-now"}));
+        assert_eq!(effective_status(&s, &work), "migrate-now");
+        assert!(copy_state(&s, &work).is_null(), "no destination: the state is not guessed");
+
+        std::fs::create_dir_all(s.data_path.parent().unwrap().join("destination")).unwrap();
+        assert_eq!(copy_state(&s, &work), "pending");
+        assert_eq!(copy_state(&s, &child), "pending", "inherits its ancestor mark's state");
+        let pass = run_copy_pass(&s);
+        assert_eq!(pass["failed"], 0, "{pass}");
+        assert_eq!(copy_state(&s, &work), "checked");
+        assert_eq!(copy_state(&s, &child), "checked");
+        let listed = list_all(&s, &s.volumes[0].root);
+        let row = listed["entries"].as_array().unwrap().iter().find(|e| e["name"] == "Work").unwrap().clone();
+        assert_eq!(row["effective"]["copyState"], "checked", "{row}");
+
+        // A child exception changes the parent mark's pass signature.
+        apply(&s, "erase-child", json!({"type":"classify","path":child.to_string_lossy(),"status":"erase"}));
+        assert_eq!(copy_state(&s, &work), "pending");
+        assert!(copy_state(&s, &child).is_null(), "only Migrate now entries carry a copy state");
+        assert!(details_service(&s, child.to_string_lossy().into_owned()).unwrap()["effective"]
+            .get("copyState").is_none());
+    }
+
+    #[test]
+    fn a_copy_pass_with_a_real_failure_leaves_the_mark_pending() {
+        let s = fixture();
+        let work = PathBuf::from(&s.volumes[0].root).join("Work");
+        std::fs::write(work.join("keep.txt"), b"source").unwrap();
+        let destination = s.data_path.parent().unwrap().join("destination");
+        std::fs::create_dir_all(destination.join("Work")).unwrap();
+        std::fs::write(destination.join("Work").join("keep.txt"), b"a different file").unwrap();
+        apply(&s, "copy-work", json!({"type":"classify","path":work.to_string_lossy(),"status":"migrate-now"}));
+        let pass = run_copy_pass(&s);
+        assert_eq!(pass["failed"], 1, "{pass}");
+        assert_eq!(copy_state(&s, &work), "pending");
     }
 
     #[test]
