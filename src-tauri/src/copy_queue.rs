@@ -1884,6 +1884,7 @@ impl Drop for StagedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::process::CommandExt;
     use std::time::Instant;
 
     fn fixture() -> (PathBuf, Vec<Volume>, Volume, Arc<CopyQueue>) {
@@ -2044,6 +2045,8 @@ mod tests {
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)
+            // CREATE_NO_WINDOW: no console window flashes for the helper.
+            .creation_flags(0x08000000)
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
@@ -2094,6 +2097,7 @@ mod tests {
             .args(["/C", "mklink", "/J"])
             .arg(source.join("linked"))
             .arg(source.join("real"))
+            .creation_flags(0x08000000)
             .status()
             .unwrap();
         assert!(made.success());
