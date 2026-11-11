@@ -747,3 +747,19 @@
     line-height: 15px;
   }
 }
+/* Problem 11: at default heights the one-line pass summary (or the one-line restart
+   notice) must not cost the sixth folder row. While that line shows, drop the bar's
+   block padding, the line's top margin and 2px of each workspace gap (12px in all). */
+@media (min-height: 741px) {
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)):has(.copy-queue-summary, .copy-queue-problem-oneline) {
+    gap: 2px;
+  }
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue:has(.copy-queue-summary, .copy-queue-problem-oneline) {
+    padding-block: 0;
+  }
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-summary,
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-problem-oneline {
+    margin-block-start: 0;
+    line-height: 15px;
+  }
+}
