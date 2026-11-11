@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { clampedPage, describeOperation, entryActionState, isUndoShortcut, noteEditState, plural, toastDismissDelay } from './ui-rules';
+import { clampedPage, describeOperation, entryActionState, isUndoShortcut, migrateNowCopySuffix, noteEditState, plural, toastDismissDelay } from './ui-rules';
 import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
 import type { JournalExport } from './journal-export';
 import { categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
@@ -1965,9 +1965,9 @@ export default function App() {
         <div className="selected-title"><div className="selected-icon">{selectedEntry?.kind === 'file' ? <File size={26}/> : selectedEntry?.kind === 'link' ? <Link2 size={26}/> : <Folder size={26}/>}</div><div><h2 title={selectedPath ?? ''}>{selectedPath ? baseName(selectedPath) : 'Select a folder'}</h2><p title={selectedPath ?? ''}>{selectedPath}</p></div></div>
         <div className="review-location-row">{selectedPath === view.path ? <span>Reviewing this folder itself</span> : <button className="text-button" onClick={() => updateView({ selectedPath: null }, true)}><ArrowLeft size={13}/>Review this folder instead</button>}{detailsLoading && <LoaderCircle size={13} className="spin" aria-label="Reading decision"/>}</div>
         <button className={`decision-picker-trigger status-${effective.status}`} aria-haspopup="dialog" aria-expanded={showDecisionPicker}
-          disabled={classificationUnavailable} title={selectedActions.reason ?? undefined} aria-disabled={selectedMarkPending || undefined}
+          disabled={classificationUnavailable} title={selectedActions.reason ?? (effective.status === 'migrate-now' ? migrateNowCopySuffix(effective.copyState).tooltip ?? undefined : undefined)} aria-disabled={selectedMarkPending || undefined}
           onClick={() => { if (!selectedMarkPending) setShowDecisionPicker(true); }}>
-          <ActiveIcon size={20}/><span><strong>{effective.manualEvidence === 'mirror-verified' ? reviewStatusLabel(effective) : LABELS[effective.status]}{effective.status === 'migrate-now' ? ' · pending' : ''}</strong>
+          <ActiveIcon size={20}/><span><strong>{effective.manualEvidence === 'mirror-verified' ? reviewStatusLabel(effective) : LABELS[effective.status]}{effective.status === 'migrate-now' ? migrateNowCopySuffix(effective.copyState).suffix : ''}</strong>
             {selectedMark ? <MarkSaveBadge key={selectedMark.phase} feedback={selectedMark}/> : <small>Change decision</small>}</span><ChevronRight size={17}/>
         </button>
         <button className={`context-summary ${details?.exists === false || effective.stale || incompleteRollup ? 'warning' : ''}`} onClick={() => setShowContext(true)} title={contextSummary}><Info size={14}/><span>{contextSummary}</span><ChevronRight size={13}/></button>

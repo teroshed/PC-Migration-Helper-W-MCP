@@ -517,3 +517,11 @@ test('parseEntry keeps the unsupported-name flag only when the backend sets it',
   assert.equal(flagged.unsupportedName, true);
   assert.equal(flagged.problem, 'This name cannot be reviewed or saved: x');
 });
+
+test('copyState on an effective status is kept only for the two known values', () => {
+  const base = { status: 'migrate-now', own: true, stale: false, mixed: 0 };
+  assert.equal(parseEffective({ ...base, copyState: 'checked' }).copyState, 'checked');
+  assert.equal(parseEffective({ ...base, copyState: 'pending' }).copyState, 'pending');
+  for (const bad of ['done', '', null, 1, true, undefined]) assert.equal('copyState' in parseEffective({ ...base, copyState: bad }), false);
+  assert.equal('copyState' in parseEffective(base), false);
+});

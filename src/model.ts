@@ -67,6 +67,7 @@ interface RollupCoverage {
 }
 type Rollup = { childCount: number; coverage?: RollupCoverage } &
   ({ kind: 'unanimous'; status: Status } | { kind: 'mixed' } | { kind: 'unknown' });
+export type CopyState = 'checked' | 'pending';
 export interface Effective {
   status: Status;
   own: boolean;
@@ -75,6 +76,7 @@ export interface Effective {
   mixed: number;
   originalStatus: string | null;
   manualEvidence?: 'mirror-verified';
+  copyState?: CopyState;
   rollup?: Rollup;
 }
 export interface Entry {
@@ -237,7 +239,8 @@ export function parseEffective(value: unknown): Effective {
   if (!isStatus(v.status) || typeof v.own !== 'boolean' || typeof v.stale !== 'boolean' || typeof v.mixed !== 'number') throw new Error('Invalid native classification response.');
   const rollup = parseRollup(v.rollup);
   return { status: v.status, own: v.own, stale: v.stale, mixed: v.mixed, inheritedFrom: typeof v.inheritedFrom === 'string' ? v.inheritedFrom : null, originalStatus: typeof v.originalStatus === 'string' ? v.originalStatus : null, rollup,
-    ...(v.manualEvidence === 'mirror-verified' ? { manualEvidence: v.manualEvidence } : {}) };
+    ...(v.manualEvidence === 'mirror-verified' ? { manualEvidence: v.manualEvidence } : {}),
+    ...(v.copyState === 'checked' || v.copyState === 'pending' ? { copyState: v.copyState } : {}) };
 }
 export function parseListing(value: unknown): Listing {
   const v = record(value);

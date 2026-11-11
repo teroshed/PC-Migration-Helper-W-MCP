@@ -1,4 +1,4 @@
-import type { Operation } from './model.ts';
+import type { CopyState, Operation } from './model.ts';
 // Small pure UI decisions kept out of the components so they can be unit tested.
 
 export interface NoteEditState { editable: boolean; reason: string | null }
@@ -167,4 +167,12 @@ export function describeOperation(operation: Operation, statusLabel: (status: st
       return { kind: 'other', summary: `Other change (${operation.type})`, paths: path, detail: null };
     }
   }
+}
+
+// Suffix (and tooltip) after a "Migrate now" label. Only a known copy state may be stated:
+// when the backend sent none, the app does not know and must not claim "pending".
+export function migrateNowCopySuffix(copyState: CopyState | undefined): { suffix: string; tooltip: string | null } {
+  if (copyState === 'checked') return { suffix: ' · copy checked', tooltip: 'A copy pass over this mark finished with no failures. Entries skipped on purpose (links, cloud-only files, app files) are listed in that pass\'s log.' };
+  if (copyState === 'pending') return { suffix: ' · pending', tooltip: null };
+  return { suffix: '', tooltip: null };
 }

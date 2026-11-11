@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
+import { KNOWN_SEARCH_LIMIT, UNSUPPORTED_NAME_REASON, entryActionState, POLICY_SKIP_MESSAGES, copyCountsLine, zoneLabelsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, NOTE_PREVIEW_CHARS, SUCCESS_TOAST_MS, describeOperation, cappedListNote, approveButtonText, migrateNowCopySuffix, clampedPage, ezHandledLabel, ezPrimaryButton, initialSelection, isUndoShortcut, knownResultsFooter, noteEditState, plural, toastDismissDelay } from '../src/ui-rules.ts';
 
 const base = { readOnly: false, selectedPath: 'E:\Work', detailsPath: 'E:\Work', detailsLoading: false, hasDraft: false };
 
@@ -190,4 +190,12 @@ test('entries with an unsupported name cannot be marked, group-selected, preview
   const blocked = entryActionState({ unsupportedName: true, problem: 'This name cannot be reviewed or saved: streams are not supported.' });
   assert.deepEqual(blocked, { canMark: false, canGroupSelect: false, canPreview: false, canNote: false, reason: 'This name cannot be reviewed or saved: streams are not supported.' });
   assert.equal(entryActionState({ unsupportedName: true, problem: null }).reason, UNSUPPORTED_NAME_REASON);
+});
+
+test('Migrate now suffix states only the copy state the backend reported', () => {
+  assert.deepEqual(migrateNowCopySuffix('pending'), { suffix: ' · pending', tooltip: null });
+  const checked = migrateNowCopySuffix('checked');
+  assert.equal(checked.suffix, ' · copy checked');
+  assert.equal(checked.tooltip, 'A copy pass over this mark finished with no failures. Entries skipped on purpose (links, cloud-only files, app files) are listed in that pass\'s log.');
+  assert.deepEqual(migrateNowCopySuffix(undefined), { suffix: '', tooltip: null });
 });

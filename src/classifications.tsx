@@ -1,6 +1,7 @@
 import { ArrowDownToLine, CheckCircle2, CircleHelp, Clock3, Download, FolderCheck, FolderClock, Info, LoaderCircle, Trash2, TriangleAlert } from 'lucide-react';
 import { STATUSES } from './model';
 import type { Effective, Status } from './model';
+import { migrateNowCopySuffix } from './ui-rules';
 
 export const LABELS: Record<Status, string> = {
   attention: 'Needs attention', 'migrate-now': 'Migrate now', 'last-moment': 'Migrate Last Moment',
@@ -45,9 +46,10 @@ export function StatusBadge({ effective, compact = false }: { effective: Effecti
   const rolledUp = effective.rollup;
   const Icon = rolledUp?.kind === 'unknown' && !rolledUp.coverage?.complete ? TriangleAlert
     : rolledUp?.kind === 'mixed' ? CheckCircle2 : ICONS[effective.status];
-  const label = `${reviewStatusLabel(effective)}${effective.status === 'migrate-now' && !rolledUp ? ' · pending' : ''}`;
+  const copy = effective.status === 'migrate-now' && !rolledUp ? migrateNowCopySuffix(effective.copyState) : { suffix: '', tooltip: null };
+  const label = `${reviewStatusLabel(effective)}${copy.suffix}`;
   return <span className={`status-badge status-${effective.status}${compact ? ' compact' : ''}${rolledUp?.kind === 'mixed' ? ' status-rollup-mixed' : ''}`}
-    title={rolledUp?.coverage?.problem ?? (rolledUp ? `Observed direct children · ${rolledUp.childCount.toLocaleString()}` : label)}>
+    title={rolledUp?.coverage?.problem ?? (rolledUp ? `Observed direct children · ${rolledUp.childCount.toLocaleString()}` : copy.tooltip ? `${label}. ${copy.tooltip}` : label)}>
     <Icon size={compact ? 13 : 14} aria-hidden="true" />
     <span>{label}</span>
     {effective.mixed > 0 && !rolledUp && <span className="mixed-tag">Mixed</span>}

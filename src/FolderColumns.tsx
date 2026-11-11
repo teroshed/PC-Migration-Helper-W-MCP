@@ -16,7 +16,7 @@ import { ResizeGrip } from './ReviewLayout';
 import { allocatedLabel, auditDescription, AuditProgress } from './Audit';
 import { isRestoredScroll, restoreReviewScroll, reviewActivityLabel, reviewPathKey, showReviewRow } from './ReviewActivity';
 import type { ActivityRow, ReviewActivitySnapshot } from './ReviewActivity';
-import { clampedPage, knownResultsFooter, plural } from './ui-rules';
+import { clampedPage, knownResultsFooter, migrateNowCopySuffix, plural } from './ui-rules';
 
 const AUTO_COLUMN_MAX = 520;
 let nameMeasure: CanvasRenderingContext2D | null | undefined;
@@ -444,7 +444,7 @@ export function RowClassificationMenu({ target, disabledReason, savedMark, onCho
       return <button key={status} role="menuitemradio" aria-checked={chosen} tabIndex={-1}
         disabled={disabledReason !== null} className={`row-menu-item status-${status}`} title={DESCRIPTIONS[status]}
         onClick={() => { if (chosen) onDismiss(true); else onChoose(status); }}>
-        <Icon size={17}/><span>{decisionChoiceLabel(status)}{status === 'migrate-now' ? ' · pending' : ''}</span>
+        <Icon size={17}/><span>{decisionChoiceLabel(status)}{status === 'migrate-now' && target.entry.effective.status === 'migrate-now' ? migrateNowCopySuffix(target.entry.effective.copyState).suffix : ''}</span>
         {chosen && <Check size={15}/>}
       </button>;
     })}
