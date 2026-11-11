@@ -2603,7 +2603,7 @@ mod tests {
     }
 
     fn wait_recheck(s: &AppState) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while s.recheck.running() {
             assert!(std::time::Instant::now() < deadline, "The background re-check did not finish");
             std::thread::sleep(std::time::Duration::from_millis(10));

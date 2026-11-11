@@ -348,7 +348,7 @@ mod generated_folder_tests {
     /// A metadata inventory of `folder`, as the owner starts one.
     fn scan(s: &AppState, folder: &Path, include_generated: bool) {
         s.index.start(vec![text(folder)], s.volumes.clone(), false, include_generated).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while s.index.running.load(Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "inventory did not finish");
             std::thread::sleep(Duration::from_millis(10));

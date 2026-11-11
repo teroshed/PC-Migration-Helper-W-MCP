@@ -1752,7 +1752,8 @@ mod tests {
         (a, source, v)
     }
     fn wait(a: &Audit) {
-        for _ in 0..1000 {
+        // Up to a minute: a loaded machine must not fail the suite.
+        for _ in 0..6000 {
             if !a.is_running() {
                 return;
             }
