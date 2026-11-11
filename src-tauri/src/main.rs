@@ -922,6 +922,10 @@ fn run_mutation_with(
     }
     // A proposal binds the packet revision and current review evidence in submit.
     if operation_type != "adaptiveProposal" && expected_revision != store.revision() {
+        // Still refused; an interview answer says what happened to its question meanwhile.
+        if let Some(refusal) = assistance::stale_answer_refusal(s, &store.doc, &op) {
+            return Err(refusal.into());
+        }
         return Err(
             "The app has newer saved state. Reload before editing; your edit was not applied."
                 .into(),

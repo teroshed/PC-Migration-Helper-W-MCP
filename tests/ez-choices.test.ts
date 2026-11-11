@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ALREADY_ANSWERED, childDecisionNote, choicesFor, parseChildDecisions, QUESTION_CHANGED, staleAnswerNote } from '../src/ez-choices.ts';
+import { ALREADY_ANSWERED, childDecisionNote, choicesFor, parseChildDecisions, QUESTION_CHANGED, SAVED_MEANWHILE, staleAnswerNote } from '../src/ez-choices.ts';
 import { initialSelection } from '../src/ui-rules.ts';
 
 const label = (status: string): string => ({ 'migrate-now': 'Migrate now', 'manual-pending': 'Manual backup', erase: 'To be ERASED' } as Record<string, string>)[status] ?? status;
@@ -34,4 +34,11 @@ test('a refused stale answer reads as one plain sentence', () => {
   assert.equal(staleAnswerNote(`Error: ${QUESTION_CHANGED}`), QUESTION_CHANGED);
   assert.equal(staleAnswerNote(ALREADY_ANSWERED), ALREADY_ANSWERED);
   assert.equal(staleAnswerNote('Mark rejected before save: access denied'), null);
+});
+
+test('an answer refused for a newer saved state says what happened to the question', () => {
+  assert.equal(staleAnswerNote(SAVED_MEANWHILE), SAVED_MEANWHILE);
+  assert.equal(staleAnswerNote(`Error: ${ALREADY_ANSWERED}`), ALREADY_ANSWERED);
+  // Other save paths keep their own message.
+  assert.equal(staleAnswerNote('The app has newer saved state. Reload before editing; your edit was not applied.'), null);
 });

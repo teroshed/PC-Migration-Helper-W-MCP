@@ -1107,6 +1107,32 @@ pub(crate) const QUESTION_CHANGED: &str =
 pub(crate) const ALREADY_ANSWERED: &str =
     "This question was already answered, so nothing was changed. Here is the next question.";
 
+/// Refusal for an answer sent while something else was saved: the revision fence refused it.
+pub(crate) const SAVED_MEANWHILE: &str =
+    "Something else was saved while this question was open, so your answer was not applied. Here is the current question.";
+
+/// The sentence for an answer to an interview question that the revision fence refused: it
+/// says what happened to that question in the newer saved state. None for other saves.
+pub(crate) fn stale_answer_refusal(s: &AppState, doc: &Value, op: &Value) -> Option<&'static str> {
+    let action = op["action"].as_str();
+    let answers = op["type"] == "assistAnswer" || (op["type"] == "assist" && matches!(action, Some("split" | "defer")));
+    if !answers || !op["questionId"].is_string() {
+        return None;
+    }
+    let answered = doc["history"].as_array().is_some_and(|history| history.iter()
+        .any(|event| event["assistanceQuestion"]["id"] == op["questionId"]));
+    let path = op["path"].as_str().and_then(|path| filesystem::normalize(path).ok());
+    let handled = path.as_ref().is_some_and(|path| {
+        let listed = |field: &str| saved_paths(doc, field).contains(&path.to_lowercase());
+        let decided = filesystem::identify(path, &s.volumes).is_ok_and(|(_, _, key)| {
+            let decision = &doc["decisions"][key];
+            decision.is_object() && decision["noteOnly"] != true && decision["status"] != "attention"
+        });
+        decided || listed("split") || listed("deferred")
+    });
+    Some(if answered || handled { ALREADY_ANSWERED } else { SAVED_MEANWHILE })
+}
+
 pub fn validate_question(s: &AppState, doc: &Value, op: &Value) -> Result<Value, String> {
     let current = snapshot(s, doc)?;
     let question = current["question"].clone();
@@ -1419,6 +1445,35 @@ mod tests {
         let next = current(&s)["question"].clone();
         assert!(next.is_object() && next["path"] != first["path"], "{next}");
         assert_eq!(current(&s)["question"]["id"], next["id"]);
+    }
+
+    #[test]
+    fn an_answer_refused_for_a_newer_saved_state_says_what_happened_to_its_question() {
+        let s = fixture();
+        write(&s, r"Work\Child\keep.txt");
+        write(&s, r"Other\keep.txt");
+        scope_and_inventory(&s, "Work");
+        let question = current(&s)["question"].clone();
+        let opened = document(&s).unwrap()["revision"].as_u64().unwrap();
+
+        // Something unrelated was saved: the answer is refused and says so.
+        edit(&s, "elsewhere", json!({"type":"classify","path":format!("{}\\Other",s.volumes[0].root),"status":"migrate-now"})).unwrap();
+        let before = document(&s).unwrap();
+        assert_eq!(run_mutation(&s, opened, "late-answer".into(), answer(&question, "erase")).unwrap_err(), SAVED_MEANWHILE);
+        assert_eq!(run_mutation(&s, opened, "late-skip".into(), op(&question, "defer")).unwrap_err(), SAVED_MEANWHILE);
+        assert_eq!(document(&s).unwrap(), before, "nothing was applied or retried");
+
+        // An agent decided the asked folder meanwhile: the question reads as already answered.
+        let revision = before["revision"].as_u64().unwrap();
+        run_mutation_as(&s, revision, "agent-decides".into(), json!({"type":"classify","path":question["path"],"status":"migrate-now"}),
+            MutationOrigin::Agent { basis: "user_instruction".into(), reason: "The user asked to migrate Work now".into() }).unwrap();
+        let decided = document(&s).unwrap();
+        assert_eq!(run_mutation(&s, opened, "late-answer-2".into(), answer(&question, "erase")).unwrap_err(), ALREADY_ANSWERED);
+        assert_eq!(document(&s).unwrap(), decided);
+
+        // Other saves keep the general message.
+        let refused = run_mutation(&s, opened, "late-mark".into(), json!({"type":"classify","path":question["path"],"status":"erase"})).unwrap_err();
+        assert!(refused.starts_with("The app has newer saved state."), "{refused}");
     }
 
     #[test]

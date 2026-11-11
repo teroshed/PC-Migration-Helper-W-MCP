@@ -48,8 +48,12 @@ export function childDecisionNote(choice: Choice | null, children: ChildDecision
 // was saved and the refreshed question is shown, so the owner reads one plain sentence.
 export const QUESTION_CHANGED = 'This folder changed while the question was open; here is the updated question.';
 export const ALREADY_ANSWERED = 'This question was already answered, so nothing was changed. Here is the next question.';
+// An answer sent while something else was saved (an agent's decision, another window's edit):
+// the revision check refused it and the window re-reads the interview without retrying.
+export const SAVED_MEANWHILE = 'Something else was saved while this question was open, so your answer was not applied. Here is the current question.';
 export function staleAnswerNote(error: string): string | null {
   if (error.includes(QUESTION_CHANGED)) return QUESTION_CHANGED;
   if (error.includes(ALREADY_ANSWERED)) return ALREADY_ANSWERED;
+  if (error.includes(SAVED_MEANWHILE)) return SAVED_MEANWHILE;
   return null;
 }
