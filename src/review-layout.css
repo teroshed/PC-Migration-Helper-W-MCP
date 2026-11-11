@@ -710,3 +710,30 @@
     min-height: 28px;
   }
 }
+
+/* Problem 10: the header gained an "AI request waiting" indicator next to
+   "MCP ready". Up to about 1300px the row was then too wide: the brand title
+   and the "SAFE TEST FIXTURE" badge wrapped onto extra lines (the title climbed
+   out of the top of the window) and the "Decision journal" note was squeezed
+   into a tall column of broken lines. Keep the brand and the badge on one line,
+   and, only while that indicator is showing, drop the note below 1301px, as
+   styles.css already does for every window narrower than 1001px. Below 1000px
+   the row also gets a smaller gap and side padding. No text is shrunk. */
+.app-shell.review-layout .topbar .brand,
+.app-shell.review-layout .topbar .fixture-badge {
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 1300px) {
+  .app-shell.review-layout .topbar:has(.agent-approval-indicator) .review-only {
+    display: none;
+  }
+}
+
+@media (max-width: 1000px) {
+  .app-shell.review-layout .topbar {
+    gap: 6px;
+    padding-inline: 12px;
+  }
+}
