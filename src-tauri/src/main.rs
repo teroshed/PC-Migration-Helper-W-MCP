@@ -236,9 +236,17 @@ fn recorded_effective_cached(
         if inherited.is_some() {
             status = "attention";
         } else {
+            // A listing row can carry the metadata of an older listing of its parent; compare
+            // with the entry as it is now before calling it changed (as manual-confirmed does).
             stale = decision["snapshot"]["fingerprint"]
                 .as_str()
-                .is_some_and(|f| f != e.fingerprint)
+                .is_some_and(|f| {
+                    f != e.fingerprint
+                        && !filesystem::guard_path(&e.path, &s.volumes, false).is_ok_and(|(path, _guards)| {
+                            let current = filesystem::inspect(&path);
+                            current.problem.is_none() && current.fingerprint == f
+                        })
+                })
                 || decision["decidedAt"].as_str().is_some_and(|date| {
                     !manual_backup::unchanged_since(s, &e.path, e.kind == "folder", date)
                 });
@@ -2600,6 +2608,94 @@ mod tests {
         let decided = document(&s).unwrap()["decisions"][filesystem::identify(&work.to_string_lossy(), &s.volumes).unwrap().2]["decidedAt"].as_str().unwrap().to_string();
         assert!(s.index.assertion_baseline(&work.to_string_lossy(), &decided).unwrap().is_some());
         assert_eq!(inventory_queue(&s), paused);
+    }
+
+    /// `Backed` holds a subfolder with a file. The root listing is cached (as the
+    /// window and the MCP listing cache it), then `Backed` is confirmed with `status`.
+    fn listed_and_confirmed(status: &str) -> (Arc<AppState>, PathBuf) {
+        let s = Arc::new(fixture());
+        let backed = PathBuf::from(&s.volumes[0].root).join("Backed");
+        std::fs::create_dir_all(backed.join("sub")).unwrap();
+        std::fs::write(backed.join("a.txt"), b"a").unwrap();
+        std::fs::write(backed.join("sub").join("b.txt"), b"b").unwrap();
+        observe_tree(&s, &backed);
+        listed_status(&s, &backed, true);
+        pause();
+        apply(&s, "confirm", json!({"type":"classify","path":backed.to_string_lossy(),"status":status}));
+        manual_backup::recheck_now(&s);
+        pause();
+        (s, backed)
+    }
+    /// The folder's status as its parent's listing shows it, from the cached listing
+    /// unless `refresh`.
+    fn listed_status(s: &AppState, folder: &std::path::Path, refresh: bool) -> Value {
+        let parent = folder.parent().unwrap().to_string_lossy().to_string();
+        let name = folder.file_name().unwrap().to_string_lossy().to_string();
+        let listing = list_folder_service(s, parent, refresh, String::new(), "all".into(), 0, false).unwrap();
+        listing["entries"].as_array().unwrap().iter().find(|e| e["name"] == name.as_str())
+            .unwrap_or_else(|| panic!("{name} missing: {listing}"))["effective"]["status"].clone()
+    }
+
+    #[test]
+    fn a_folder_confirmed_again_after_its_own_entries_changed_stays_current_in_a_cached_listing() {
+        for status in ASSERTIONS {
+            let (s, backed) = listed_and_confirmed(status);
+            // While monitored: a file in a subfolder removed, a file added directly in the folder.
+            let removed = backed.join("sub").join("b.txt");
+            std::fs::remove_file(&removed).unwrap();
+            s.audit.record_watch_change(&removed.to_string_lossy(), "removed").unwrap();
+            let added = backed.join("c.txt");
+            std::fs::write(&added, b"c").unwrap();
+            s.audit.record_watch_change(&added.to_string_lossy(), "created").unwrap();
+            pause();
+            assert_eq!(listed_status(&s, &backed, false), "attention", "{status}: changed while monitored");
+            apply(&s, "confirm-again", json!({"type":"classify","path":backed.to_string_lossy(),"status":status}));
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(listed_status(&s, &backed, false), status, "{status}: the cached listing predates the confirmation");
+            for attempt in 0..2 {
+                restart_gap(&s);
+                manual_backup::start_recheck(&s);
+                wait_recheck(&s);
+                assert_eq!(listed_status(&s, &backed, false), status, "{status}: restart {attempt}");
+                assert_eq!(effective_status(&s, &backed), status, "{status}: restart {attempt}, details");
+                pause();
+                apply(&s, &format!("plain-confirm-{attempt}"), json!({"type":"classify","path":backed.to_string_lossy(),"status":status}));
+                manual_backup::start_recheck(&s);
+                wait_recheck(&s);
+            }
+        }
+    }
+
+    #[test]
+    fn changes_after_confirming_again_still_show_in_a_cached_listing() {
+        for status in ASSERTIONS {
+            // An entry added directly in the folder while monitored.
+            let (s, backed) = listed_and_confirmed(status);
+            let added = backed.join("d.txt");
+            std::fs::write(&added, b"d").unwrap();
+            s.audit.record_watch_change(&added.to_string_lossy(), "created").unwrap();
+            pause();
+            assert_eq!(listed_status(&s, &backed, false), "attention", "{status}: monitored addition");
+
+            // An entry added directly in the folder while closed: its own time changed.
+            let (s, backed) = listed_and_confirmed(status);
+            restart_gap(&s);
+            std::fs::write(backed.join("d.txt"), b"d").unwrap();
+            assert_eq!(listed_status(&s, &backed, false), "attention", "{status}: addition while closed");
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(listed_status(&s, &backed, false), "attention", "{status}: addition while closed, after the re-check");
+
+            // A file removed from a subfolder while closed: found by the re-check.
+            let (s, backed) = listed_and_confirmed(status);
+            restart_gap(&s);
+            std::fs::remove_file(backed.join("sub").join("b.txt")).unwrap();
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(listed_status(&s, &backed, false), "attention", "{status}: removal while closed");
+            assert_eq!(effective_status(&s, &backed), "attention", "{status}: removal while closed, details");
+        }
     }
 
     fn wait_recheck(s: &AppState) {
