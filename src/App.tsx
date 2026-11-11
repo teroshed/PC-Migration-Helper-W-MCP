@@ -1872,7 +1872,7 @@ export default function App() {
     </aside>
     </ReviewSidebar>
     <main className="workspace">
-      <CopyQueue revision={document.revision} enabled={!readOnly} controlRef={copyControl} onNativeWrite={runNativeWrite}/>
+      <CopyQueue revision={document.revision} enabled={!readOnly} controlRef={copyControl} onNativeWrite={runNativeWrite} onPassFinished={refreshAfterExternalChange}/>
       {closeState.phase !== 'idle' && <div className="recovery-banner" role="status"><LoaderCircle size={20} className="spin"/><div>
         <strong>{closeState.phase === 'waiting' ? 'Exit is waiting for a safe checkpoint' : 'Finishing before closing'}</strong>
         <p>Pending edits stay in this window until saved. Exit stops background work at a safe checkpoint.</p>

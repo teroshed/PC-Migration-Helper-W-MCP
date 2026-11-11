@@ -239,3 +239,11 @@ export function unsupportedSelectionPanel(entry: { name: string; kind: string; u
   if (!entry?.unsupportedName) return null;
   return { name: entry.name, kind: entry.kind, problem: entry.problem || UNSUPPORTED_NAME_REASON };
 }
+
+// The copy queue is polled; the visible listings and the selected entry's details carry the
+// copy state (checked / pending), so they are re-read once when a pass stops, never per poll.
+const COPY_RUNNING_PHASES: readonly string[] = ['planning', 'running', 'copying', 'stopping'];
+const COPY_FINISHED_PHASES: readonly string[] = ['complete', 'partial', 'paused', 'failed'];
+export function copyPassFinished(previousPhase: string | null | undefined, nextPhase: string | null | undefined): boolean {
+  return Boolean(previousPhase && nextPhase) && COPY_RUNNING_PHASES.includes(previousPhase as string) && COPY_FINISHED_PHASES.includes(nextPhase as string);
+}

@@ -4,7 +4,7 @@ import { Copy, ListOrdered, Pause, TriangleAlert, X } from 'lucide-react';
 import { record } from './model';
 import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
-import { cappedListNote, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, plural, zoneLabelsLine } from './ui-rules';
+import { cappedListNote, copyCountsLine, copyFinishedNote, copyIssueKind, copyIssueTotal, copyPassFinished, plural, zoneLabelsLine } from './ui-rules';
 
 type CopyMode = 'ordered' | 'all' | 'last-moment';
 
@@ -165,8 +165,8 @@ function isDifferentFile(problem: string): boolean {
   return problem.includes('Destination already contains a different file.');
 }
 
-export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
-  revision: number; enabled: boolean; controlRef: UiControlRef;
+export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPassFinished }: {
+  revision: number; enabled: boolean; controlRef: UiControlRef; onPassFinished?: () => void;
   onNativeWrite: <T>(operation: () => Promise<T>) => Promise<T>;
 }) {
   const [queue, setQueue] = useState<QueueSnapshot | null>(null);
@@ -177,6 +177,9 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
   const [separateSource, setSeparateSource] = useState<string | null>(null);
   const [authorityReview, setAuthorityReview] = useState<QueueSnapshot | null>(null);
   const read = useRef<() => void>(() => {});
+  const lastPhase = useRef<string | null>(null);
+  const passFinished = useRef(onPassFinished);
+  passFinished.current = onPassFinished;
   const request = useRef(false);
   const armedDestination = useRef('');
   const armedSources = useRef('');
@@ -208,6 +211,9 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite }: {
           setAuto(false);
         }
         setQueue(next);
+        const previousPhase = lastPhase.current;
+        lastPhase.current = next.status.phase;
+        if (previousPhase !== null && copyPassFinished(previousPhase, next.status.phase)) passFinished.current?.();
       } catch (error) {
         if (active && enabled) {
           armedDestination.current = '';
