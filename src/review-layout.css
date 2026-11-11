@@ -652,3 +652,61 @@
     line-height: 1.1;
   }
 }
+
+/* Problem 9: short windows (940x640 and the 150% zoom of the default window,
+   947x613) lost rows again to the taller journal reminder and copy panel. Take
+   another one to four pixels out of each stacked block at heights up to 740px
+   (these values replace the ones from Problem 2 above). Every control keeps its
+   size; only the padding, gaps and minimum heights around them shrink. The copy
+   warning keeps all its lines. */
+@media (max-height: 740px) {
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) {
+    padding-block-start: 4px;
+    gap: 3px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue {
+    padding-block: 1px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-toolbar,
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-actions {
+    row-gap: 1px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue-problem {
+    margin-block-start: 2px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .backup-reminder {
+    padding-block: 1px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-heading {
+    min-height: 29px;
+    padding-block: 2px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .breadcrumbs {
+    height: 20px;
+    min-height: 20px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-tools {
+    padding-block-end: 2px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-heading {
+    height: 32px;
+    min-height: 32px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-labels {
+    height: 16px;
+    min-height: 16px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .column-footer {
+    min-height: 28px;
+  }
+}
