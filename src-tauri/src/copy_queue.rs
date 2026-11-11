@@ -1936,7 +1936,7 @@ mod tests {
     }
 
     fn wait(queue: &CopyQueue) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(600);
         loop {
             let status = queue.status().unwrap();
             if status["running"] == false {

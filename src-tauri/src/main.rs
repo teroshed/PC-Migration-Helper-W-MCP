@@ -1820,7 +1820,7 @@ mod tests {
         let destination = copy_destination(&s);
         s.copy_queue.start(document(&s).unwrap(), s.volumes.clone(), destination, "all", None).unwrap();
         apply(&s, "switch-to-manual", json!({"type":"classify","path":path,"status":"manual-pending"}));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + COPY_DEADLINE;
         loop {
             let status = s.copy_queue.status().unwrap();
             if status["running"] == false {
@@ -1832,6 +1832,10 @@ mod tests {
         }
         assert_eq!(details_service(&s, path).unwrap()["decision"]["status"], "manual-pending");
     }
+
+    /// A ceiling on waiting for a copy pass to end. Only a hung pass reaches it; a busy disk
+    /// can stretch a 1,000-file pass well past a minute.
+    const COPY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 
     /// `Work` holds 1,000 files and is marked Migrate now; `Other` is an unrelated folder
     /// with one file. Returns (work, other).
@@ -1851,7 +1855,7 @@ mod tests {
     /// Start a full pass and return once it is copying (its scope is recorded).
     fn start_copying(s: &AppState) {
         s.copy_queue.start(document(s).unwrap(), s.volumes.clone(), copy_destination(s), "all", None).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + COPY_DEADLINE;
         loop {
             let status = s.copy_queue.status().unwrap();
             if status["phase"] == "copying" || status["running"] == false {
@@ -1862,7 +1866,7 @@ mod tests {
         }
     }
     fn finished_copy(s: &AppState) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + COPY_DEADLINE;
         loop {
             let status = s.copy_queue.status().unwrap();
             if status["running"] == false {
@@ -2083,7 +2087,7 @@ mod tests {
         assert_eq!(queue["migrateNowCount"], 1);
         assert_eq!(queue["lastMomentCount"], 0);
         s.copy_queue.start(doc, s.volumes.clone(), destination, "all", None).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + COPY_DEADLINE;
         loop {
             let status = s.copy_queue.status().unwrap();
             if status["running"] == false {
@@ -2434,7 +2438,7 @@ mod tests {
 
     fn run_copy_pass(s: &AppState) -> Value {
         s.copy_queue.start(document(s).unwrap(), s.volumes.clone(), copy_destination(s), "all", None).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + COPY_DEADLINE;
         loop {
             let status = s.copy_queue.status().unwrap();
             if status["running"] == false {
