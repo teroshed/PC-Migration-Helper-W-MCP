@@ -715,7 +715,9 @@ fn pick_question(
         }
         // Look past decided parents: an explicit attention override can still be unresolved.
         reachable.extend(&dir.children);
-        if !dir.readable {
+        // A name the app cannot save a decision for is never asked about; it stays
+        // "Needs attention" in the folder listing, flagged as an unsupported name.
+        if !dir.readable || filesystem::normalize(&dir.path).is_err() {
             continue;
         }
         if resolved(s, doc, &dir.path, &confirmations) {
@@ -793,6 +795,7 @@ fn pick_question(
         s.index.each_entry(&dir.path, "", |entry| {
             if entry.kind == "file"
                 && entry.problem.is_none()
+                && filesystem::normalize(&entry.path).is_ok()
                 && !deferred.contains(&entry.path.to_lowercase())
                 && !resolved(s, doc, &entry.path, &confirmations)
             {
@@ -1487,5 +1490,37 @@ mod tests {
         assert!(child["path"].as_str().unwrap().ends_with("\\Child"));
         edit(&s, "keep-child", answer(&child, "last-moment")).unwrap();
         assert_eq!(current(&s)["question"]["path"], file);
+    }
+
+    #[test]
+    fn entries_whose_names_cannot_be_saved_are_never_asked_about() {
+        let s = fixture();
+        let normal = write(&s, "Work\\Odd\\normal.txt");
+        let odd = Path::new(&normal).parent().unwrap().to_str().unwrap().to_string();
+        // Windows accepts these names only through a verbatim path; no decision can be saved for them.
+        std::fs::write(format!(r"\\?\{odd}\trailing-dot."), b"bad").unwrap();
+        std::fs::create_dir(format!(r"\\?\{odd}\trailing-space ")).unwrap();
+        std::fs::write(format!(r"\\?\{odd}\trailing-space \inside.txt"), b"bad").unwrap();
+        scope_and_inventory(&s, "Work");
+        let mut asked = Vec::new();
+        for step in 0..8 {
+            let view = current(&s);
+            if view["phase"] != "question" {
+                break;
+            }
+            let question = view["question"].clone();
+            let path = question["path"].as_str().unwrap().to_string();
+            asked.push(path.clone());
+            assert!(filesystem::normalize(&path).is_ok(), "asked about {path}");
+            let operation = if question["kind"] == "folder" { op(&question, "split") } else { answer(&question, "last-moment") };
+            edit(&s, &format!("step-{step}"), operation).unwrap();
+        }
+        assert!(asked.contains(&normal), "{asked:?}");
+        let done = current(&s);
+        assert_eq!(done["phase"], "complete", "{asked:?}");
+        // The scope summary still counts them: the file among its files, and the folder
+        // (which the inventory cannot enumerate) as a coverage gap.
+        assert_eq!(done["files"], 2, "{done}");
+        assert_eq!(done["gaps"], 1, "{done}");
     }
 }
