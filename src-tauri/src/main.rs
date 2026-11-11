@@ -45,6 +45,8 @@ struct AppState {
     watcher_fault: Arc<Mutex<Option<String>>>,
     monitoring: Arc<manual_backup::Monitoring>,
     recheck: manual_backup::Recheck,
+    /// This state's own handle, so a save can start background work. Unset in tests.
+    this: std::sync::OnceLock<std::sync::Weak<AppState>>,
     exclusions: Vec<String>,
     data_path: PathBuf,
     fixture: bool,
@@ -154,7 +156,7 @@ fn ensure_watcher(state: &AppState) {
             *running = Some(handle);
             if prior_observations {
                 for root in roots {
-                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once everything the app reads in its folder is unchanged, or after a checksum comparison finds no change. Generated folders the app does not read (node_modules, caches, build output) are not part of this check; only their presence and their own entry in the parent folder are compared. A changed or unreadable folder stays in Needs attention.") {
+                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once everything the app reads in its folder is unchanged since the app re-read that folder after you confirmed it, or after a checksum comparison finds no change. A mark confirmed so shortly before this interval that the app had not finished re-reading its folder stays in Needs attention until you confirm it again. Generated folders the app does not read (node_modules, caches, build output) are not part of this check; only their presence and their own entry in the parent folder are compared. A changed or unreadable folder stays in Needs attention.") {
                         if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); }
                     }
                 }
@@ -1188,6 +1190,13 @@ fn run_mutation_with(
     if let Some((kind, path)) = activity {
         s.review.activity(kind, &path, saved["revision"].as_u64());
     }
+    if classification_changed {
+        // A saved folder backup assertion needs a metadata baseline as recent as itself.
+        drop(guard);
+        if let Some(state) = s.this.get().and_then(std::sync::Weak::upgrade) {
+            manual_backup::start_recheck(&state);
+        }
+    }
     Ok(saved)
 }
 /// A save the window makes while applying an agent's UI command (`bridge_id`) is recorded as
@@ -1675,6 +1684,7 @@ fn main() {
         watcher_fault: Arc::new(Mutex::new(None)),
         monitoring: Arc::default(),
         recheck: manual_backup::Recheck::default(),
+        this: std::sync::OnceLock::new(),
         exclusions,
         data_path,
         fixture: fixture.is_some(),
@@ -1690,6 +1700,7 @@ fn main() {
         copy_control: Mutex::new(()),
         copy_inspection_only,
     });
+    let _ = state.this.set(Arc::downgrade(&state));
     tauri::Builder::default()
         .manage(state.clone())
         .on_window_event(|_window, event| {
@@ -2016,6 +2027,10 @@ mod tests {
         );
         let original_time = std::fs::metadata(&leaf).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        // Changed while the app was closed: a watcher would have reported a change made
+        // while it ran. Same size and time, so only the digest shows it.
+        s.audit.record_watch_gap("", "Fixture: the app was closed and reopened").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
         std::fs::write(&leaf, b"after!").unwrap();
         std::fs::File::options()
             .write(true)
@@ -2128,6 +2143,7 @@ mod tests {
         pause();
         apply(&s, &format!("assert-{status}"), json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
         assert_eq!(effective_status(&s, &work), status);
+        manual_backup::recheck_now(&s); // the baseline walk saving a mark starts
         pause();
         (s, work)
     }
@@ -2363,6 +2379,8 @@ mod tests {
             let file = work.join("Child").join("kept.txt");
             let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
             pause();
+            // Changed while the app was closed (a change while monitored is a watcher event).
+            restart_gap(&s);
             std::fs::write(&file, b"KEPT").unwrap(); // same size, different bytes
             std::fs::File::options().write(true).open(&file).unwrap()
                 .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
@@ -2417,6 +2435,171 @@ mod tests {
             s.audit.record_watch_change(&scratch.join("kept.txt").to_string_lossy(), "modified").unwrap();
             assert_eq!(effective_status(&s, &work), status, "{status}");
         }
+    }
+
+    /// The verifier's flow: a confirmed folder is edited while monitored, then
+    /// confirmed again. Watcher rows are recorded here as the live watcher records them.
+    fn edited_and_reconfirmed(status: &str) -> (Arc<AppState>, PathBuf) {
+        use std::io::Write;
+        let s = fixture();
+        let work = PathBuf::from(&s.volumes[0].root).join("Work");
+        std::fs::write(work.join("content.txt"), b"same bytes").unwrap();
+        std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+        observe_tree(&s, &work);
+        audit_control_service(&s, "start", "all", None).unwrap();
+        wait_audit(&s);
+        pause();
+        let s = Arc::new(s);
+        let mark = |id: &str| apply(&s, id, json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
+        mark("first-mark");
+        manual_backup::start_recheck(&s); // what saving a mark starts in the app
+        wait_recheck(&s);
+        pause();
+        let watched = |path: PathBuf, kind: &str| s.audit.record_watch_change(&path.to_string_lossy(), kind).unwrap();
+        std::fs::OpenOptions::new().append(true).open(work.join("content.txt")).unwrap()
+            .write_all(b" appended").unwrap();
+        watched(work.join("content.txt"), "modified");
+        std::fs::rename(work.join("Child").join("kept.txt"), work.join("Child").join("renamed.txt")).unwrap();
+        watched(work.join("Child").join("kept.txt"), "renamed-from");
+        watched(work.join("Child").join("renamed.txt"), "renamed-to");
+        std::fs::write(work.join("Child").join("added.txt"), b"new").unwrap();
+        watched(work.join("Child").join("added.txt"), "created");
+        pause();
+        assert_eq!(effective_status(&s, &work), "attention", "{status}: edited while monitored");
+        mark("re-mark");
+        assert_eq!(effective_status(&s, &work), status, "{status}: confirmed again");
+        manual_backup::start_recheck(&s);
+        wait_recheck(&s);
+        pause();
+        (s, work)
+    }
+
+    #[test]
+    fn a_folder_confirmed_again_after_edits_stays_current_through_restarts() {
+        for status in ASSERTIONS {
+            let (s, work) = edited_and_reconfirmed(status);
+            for restart in 0..3 {
+                restart_gap(&s);
+                manual_backup::start_recheck(&s);
+                wait_recheck(&s);
+                assert_eq!(effective_status(&s, &work), status, "{status}: restart {restart} and the background re-check");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_confirmed_again_after_edits_stays_current_through_checksum_passes_and_restarts() {
+        for status in ASSERTIONS {
+            let (s, work) = edited_and_reconfirmed(status);
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), status, "{status}: a checksum pass finds only pre-confirmation edits");
+            for restart in 0..3 {
+                restart_gap(&s);
+                manual_backup::start_recheck(&s);
+                wait_recheck(&s);
+                assert_eq!(effective_status(&s, &work), status, "{status}: restart {restart} and the background re-check");
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_change_after_confirming_again_is_still_found_by_every_route() {
+        for status in ASSERTIONS {
+            // While monitored: the watcher event.
+            let (s, work) = edited_and_reconfirmed(status);
+            std::fs::write(work.join("Child").join("added.txt"), b"changed after").unwrap();
+            s.audit.record_watch_change(&work.join("Child").join("added.txt").to_string_lossy(), "modified").unwrap();
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: monitored change");
+
+            // While closed, found by the background re-check against the baseline.
+            let (s, work) = edited_and_reconfirmed(status);
+            restart_gap(&s);
+            std::fs::write(work.join("Child").join("late.txt"), b"added while closed").unwrap();
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: change while closed, re-check");
+
+            // While closed, same size and time: only a checksum pass can see it.
+            let (s, work) = edited_and_reconfirmed(status);
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            restart_gap(&s);
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(effective_status(&s, &work), status, "{status}: nothing changed yet");
+            let file = work.join("content.txt");
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            let length = std::fs::metadata(&file).unwrap().len() as usize;
+            restart_gap(&s);
+            std::fs::write(&file, vec![b'x'; length]).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(effective_status(&s, &work), status, "{status}: metadata alone cannot see it");
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: the digest changed after the gap");
+        }
+    }
+
+    #[test]
+    fn exit_before_the_baseline_walk_leaves_the_next_gap_unproven_until_confirmed_again() {
+        for status in ASSERTIONS {
+            let s = Arc::new(fixture());
+            let work = PathBuf::from(&s.volumes[0].root).join("Work");
+            std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+            observe_tree(&s, &work);
+            pause();
+            let mark = |id: &str| apply(&s, id, json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
+            mark("mark-then-exit");
+            let decided = |s: &AppState| document(s).unwrap()["decisions"][filesystem::identify(&work.to_string_lossy(), &s.volumes).unwrap().2]["decidedAt"].as_str().unwrap().to_string();
+            // Exit requested before the walk ran: it stops without a baseline.
+            let ticket = background::begin_exit(&s).unwrap()["ticket"].as_u64().unwrap();
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            background::cancel_exit(&s, ticket).unwrap();
+            assert_eq!(s.index.assertion_baseline(&work.to_string_lossy(), &decided(&s)).unwrap(), None);
+            restart_gap(&s);
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: no baseline before the gap");
+
+            pause();
+            mark("mark-again");
+            manual_backup::start_recheck(&s);
+            wait_recheck(&s);
+            assert!(s.index.assertion_baseline(&work.to_string_lossy(), &decided(&s)).unwrap().is_some());
+            for restart in 0..2 {
+                restart_gap(&s);
+                manual_backup::start_recheck(&s);
+                wait_recheck(&s);
+                assert_eq!(effective_status(&s, &work), status, "{status}: restart {restart}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_baseline_walk_leaves_a_paused_inventory_queue_alone() {
+        let s = Arc::new(fixture());
+        let work = PathBuf::from(&s.volumes[0].root).join("Work");
+        observe_tree(&s, &work);
+        let root = s.volumes[0].root.clone();
+        s.index.connect().unwrap().execute(
+            "INSERT INTO queue(path,state,priority) VALUES(?1,'done',0),(?2,'pending',0)",
+            rusqlite::params![root, format!("{root}\\Other")],
+        ).unwrap();
+        s.index.connect().unwrap().execute("UPDATE meta SET value=?1 WHERE key='scan'",
+            [json!({"status":"paused","roots":[root],"includeGenerated":false,"processed":1}).to_string()]).unwrap();
+        let paused = inventory_queue(&s);
+        pause();
+        apply(&s, "mark", json!({"type":"classify","path":work.to_string_lossy(),"status":"on-external"}));
+        manual_backup::start_recheck(&s);
+        wait_recheck(&s);
+        let decided = document(&s).unwrap()["decisions"][filesystem::identify(&work.to_string_lossy(), &s.volumes).unwrap().2]["decidedAt"].as_str().unwrap().to_string();
+        assert!(s.index.assertion_baseline(&work.to_string_lossy(), &decided).unwrap().is_some());
+        assert_eq!(inventory_queue(&s), paused);
     }
 
     fn wait_recheck(s: &AppState) {
@@ -2635,6 +2818,7 @@ mod tests {
             watcher_fault: Arc::new(Mutex::new(None)),
             monitoring: Arc::default(),
             recheck: manual_backup::Recheck::default(),
+            this: std::sync::OnceLock::new(),
             exclusions: Vec::new(),
             data_path,
             fixture: true,

@@ -156,6 +156,12 @@ impl Audit {
                 db.execute(&format!("ALTER TABLE {table} ADD COLUMN first_seen_at TEXT"), [])
                     .map_err(error)?;
             }
+            // When a digest last differed from the previous one while size, modified time
+            // and identity stayed the same: the one change metadata cannot date.
+            if table == "files" && !names.iter().any(|n| n == "content_changed_at") {
+                db.execute("ALTER TABLE files ADD COLUMN content_changed_at TEXT", [])
+                    .map_err(error)?;
+            }
         }
         db.execute(
             "INSERT OR IGNORE INTO meta VALUES('changeSequence','0')",
@@ -938,6 +944,18 @@ impl Audit {
                     || old.identity != result.identity
                     || old.mtime != result.mtime
                     || old.logical != result.logical;
+                // Discovery in this run already brought identity, size and time up to date
+                // and stamped changed_at if any of them differed from the previous pass.
+                let content_only = old.digest.as_ref().is_some_and(|old| old != digest)
+                    && old.identity == result.identity
+                    && old.mtime == result.mtime
+                    && old.logical == result.logical
+                    && tx.query_row("SELECT changed_at<=(SELECT started_at FROM runs WHERE id=?2) FROM files WHERE id=?1",
+                        params![result.id, run], |r| r.get::<_, bool>(0)).map_err(error)?;
+                if content_only {
+                    tx.execute("UPDATE files SET content_changed_at=?2 WHERE id=?1", params![result.id, at])
+                        .map_err(error)?;
+                }
                 let newly_observed = old.digest.is_none() && old.first_run == run;
                 values[0] += 1;
                 values[2] += result.logical - old.logical;
@@ -1294,36 +1312,45 @@ impl Audit {
         }
         Ok(false)
     }
-    /// Observed source changes at or below `path` after `since`: audit rows that differ
-    /// from an earlier audit record, and live watcher events. A first audit observation
-    /// (changed_at still equal to first_seen_at) has nothing to differ from and is not a
-    /// change here; while monitoring runs without a gap, anything new since `since`
-    /// raised its own watcher event. Unlike `changed_below`, an unobserved interval
-    /// (coverage gap) is not a change here; `gap_since` reports it separately. Watcher
-    /// events strictly inside one of `unread` (generated folders the app does not read)
-    /// are not part of this check; an event for such a folder itself still is.
+    /// Source changes at or below `path` after `since` reported by live monitoring:
+    /// watcher events other than coverage gaps. While monitoring runs without a gap,
+    /// the watcher dates every change. A difference the inventory or the checksum
+    /// audit finds later is stamped when it was found, not when it happened, so those
+    /// stamps are judged separately (`differs_after`, `content_changed_after`). Events
+    /// strictly inside one of `unread` (generated folders the app does not read) are
+    /// not part of this check; an event for such a folder itself still is.
     pub(crate) fn changed_since(&self, path: &str, since: &str, unread: &[String]) -> Result<bool, String> {
         let db = self.connect()?;
         let (low, high) = prefix_range(path);
-        if !unread.is_empty() {
-            let mut q = db.prepare("SELECT path FROM watch_changes WHERE changed_at>?1 AND kind<>'coverage-gap' AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE))").map_err(error)?;
-            for row in q.query_map(params![since, path, low, high], |r| r.get::<_, String>(0)).map_err(error)? {
-                let changed = row.map_err(error)?;
-                if !unread.iter().any(|folder| filesystem::under(&changed, folder) && !filesystem::under(folder, &changed)) {
-                    return Ok(true);
-                }
-            }
-        }
-        for table in ["files", "dirs", "watch_changes"] {
-            if table == "watch_changes" && !unread.is_empty() {
-                continue;
-            }
-            let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)){} LIMIT 1",if table=="watch_changes"{" AND kind<>'coverage-gap'"}else{" AND (first_seen_at IS NULL OR changed_at<>first_seen_at)"});
-            if db.query_row(&sql, params![since, path, low, high], |r| r.get::<_, i64>(0)).optional().map_err(error)?.is_some() {
+        let mut q = db.prepare("SELECT path FROM watch_changes WHERE changed_at>?1 AND kind<>'coverage-gap' AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE))").map_err(error)?;
+        for row in q.query_map(params![since, path, low, high], |r| r.get::<_, String>(0)).map_err(error)? {
+            let changed = row.map_err(error)?;
+            if !unread.iter().any(|folder| filesystem::under(&changed, folder) && !filesystem::under(folder, &changed)) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+    /// Whether the audit found, after `after`, a file or folder at or below `path` that
+    /// differs from its earlier audit record (metadata, content, absence or a failed
+    /// read). A first observation has nothing to differ from and is not counted.
+    pub(crate) fn differs_after(&self, path: &str, after: &str) -> Result<bool, String> {
+        let db = self.connect()?;
+        let (low, high) = prefix_range(path);
+        for table in ["files", "dirs"] {
+            let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (first_seen_at IS NULL OR changed_at<>first_seen_at) AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)) LIMIT 1");
+            if db.query_row(&sql, params![after, path, low, high], |r| r.get::<_, i64>(0)).optional().map_err(error)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Whether the audit found, after `after`, a file at or below `path` whose digest
+    /// differs from the previous one while its size, modified time and identity did not:
+    /// a change no metadata comparison can see or date.
+    pub(crate) fn content_changed_after(&self, path: &str, after: &str) -> Result<bool, String> {
+        let (low, high) = prefix_range(path);
+        Ok(self.connect()?.query_row("SELECT 1 FROM files WHERE content_changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)) LIMIT 1",params![after,path,low,high],|r|r.get::<_,i64>(0)).optional().map_err(error)?.is_some())
     }
     /// Time of the newest unobserved interval recorded after `since` that covers
     /// `path`: a gap at the path, at an ancestor (a whole watched root) or below it.

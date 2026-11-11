@@ -79,6 +79,9 @@ impl Index {
         if !has_priority {
             db.execute("ALTER TABLE queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0", []).map_err(error)?;
         }
+        // One row per asserted folder: when a complete metadata re-observation of its
+        // subtree finished after the assertion made at decided_at, with no gap between.
+        db.execute("CREATE TABLE IF NOT EXISTS assertion_baselines(path TEXT PRIMARY KEY COLLATE NOCASE,decided_at TEXT NOT NULL,completed_at TEXT NOT NULL)", []).map_err(error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS queue_priority_rules(path TEXT PRIMARY KEY COLLATE NOCASE,defer INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS queue_priority_order ON queue(state,priority,length(path),path);").map_err(error)?;
         Ok(s)
@@ -279,6 +282,17 @@ impl Index {
             }
         }
         Ok(false)
+    }
+    /// When the metadata baseline for the assertion on `path` made at `decided_at`
+    /// was completed, if it was.
+    pub(crate) fn assertion_baseline(&self, path: &str, decided_at: &str) -> Result<Option<String>, String> {
+        self.connect()?.query_row("SELECT completed_at FROM assertion_baselines WHERE path=?1 AND decided_at=?2",
+            params![path, decided_at], |r| r.get(0)).optional().map_err(error)
+    }
+    /// Record that baseline, replacing the one of any earlier assertion on `path`.
+    pub(crate) fn record_assertion_baseline(&self, path: &str, decided_at: &str, completed_at: &str) -> Result<(), String> {
+        self.connect()?.execute("INSERT INTO assertion_baselines VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET decided_at=?2,completed_at=?3",
+            params![path, decided_at, completed_at]).map(|_| ()).map_err(error)
     }
     /// Folders strictly below `path` that the latest inventory recorded as skipped
     /// generated folders (the record `skipped_ancestor` reads).

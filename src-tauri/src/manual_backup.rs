@@ -37,12 +37,21 @@ impl Monitoring {
     }
 }
 
-/// Whether a backup assertion at `path` made at `asserted_at` is still supported, apart
-/// from the live fingerprint each caller compares: live monitoring is running, nothing
-/// changed at or below the path since then, and every unobserved interval (gap) since
-/// then is covered. For a folder, a gap is covered by a complete metadata re-observation
-/// or checksum pass of the whole scope after it; for a file or link, the caller's live
-/// fingerprint comparison is that evidence.
+/// Whether a backup assertion at `path` made at `asserted_at` (D) is still supported,
+/// apart from the live fingerprint each caller compares.
+///
+/// - Live monitoring must be running for the path, with no retained fault, and must
+///   not exclude it; a watcher event at or below the path after D is a change.
+/// - With no unobserved interval (gap) since D, the watcher is the arbiter: every
+///   change after D raised an event. A difference the inventory or the checksum audit
+///   finds later is stamped when it was found, so without an event it predates D.
+/// - After a gap G, a digest change with unchanged metadata found after G cannot be
+///   dated and counts. A file is otherwise judged by its live fingerprint. A folder is
+///   covered by metadata when its baseline (a complete re-observation finished after D
+///   with no gap in between, at T_b) precedes G, nothing differs from that baseline, and
+///   the whole subtree was re-observed after G; or by content when a checksum pass after
+///   G completely covered it, recorded nothing new since D, and neither the audit nor
+///   the inventory found any difference after G.
 pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_at: &str) -> bool {
     (|| -> Result<bool, String> {
         // Changes inside a folder excluded from the change log are not observed, so an
@@ -57,7 +66,6 @@ pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_a
         if s.watcher_fault.lock().map_err(error)?.is_some()
             || !s.monitoring.covers(path)
             || s.audit.change_log_excluded(path)
-            || s.index.changed_below(path, asserted_at)?
             || s.audit.changed_since(path, asserted_at, &unread)?
         {
             return Ok(false);
@@ -65,18 +73,34 @@ pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_a
         let Some(gap) = s.audit.gap_since(path, asserted_at)? else {
             return Ok(true);
         };
-        Ok(!folder
-            || s.index.observed_after(path, &gap)?
-            || s.audit.checksum_complete_after(path, &gap, asserted_at)?)
+        if s.audit.content_changed_after(path, &gap)? {
+            return Ok(false);
+        }
+        if !folder {
+            return Ok(true);
+        }
+        if let Some(baseline) = s.index.assertion_baseline(path, asserted_at)? {
+            if baseline < gap
+                && !s.index.changed_below(path, &baseline)?
+                && s.index.observed_after(path, &gap)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(s.audit.checksum_complete_after(path, &gap, asserted_at)?
+            && !s.audit.differs_after(path, &gap)?
+            && !s.index.changed_below(path, &gap)?)
     })()
     .unwrap_or(false)
 }
 
-/// The background re-check that follows a recorded gap. Exit cancels it.
+/// The background walk that brings a folder assertion's metadata baseline up to date
+/// after it is saved, and re-observes asserted folders after a gap. Exit cancels it.
 #[derive(Default)]
 pub struct Recheck {
     cancel: AtomicBool,
     running: AtomicBool,
+    again: AtomicBool,
 }
 
 impl Recheck {
@@ -123,82 +147,129 @@ fn asserted_scopes(s: &AppState) -> Vec<(String, String)> {
     scopes
 }
 
-/// After a gap is recorded, re-observe the metadata of every folder below each folder
-/// backup assertion that the gap left unproven, so an unchanged folder recovers without
-/// the owner scanning it. Only folders observed before are re-read, one at a time with
-/// the existing single-directory observation, never through the inventory queue. It
-/// does nothing without assertions, yields to a running inventory, and stops when Exit
-/// is requested.
+/// Re-observe the metadata of asserted folders in the background, one already-observed
+/// folder at a time with the existing single-directory observation, never through the
+/// inventory queue and never inside skipped generated folders. Two cases:
+/// - an assertion saved since its last baseline: walk its subtree and, if the walk
+///   completed with no gap since the assertion, record the baseline (T_b);
+/// - a gap after a recorded baseline that left the folder unproven: walk it again.
+/// Started at launch and after every saved classification. It does nothing without
+/// assertions, yields to a running inventory, and stops when Exit is requested. A
+/// request while a walk runs makes that walk go round once more.
 pub fn start_recheck(state: &crate::Shared) {
-    if crate::healthy_owner(state).is_err() {
+    if crate::healthy_owner(state).is_err() || asserted_scopes(state).is_empty() {
         return;
     }
-    let scopes = asserted_scopes(state);
-    if scopes.is_empty() || state.recheck.running.swap(true, Ordering::SeqCst) {
+    state.recheck.again.store(true, Ordering::SeqCst);
+    if state.recheck.running.swap(true, Ordering::SeqCst) {
         return;
     }
     state.recheck.cancel.store(false, Ordering::SeqCst);
     let s = state.clone();
     let spawned = std::thread::Builder::new()
         .name("migration-assertion-recheck".into())
-        .spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recheck(&s, scopes)));
+        .spawn(move || loop {
+            while s.recheck.again.swap(false, Ordering::SeqCst) && !s.recheck.cancel.load(Ordering::SeqCst) {
+                let scopes = asserted_scopes(&s);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recheck(&s, scopes)));
+            }
             s.recheck.running.store(false, Ordering::SeqCst);
+            // A request that arrived after the last round and found the walk still running.
+            if !s.recheck.again.load(Ordering::SeqCst) || s.recheck.running.swap(true, Ordering::SeqCst) {
+                break;
+            }
         });
     if spawned.is_err() {
         state.recheck.running.store(false, Ordering::SeqCst);
     }
 }
 
-fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
+enum Walk {
+    Completed,
+    Unreadable,
+    Stopped,
+}
+
+/// Re-read every already-observed folder at or below `scope`.
+fn walk(s: &AppState, scope: &str) -> Walk {
     let cancel = &s.recheck.cancel;
-    let mut walked: Vec<String> = Vec::new();
-    for (scope, asserted_at) in scopes {
-        let eligible = (|| -> Result<bool, String> {
-            if walked.iter().any(|done| filesystem::under(&scope, done)) {
-                return Ok(false);
-            }
-            let (path, _guards) = filesystem::guard_path(&scope, &s.volumes, false)?;
-            if filesystem::inspect(&path).kind != "folder" {
-                return Ok(false);
-            }
-            let Some(gap) = s.audit.gap_since(&scope, &asserted_at)? else {
-                return Ok(false);
-            };
-            Ok(!s.index.changed_below(&scope, &asserted_at)? && !s.index.observed_after(&scope, &gap)?)
-        })();
-        if eligible != Ok(true) {
-            continue;
+    let mut last = String::new();
+    loop {
+        let Ok(batch) = s.index.observed_folders(scope, &last, 256) else {
+            return Walk::Unreadable;
+        };
+        if batch.is_empty() {
+            return Walk::Completed;
         }
-        walked.push(scope.clone());
-        let mut last = String::new();
-        'scope: loop {
-            let Ok(batch) = s.index.observed_folders(&scope, &last, 256) else {
-                break;
+        for folder in batch {
+            if cancel.load(Ordering::SeqCst) {
+                return Walk::Stopped;
+            }
+            // Exit waits for open observations and refuses new ones once requested.
+            let Ok(_observation) = s.background.observe() else {
+                return Walk::Stopped;
             };
-            if batch.is_empty() {
-                break;
-            }
-            for folder in batch {
-                if cancel.load(Ordering::SeqCst) {
-                    return;
+            match s.index.refresh_outside_scan(&folder, &s.volumes, cancel) {
+                Ok(()) => {}
+                Err(problem) if problem == "Paused" || problem == crate::index::SCAN_OWNS_ENUMERATION => {
+                    return Walk::Stopped
                 }
-                // Exit waits for open observations and refuses new ones once requested.
-                let Ok(_observation) = s.background.observe() else {
-                    return;
-                };
-                match s.index.refresh_outside_scan(&folder, &s.volumes, cancel) {
-                    Ok(()) => {}
-                    Err(problem) if problem == "Paused" || problem == crate::index::SCAN_OWNS_ENUMERATION => return,
-                    // A folder that cannot be re-read leaves this assertion unproven.
-                    Err(_) => break 'scope,
-                }
-                last = folder;
+                // A folder that cannot be re-read leaves this assertion unproven.
+                Err(_) => return Walk::Unreadable,
             }
+            last = folder;
         }
     }
 }
 
+/// One round of the background walk on the calling thread, as saving a mark starts it.
+#[cfg(test)]
+pub(crate) fn recheck_now(s: &AppState) {
+    recheck(s, asserted_scopes(s));
+}
+
+fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
+    let mut walked: Vec<String> = Vec::new();
+    for (scope, asserted_at) in scopes {
+        let task = (|| -> Result<Option<bool>, String> {
+            let (path, _guards) = filesystem::guard_path(&scope, &s.volumes, false)?;
+            if filesystem::inspect(&path).kind != "folder" {
+                return Ok(None);
+            }
+            let baseline = s.index.assertion_baseline(&scope, &asserted_at)?;
+            Ok(match (s.audit.gap_since(&scope, &asserted_at)?, baseline) {
+                (None, None) => Some(true),
+                (Some(gap), Some(baseline)) => (baseline < gap
+                    && !s.index.changed_below(&scope, &baseline)?
+                    && !s.index.observed_after(&scope, &gap)?)
+                    .then_some(false),
+                _ => None,
+            })
+        })();
+        let Ok(Some(establish)) = task else {
+            continue;
+        };
+        let covered = walked.iter().any(|done| filesystem::under(&scope, done));
+        if !covered {
+            match walk(s, &scope) {
+                Walk::Completed => walked.push(scope.clone()),
+                Walk::Unreadable => continue,
+                Walk::Stopped => return,
+            }
+        } else if !establish {
+            continue;
+        }
+        // The baseline holds only if nothing went unobserved between D and its end.
+        let unbroken = (|| -> Result<bool, String> {
+            Ok(s.watcher_fault.lock().map_err(error)?.is_none()
+                && s.monitoring.covers(&scope)
+                && s.audit.gap_since(&scope, &asserted_at)?.is_none())
+        })();
+        if establish && unbroken == Ok(true) {
+            let _ = s.index.record_assertion_baseline(&scope, &asserted_at, &crate::store::now());
+        }
+    }
+}
 /// Results are shared only during one read/planning operation, so later watcher
 /// events or source observations are always checked by the next operation. The
 /// second field holds that operation's copy completion of Migrate now marks.
@@ -310,6 +381,7 @@ mod generated_folder_tests {
         crate::tests::apply(s, &format!("assert-{status_name}"),
             json!({"type":"classify","path":text(work),"status":status_name}));
         assert_eq!(status(s, work), status_name);
+        recheck_now(s); // the baseline walk saving a mark starts
     }
     fn rows_beneath(s: &AppState, folder: &Path) -> Vec<(String, Option<String>, Option<String>)> {
         let db = s.index.connect().unwrap();
@@ -430,10 +502,11 @@ mod generated_folder_tests {
             let modules = work.join("node_modules");
             assert!(s.index.skipped_ancestor(&text(&modules)).unwrap());
             let s = Arc::new(s);
-            assert_work(&s, &work, name);
-            gap(&s);
             let untouched = rows_beneath(&s, &modules);
             assert_eq!(untouched.len(), 2, "node_modules and pkg rows from the earlier scan");
+            assert_work(&s, &work, name); // includes the baseline walk
+            assert_eq!(rows_beneath(&s, &modules), untouched, "{name}: the baseline walk read nothing inside");
+            gap(&s);
             start_recheck(&s);
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while s.recheck.running() {
