@@ -25,12 +25,12 @@ test('exportTimeLabel shows local HH:MM and keeps unreadable text', () => {
   assert.equal(exportTimeLabel('not a time'), 'not a time');
 });
 
-test('exportStatusLine reports the last export and how many changes came after it', () => {
+test('exportStatusLine reports the last export and whether the journal revision moved since', () => {
   const last = { exportedAt: new Date(2026, 10, 10, 14, 2).toISOString(), revision: 1280 };
   assert.equal(exportStatusLine(null, 1300), null);
   assert.equal(exportStatusLine(last, 1280), 'Last exported 14:02, revision 1280');
-  assert.equal(exportStatusLine(last, 1281), 'Last exported 14:02, revision 1280 · 1 change since last export');
-  assert.equal(exportStatusLine(last, 2280), 'Last exported 14:02, revision 1280 · 1,000 changes since last export');
+  assert.equal(exportStatusLine(last, 1281), 'Last exported 14:02, revision 1280 · the journal has changed since (now revision 1281)');
+  assert.equal(exportStatusLine(last, 2280), 'Last exported 14:02, revision 1280 · the journal has changed since (now revision 2280)');
   assert.equal(exportStatusLine(last, 1200), 'Last exported 14:02, revision 1280');
 });
 

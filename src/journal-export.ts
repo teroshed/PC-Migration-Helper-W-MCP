@@ -1,4 +1,3 @@
-import { plural } from './ui-rules.ts';
 // "Export journal to backup drive": reply shape of the export_journal command and the small
 // pure decisions around it (kept out of App.tsx so they can be unit tested).
 
@@ -41,8 +40,7 @@ export function exportTimeLabel(exportedAt: string): string {
 export function exportStatusLine(last: { exportedAt: string; revision: number } | null, currentRevision: number): string | null {
   if (!last) return null;
   const line = `Last exported ${exportTimeLabel(last.exportedAt)}, revision ${last.revision}`;
-  const newer = currentRevision - last.revision;
-  return newer > 0 ? `${line} · ${newer.toLocaleString()} ${plural(newer, 'change', 'changes')} since last export` : line;
+  return currentRevision > last.revision ? `${line} · the journal has changed since (now revision ${currentRevision})` : line;
 }
 
 export function exportKeepNote(exportedAt: string): string {
