@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, ArrowRight, ChevronDown, File, Folder, LoaderCircle, Sparkles } from 'lucide-react';
-import { reviewStage, useAssistedInterview, useQuestionChangeGuard } from './Assistance';
+import { phaseText, reviewStage, useAssistedInterview, useQuestionChangeGuard } from './Assistance';
+import { scanActionLabel } from './interview-phase';
 import type { Question } from './Assistance';
 import { inventoryProgressLabel } from './assistance-progress';
 import { decisionChoiceLabel } from './classifications';
@@ -75,6 +76,9 @@ export function EzAssistance({
   const canScan = Boolean(scope && (interview?.phase === 'needs-scan' || scanPhase === 'error')
     && scanPhase !== 'running' && scanPhase !== 'paused');
   const waitingModel = adaptive?.phase === 'waiting-model';
+  // Without a question: why, in one sentence, and the scan step that continues the review.
+  const waitText = interview ? phaseText(interview) : null;
+  const scanAction = canScan && interview?.phase === 'needs-scan' ? waitText?.action ?? null : null;
   const providerOptions = !past && Boolean(scope) && (!live || !live.adaptive);
 
   useEffect(() => {
@@ -212,12 +216,12 @@ export function EzAssistance({
     catch { setActionError('The scan details preference could not be saved.'); }
   }
 
-  async function scan(mode: 'current' | 'pause' | 'resume'): Promise<void> {
+  async function scan(mode: 'current' | 'pause' | 'resume', includeGenerated = false): Promise<void> {
     if ((mode === 'current' && !canScan) || (mode === 'pause' && scanPhase !== 'running')
       || (mode === 'resume' && (scanPhase !== 'paused' || !progress?.pending))) {
       throw new Error('That inventory action is unavailable.');
     }
-    await perform(async () => { await invoke('scan', { mode, path: scope ?? currentPath, includeGenerated: false }); });
+    await perform(async () => { await invoke('scan', { mode, path: scope ?? currentPath, includeGenerated }); });
   }
 
   async function execute(command: UiCommand, request?: UiRequest): Promise<unknown> {
@@ -317,7 +321,10 @@ export function EzAssistance({
       <h3>{scope ? baseName(scope) : baseName(currentPath)}</h3>
       {reading ? <p>Loading the current review…</p> : waitingModel
         ? <p>{provider === 'tdsh' ? 'Ready for a tdsh question.' : 'A branch is ready for an external question.'}</p>
-        : <p>{scope ? reviewStage(interview) : 'Start with the folder open in the explorer.'}</p>}
+        : <p>{scope ? waitText?.detail ?? reviewStage(interview) : 'Start with the folder open in the explorer.'}</p>}
+      {scope && !reading && waitText?.showProblem && interview?.scanProblem && <p>{interview.scanProblem}</p>}
+      {scanAction && <button className="primary" disabled={locked}
+        onClick={() => { void scan('current', scanAction === 'scan-generated').catch(failAction); }}>{scanActionLabel(scanAction)}</button>}
       {!scope && !reading && <button disabled={locked} onClick={() => act('scope')}>Review this folder</button>}
       {adaptive?.phase === 'revalidate' && <button disabled={locked} onClick={() => act('revalidate')}>Revalidate question</button>}
     </div>}
@@ -341,7 +348,7 @@ export function EzAssistance({
         </button>
         {scanPhase === 'running' && <button disabled={locked} onClick={() => act('pause')}>Pause scan</button>}
         {scanPhase === 'paused' && Boolean(progress?.pending) && <button disabled={locked} onClick={() => act('resume')}>Resume scan</button>}
-        {canScan && <button disabled={locked} onClick={() => act('current')}>{scanPhase === 'complete' ? 'Full rescan' : 'Start scan'}</button>}
+        {canScan && !scanAction && <button disabled={locked} onClick={() => act('current')}>{scanPhase === 'complete' ? 'Full rescan' : 'Start scan'}</button>}
       </div>
       {scanPhase === 'running' && progress && <progress className="assistance-progress-bar"
         aria-label="Background inventory" aria-valuetext={inventoryProgressLabel(progress)}/>}

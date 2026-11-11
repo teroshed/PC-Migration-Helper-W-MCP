@@ -16,6 +16,8 @@ import { parseChildDecisions, staleAnswerNote } from './ez-choices';
 import type { ChildDecisions } from './ez-choices';
 import { classifyQuestionChange, clickAllowed, clickGuardUntil, ownerActionFinished, questionChangedNote } from './question-change';
 import type { OwnerAction } from './question-change';
+import { interviewPhaseText, scanActionLabel } from './interview-phase';
+import type { PhaseText } from './interview-phase';
 import './assistance.css';
 
 export interface Question {
@@ -372,7 +374,10 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const stage = working ? 'Updating review' : problem || actionProblem ? 'Needs attention'
     : early && scanActive ? (question ? 'Question ready · scan running' : 'Branch ready · scan running')
     : reviewStage(interview);
-  const showDetails = detailsOpen || choosing || swapped || Boolean(problem || actionProblem);
+  const showDetails = detailsOpen || choosing || swapped || phase === 'needs-scan' || Boolean(problem || actionProblem);
+  // Why no question is shown, and the scan step that continues the review.
+  const waitText = interview ? phaseText(interview) : null;
+  const scanAction = phase === 'needs-scan' ? waitText?.action ?? null : null;
   const approveLabel = question?.manualConfirmation ? 'Compare manual backup' : question?.adaptive
     ? approveButtonText(LABELS[question.status], true)
     : question ? approveButtonText(decisionChoiceLabel(question.status), false) : 'Approve';
@@ -385,10 +390,13 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
       onClick={() => edit({ type: 'assist', action: 'scope', path: scopeCandidate })}>
       {scope ? 'Use current folder' : 'Review this folder'}
     </button>}
-    {canScan && <button disabled={locked} onClick={() => scan('current')}>
-      <ScanSearch size={16} aria-hidden="true"/>{hasCompletedInventory ? 'Force full rescan' : 'Scan this folder'}
+    {canScan && <button className={scanAction === 'rescan' || scanAction === 'scan' ? 'primary' : undefined}
+      disabled={locked} onClick={() => scan('current')}>
+      <ScanSearch size={16} aria-hidden="true"/>{scanAction === 'rescan' || scanAction === 'scan' ? scanActionLabel(scanAction)
+        : hasCompletedInventory ? 'Force full rescan' : 'Scan this folder'}
     </button>}
-    {canIncludeGenerated && <button disabled={locked} onClick={() => scan('current', true)}>
+    {canIncludeGenerated && <button className={scanAction === 'scan-generated' ? 'primary' : undefined}
+      disabled={locked} onClick={() => scan('current', true)}>
       Scan including generated folders
     </button>}
     {Boolean(interview?.deferred) && <button disabled={locked} onClick={() => edit({ type: 'assist', action: 'restore' })}>
@@ -422,10 +430,11 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     {problem && <p role="alert" className="assistance-error">{problem}</p>}
     {actionProblem && <p role="alert" className="assistance-error">{actionProblem}</p>}
     {(phase === 'idle' || problem) && <p>Choose a folder to review. The interview uses inventoried metadata to ask one question at a time.</p>}
-    {phase === 'needs-scan' && <p>{external && hasCompletedInventory
-      ? 'AI Assistance can recheck small branches from the saved inventory. Force full rescan to crawl the entire scope again.'
-      : 'Questions can start when a branch is ready. The standard scan skips known generated folders.'}</p>}
-    {phase === 'needs-scan' && interview?.scanProblem && <p role="alert" className="assistance-error">{interview.scanProblem}</p>}
+    {phase === 'needs-scan' && waitText && <p role="status">{waitText.detail}</p>}
+    {phase === 'needs-scan' && external && hasCompletedInventory &&
+      <p>AI Assistance can recheck small branches from the saved inventory. Force full rescan to crawl the entire scope again.</p>}
+    {phase === 'needs-scan' && interview?.scanProblem && waitText?.showProblem &&
+      <p role="alert" className="assistance-error">{interview.scanProblem}</p>}
     {phase === 'scanning' && <p className="assistance-waiting">Questions appear as soon as a finished branch has enough coverage to review.</p>}
     {phase === 'other-scan' && <p>Another folder is being inventoried. You can start this scope when that scan stops.</p>}
     {phase === 'paused' && <p>The inventory is paused. Resume it to continue the interview.</p>}
@@ -546,19 +555,16 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   </section>;
 }
 
+/** What the review says about the interview's phase: its stage, one sentence and the next scan step. */
+export function phaseText(interview: Interview): PhaseText {
+  return interviewPhaseText({ phase: interview.phase, scanPhase: interview.scanPhase, scanProblem: interview.scanProblem,
+    hasQuestion: Boolean(interview.question), itemsRemain: Boolean(interview.gaps || interview.deferred || interview.manualPending) });
+}
+
 export function reviewStage(interview: Interview | null): string {
   if (!interview) return 'Preparing review';
-  if (interview.question) return 'Question ready';
-  if (interview.phase === 'idle') {
-    if (interview.scanPhase === 'running') return 'Background inventory running';
-    if (interview.scanPhase === 'paused') return 'Background inventory paused';
-    return 'Choose a folder';
-  }
-  if (interview.phase === 'scanning') return 'Scanning review scope';
-  if (interview.phase === 'other-scan') return 'Another folder is scanning';
-  if (interview.phase === 'paused') return 'Scan paused';
-  if (interview.phase === 'needs-scan') return 'Waiting for inventory';
-  if (interview.adaptive.mode === 'external') {
+  if (!interview.question && interview.adaptive.mode === 'external'
+    && (interview.phase === 'question' || interview.phase === 'complete')) {
     switch (interview.adaptive.phase) {
       case 'waiting-model': return 'Waiting for Codex';
       case 'revalidate': return 'Revalidation needed';
@@ -566,8 +572,7 @@ export function reviewStage(interview: Interview | null): string {
       case 'unavailable': return 'External questions unavailable';
     }
   }
-  return interview.gaps || interview.deferred || interview.manualPending
-    ? 'Questions finished · items remain' : 'Review complete';
+  return phaseText(interview).stage;
 }
 
 function InventoryDock({ interview, detailsOpen, locked, deferMarked, onPriorityChange, onDetailsChange, onScanControl, onResizeDetails }: {
@@ -661,7 +666,7 @@ function InventoryDock({ interview, detailsOpen, locked, deferMarked, onPriority
 
 function adaptiveLabel(state: AdaptiveInterview): string {
   switch (state.phase) {
-    case 'waiting-inventory': return 'Waiting for inventory coverage.';
+    case 'waiting-inventory': return 'An external question can start once a branch of this scope is scanned.';
     case 'waiting-model': return state.connectedAt ? 'Waiting for the next external proposal.' : 'Waiting for a Codex proposal through MCP.';
     case 'question': return 'Question ready for your review.';
     case 'revalidate': return 'The saved proposal needs current evidence before it can be answered.';
