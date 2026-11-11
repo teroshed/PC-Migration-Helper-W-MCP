@@ -563,6 +563,7 @@ fn watch_directory(
                         continue;
                     }
                     match ancestors_safe(&path, &root) {
+                        Ok(true) if directory_metadata_only(&path, kind) => {}
                         Ok(true) => send_change(&sender, &signals, index, path, kind),
                         Ok(false) => {} // Linked targets are outside the no-follow watcher scope.
                         Err(reason) => mark_rescan(&sender, &signals, index, reason),
@@ -573,6 +574,20 @@ fn watch_directory(
         }
     }
     signals[index].active.store(false, Ordering::SeqCst);
+}
+
+/// A "modified" notification for a directory reports only its own entry metadata
+/// (timestamps or attributes). Adding, removing or renaming a child also moves the
+/// directory's last-write time, but each of those is reported for the child itself.
+/// NTFS raises such a notification (LAST_WRITE and LAST_ACCESS filters) when a
+/// directory is first opened after its contents changed, as it refreshes the copy of
+/// the directory's times held in its parent's index; so the app's own first listing
+/// of a folder produced it. These events carry no source change and are not passed on.
+/// Created, removed and renamed directories, and every file event, still are.
+fn directory_metadata_only(path: &str, kind: ChangeKind) -> bool {
+    kind == ChangeKind::Modified
+        && fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_dir() && !crate::filesystem::reparse(&metadata))
 }
 
 fn ancestors_safe(path: &str, root: &str) -> Result<bool, String> {
@@ -742,6 +757,66 @@ mod tests {
         assert!(excluded(r"E:\data\journal.tmp-1", &rules));
         assert!(!excluded(r"E:\data\journal-other.json", &rules));
     }
+    #[test]
+    fn only_a_directorys_own_metadata_change_is_dropped() {
+        let root = fixture("metadata-only");
+        let file = root.join("file.txt");
+        fs::write(&file, b"bytes").unwrap();
+        let text = |p: &Path| p.to_string_lossy().to_string();
+        assert!(directory_metadata_only(&text(&root), ChangeKind::Modified));
+        for kind in [ChangeKind::Created, ChangeKind::Removed, ChangeKind::RenamedFrom,
+            ChangeKind::RenamedTo, ChangeKind::Multiple] {
+            assert!(!directory_metadata_only(&text(&root), kind), "{kind:?}");
+        }
+        assert!(!directory_metadata_only(&text(&file), ChangeKind::Modified));
+        assert!(!directory_metadata_only(&text(&root.join("gone")), ChangeKind::Modified));
+    }
+
+    #[test]
+    fn a_first_listing_of_a_folder_is_not_a_change_but_real_changes_are() {
+        let root = fixture("first-listing");
+        let package = root.join("Backed").join("node_modules").join("pkg");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("index.js"), b"module.exports = 1;").unwrap();
+        let kept = root.join("Backed").join("kept.txt");
+        fs::write(&kept, b"kept").unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = events.clone();
+        let watcher = start(vec![root.to_string_lossy().into()], Vec::new(),
+            Arc::new(move |event| received.lock().unwrap().push(event))).unwrap();
+        thread::sleep(Duration::from_millis(1500));
+        events.lock().unwrap().clear();
+        // The first listing of folders created before monitoring started: NTFS refreshes
+        // their parent-index entries and notifies LAST_WRITE for each opened folder.
+        for item in fs::read_dir(&package).unwrap() {
+            item.unwrap();
+        }
+        thread::sleep(Duration::from_millis(1600));
+        let captured = events.lock().unwrap().clone();
+        assert!(!captured.iter().any(|e| matches!(e, WatchEvent::Changed { .. })), "{captured:?}");
+
+        let expect = |label: &str, wanted: &dyn Fn(&WatchEvent) -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until && !events.lock().unwrap().iter().any(|e| wanted(e)) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let captured = events.lock().unwrap().clone();
+            assert!(captured.iter().any(|e| wanted(e)), "{label}: {captured:?}");
+        };
+        fs::write(&kept, b"edited bytes").unwrap();
+        expect("modified file", &|e| matches!(e, WatchEvent::Changed { path, .. } if path.ends_with("kept.txt")));
+        let added = root.join("Backed").join("added.txt");
+        fs::write(&added, b"new").unwrap();
+        expect("added file", &|e| matches!(e, WatchEvent::Changed { path, .. } if path.ends_with("added.txt")));
+        fs::rename(&added, root.join("Backed").join("renamed.txt")).unwrap();
+        expect("renamed file", &|e| matches!(e, WatchEvent::Changed { path, .. } if path.ends_with("renamed.txt")));
+        fs::remove_file(root.join("Backed").join("renamed.txt")).unwrap();
+        expect("removed file", &|e| matches!(e, WatchEvent::Changed { path, kind: ChangeKind::Removed | ChangeKind::Multiple, .. } if path.ends_with("renamed.txt")));
+        fs::create_dir(root.join("Backed").join("new-folder")).unwrap();
+        expect("added folder", &|e| matches!(e, WatchEvent::Changed { path, .. } if path.ends_with("new-folder")));
+        drop(watcher);
+    }
+
     #[test]
     fn unavailable_root_is_reported_without_blocking_shutdown() {
         let root = fixture("unavailable").join("missing");

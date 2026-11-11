@@ -1299,11 +1299,25 @@ impl Audit {
     /// (changed_at still equal to first_seen_at) has nothing to differ from and is not a
     /// change here; while monitoring runs without a gap, anything new since `since`
     /// raised its own watcher event. Unlike `changed_below`, an unobserved interval
-    /// (coverage gap) is not a change here; `gap_since` reports it separately.
-    pub(crate) fn changed_since(&self, path: &str, since: &str) -> Result<bool, String> {
+    /// (coverage gap) is not a change here; `gap_since` reports it separately. Watcher
+    /// events strictly inside one of `unread` (generated folders the app does not read)
+    /// are not part of this check; an event for such a folder itself still is.
+    pub(crate) fn changed_since(&self, path: &str, since: &str, unread: &[String]) -> Result<bool, String> {
         let db = self.connect()?;
         let (low, high) = prefix_range(path);
+        if !unread.is_empty() {
+            let mut q = db.prepare("SELECT path FROM watch_changes WHERE changed_at>?1 AND kind<>'coverage-gap' AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE))").map_err(error)?;
+            for row in q.query_map(params![since, path, low, high], |r| r.get::<_, String>(0)).map_err(error)? {
+                let changed = row.map_err(error)?;
+                if !unread.iter().any(|folder| filesystem::under(&changed, folder) && !filesystem::under(folder, &changed)) {
+                    return Ok(true);
+                }
+            }
+        }
         for table in ["files", "dirs", "watch_changes"] {
+            if table == "watch_changes" && !unread.is_empty() {
+                continue;
+            }
             let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)){} LIMIT 1",if table=="watch_changes"{" AND kind<>'coverage-gap'"}else{" AND (first_seen_at IS NULL OR changed_at<>first_seen_at)"});
             if db.query_row(&sql, params![since, path, low, high], |r| r.get::<_, i64>(0)).optional().map_err(error)?.is_some() {
                 return Ok(true);

@@ -280,6 +280,16 @@ impl Index {
         }
         Ok(false)
     }
+    /// Folders strictly below `path` that the latest inventory recorded as skipped
+    /// generated folders (the record `skipped_ancestor` reads).
+    pub(crate) fn skipped_generated_below(&self, path: &str) -> Result<Vec<String>, String> {
+        let low = format!("{}\\", path.trim_end_matches('\\'));
+        let high = format!("{low}\u{10ffff}");
+        let db = self.connect()?;
+        let mut q = db.prepare("SELECT path FROM queue WHERE state='skipped' AND path>=?1 AND path<?2").map_err(error)?;
+        let rows = q.query_map(params![low, high], |r| r.get(0)).map_err(error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(error)
+    }
     pub fn directory_info(&self, path: &str) -> Result<Option<Value>, String> {
         self.connect()?.query_row("SELECT observed_at,files,folders,bytes,problem,signature,(SELECT observed_at FROM listing_heads WHERE parent=?1) FROM directories WHERE path=?1",[path],|r|Ok(json!({"observedAt":r.get::<_,Option<String>>(0)?,"files":optional_count(r,1)?,"folders":optional_count(r,2)?,"bytes":optional_count(r,3)?,"problem":r.get::<_,Option<String>>(4)?,"signature":r.get::<_,Option<String>>(5)?,"listingObservedAt":r.get::<_,Option<String>>(6)?}))).optional().map_err(error)
     }

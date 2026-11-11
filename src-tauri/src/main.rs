@@ -2302,6 +2302,59 @@ mod tests {
     }
 
     #[test]
+    fn with_live_monitoring_the_first_checksum_pass_is_not_a_change_but_real_changes_are() {
+        for status in ASSERTIONS {
+            let s = fixture();
+            let work = PathBuf::from(&s.volumes[0].root).join("Work");
+            std::fs::write(work.join("content.txt"), b"same bytes").unwrap();
+            std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+            let package = work.join("node_modules").join("pkg");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("index.js"), b"module.exports = 1;").unwrap();
+            // The inventory skips node_modules, so nothing has listed it yet.
+            s.index.start(vec![work.to_string_lossy().into()], s.volumes.clone(), false, false).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while s.index.running.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            pause();
+            let mark = |id: &str| apply(&s, id, json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
+            mark("assert");
+            let audit = s.audit.clone();
+            let _watcher = watcher::start(vec![s.volumes[0].root.clone()], Vec::new(), Arc::new(move |event| {
+                if let watcher::WatchEvent::Changed { path, kind, .. } = event {
+                    audit.record_watch_change(&path, kind.as_str()).unwrap();
+                }
+            })).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            std::thread::sleep(std::time::Duration::from_millis(1600)); // past the event debounce
+            assert_eq!(effective_status(&s, &work), status, "{status}: the pass's own first reads are not changes");
+
+            let changes: [(&str, Box<dyn Fn()>); 4] = [
+                ("modified", Box::new(|| std::fs::write(work.join("content.txt"), b"edited bytes").unwrap())),
+                ("added", Box::new(|| std::fs::write(work.join("Child").join("added.txt"), b"new").unwrap())),
+                ("renamed", Box::new(|| std::fs::rename(work.join("Child").join("added.txt"), work.join("Child").join("renamed.txt")).unwrap())),
+                ("removed", Box::new(|| std::fs::remove_file(work.join("Child").join("renamed.txt")).unwrap())),
+            ];
+            for (n, (change, make)) in changes.iter().enumerate() {
+                make();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while effective_status(&s, &work) != "attention" {
+                    assert!(std::time::Instant::now() < deadline, "{status}: a {change} file while monitored");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1600)); // let trailing events land
+                pause();
+                mark(&format!("reassert-{n}"));
+                assert_eq!(effective_status(&s, &work), status, "{status}: re-confirmed after {change}");
+            }
+        }
+    }
+
+    #[test]
     fn a_content_change_between_checksum_passes_after_an_assertion_makes_it_stale() {
         for status in ASSERTIONS {
             let (s, work) = asserted_work(status);

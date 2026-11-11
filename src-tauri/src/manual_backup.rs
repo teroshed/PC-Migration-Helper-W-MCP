@@ -47,11 +47,18 @@ pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_a
     (|| -> Result<bool, String> {
         // Changes inside a folder excluded from the change log are not observed, so an
         // assertion on such a path is never treated as covered by live monitoring.
+        // Generated folders the inventory skipped are not part of the backed-up check
+        // (owner decision), unless the asserted path is itself in one.
+        let unread = if folder && !s.index.skipped_ancestor(path)? {
+            s.index.skipped_generated_below(path)?
+        } else {
+            Vec::new()
+        };
         if s.watcher_fault.lock().map_err(error)?.is_some()
             || !s.monitoring.covers(path)
             || s.audit.change_log_excluded(path)
             || s.index.changed_below(path, asserted_at)?
-            || s.audit.changed_since(path, asserted_at)?
+            || s.audit.changed_since(path, asserted_at, &unread)?
         {
             return Ok(false);
         }
@@ -378,6 +385,29 @@ mod generated_folder_tests {
             }
             assert_eq!(status(&s, &work), name, "{name}");
         }
+    }
+
+    #[test]
+    fn events_inside_a_skipped_generated_folder_are_not_part_of_the_check() {
+        for name in ASSERTIONS {
+            let (s, work) = work_with_generated(false);
+            assert_work(&s, &work, name);
+            let modules = work.join("node_modules");
+            s.audit.record_watch_change(&text(&modules.join("pkg").join("index.js")), "modified").unwrap();
+            s.audit.record_watch_change(&text(&modules.join("pkg")), "created").unwrap();
+            pause();
+            assert_eq!(status(&s, &work), name, "{name}: changes inside node_modules are not checked");
+            s.audit.record_watch_change(&text(&modules), "removed").unwrap();
+            pause();
+            assert_eq!(status(&s, &work), "attention", "{name}: the generated folder's own entry still counts");
+        }
+        // Asserting the generated folder itself keeps its contents in the check.
+        let (s, work) = work_with_generated(false);
+        let modules = work.join("node_modules");
+        assert_work(&s, &modules, "on-external");
+        s.audit.record_watch_change(&text(&modules.join("pkg").join("index.js")), "modified").unwrap();
+        pause();
+        assert_eq!(status(&s, &modules), "attention");
     }
 
     #[test]
