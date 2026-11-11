@@ -84,8 +84,8 @@ physical human gesture. Suggestions remain separate. UI and API entry points
 retain their normal path, volume, instance, revision and operation-ID checks.
 
 Some agent requests also need the user's click in the window, which no API can
-give: saving or restoring an erase mark or a backup assertion (on-external,
-manual-confirmed), confirming a mirror, starting or resuming a copy, turning
+give: saving or restoring an erase mark, a To Redownload mark or a backup
+assertion (on-external, manual-confirmed), confirming a mirror, starting or resuming a copy, turning
 Auto-copy on, and journal recovery. These have no MCP/HTTP shortcut by design.
 The first request returns `approvalRequired` and changes nothing; after **Allow
 once** the identical request (with `approvalId`) runs once. The desktop's own

@@ -1108,6 +1108,18 @@ mod tests {
         deliver("ez-erase");
         assert!(save("ez-erase", "wrong-kind", "on-external").unwrap_err().contains("approval"),
             "an approval covers only its own kind of change");
+        assert!(save("ez-erase", "erase-for-redownload", "redownload").unwrap_err().contains("approval"),
+            "an erase approval does not cover a redownload mark");
+        assert!(save("ez-next", "unapproved-redownload", "redownload").unwrap_err().contains("approval"),
+            "a redownload save needs the owner's approval of the command");
+        let redownload = json!({"userApproval":{"approvalId":"approval-redownload","approvedAt":"2026-11-11T10:00:00Z",
+            "summary":"EZ review: mark as \"To Redownload\"","category":"redownload-mark"}});
+        request_with(&s, &archive_request(&s, &id, "ez-redownload", next("redownload")), agent(), &redownload).unwrap();
+        deliver("ez-redownload");
+        assert!(save("ez-redownload", "redownload-for-erase", "erase").unwrap_err().contains("approval"),
+            "a redownload approval does not cover an erase mark");
+        let marked = save("ez-redownload", "approved-redownload", "redownload").unwrap();
+        assert_eq!(marked["decisions"][&key]["provenance"]["userApproval"]["category"], "redownload-mark");
         let erased = save("ez-erase", "approved-erase", "erase").unwrap();
         assert_eq!(erased["decisions"][&key]["provenance"]["userApproval"]["approvalId"], "approval-fixture");
         report_state(&s, json!({"expectedInstanceId":"ui-archive-test","uiSessionId":id,"state":pending_state(),

@@ -49,6 +49,7 @@ export function waitingLabel(count: number): string {
 export function categoryLabel(category: string): string {
   switch (category) {
     case 'erase-mark': return 'Erase mark';
+    case 'redownload-mark': return 'Redownload mark';
     case 'backup-assertion': return 'Backup assertion';
     case 'mirror-confirmation': return 'Mirror confirmation';
     case 'copy': return 'Copying';

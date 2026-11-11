@@ -68,8 +68,9 @@ Some requests run only after the user clicks **Allow once** in the PC Migration 
 | What the request would do | Tools (HTTP) |
 | --- | --- |
 | Save or change a decision to `erase` (To be ERASED), for one entry or a group | `save_decision`, `control_assisted_review` answer, `mark_review_selection` (`mutate`: `classify`, `assistAnswer`, `bulkClassify`); `control_ui` `ezReview` `mode:"next"` with `choice:"erase"` |
+| Save or change a decision to `redownload` (To Redownload: not backed up, fetched again after the wipe) | the same tools with that status, including `choice:"redownload"` |
 | Save or change a decision to `on-external` (Already on F:) or `manual-confirmed` | the same tools with those statuses |
-| Restore either of those through grouped Undo | `undo_review_group` (`mutate`: `undoGroup`) |
+| Restore any of those through grouped Undo | `undo_review_group` (`mutate`: `undoGroup`) |
 | Confirm a manual mirror | `confirm_mirror_membership` (`mutate`: `mirrorConfirm`) |
 | Start or resume a copy, including a separately named conflict copy; turn Auto-copy on | `control_copy_queue` `start`/`resume`/`startSeparate`; `control_ui` `setAutoCopy` with `enabled:true` |
 | Recover the journal from its backup copy | `recover_review` |

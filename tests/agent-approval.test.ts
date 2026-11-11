@@ -34,6 +34,7 @@ test('wording: indicator, category and expiry', () => {
   assert.equal(waitingLabel(1), '1 AI request waiting');
   assert.equal(waitingLabel(3), '3 AI requests waiting');
   assert.equal(categoryLabel('journal-recovery'), 'Journal recovery');
+  assert.equal(categoryLabel('redownload-mark'), 'Redownload mark');
   assert.equal(categoryLabel('something-new'), 'Sensitive change');
   const now = Date.parse('2026-11-11T10:00:00Z');
   assert.equal(expiresLabel('2026-11-11T10:10:00Z', now), 'Expires in 10 minutes');

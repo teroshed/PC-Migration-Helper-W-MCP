@@ -1,8 +1,8 @@
 //! The owner's click for sensitive AI agent requests (audit finding M1).
 //!
-//! An agent request through the local gateway that would save an erase mark or a
-//! backup assertion, confirm a manual mirror, start or resume a copy, turn Auto-copy
-//! on, or recover the journal is held: nothing runs and nothing is saved. The app
+//! An agent request through the local gateway that would save an erase mark, a
+//! "To Redownload" mark or a backup assertion, confirm a manual mirror, start or resume
+//! a copy, turn Auto-copy on, or recover the journal is held: nothing runs and nothing is saved. The app
 //! window shows it, and only the owner's click on "Allow once" there lets the agent
 //! repeat exactly the same request with the approval ID, once. Approvals live in
 //! memory only, so a restart drops them. The window resolves them through the Tauri
@@ -32,7 +32,7 @@ const USED: &str = "This approval was already used. Nothing was changed by this 
 const UNKNOWN: &str = "This approvalId is unknown. Approvals are kept in memory and end when the app restarts. Nothing was changed. Start over without approvalId.";
 const DIFFERS: &str = "This request differs from the one the user approved. Nothing was changed. Start over without approvalId so the user can review the new request.";
 
-/// The approved list (a–e): what an agent may do only after the owner's click.
+/// The approved list (a–f): what an agent may do only after the owner's click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
     /// (a) save or change a decision to "To be ERASED".
@@ -45,6 +45,9 @@ pub(crate) enum Category {
     Copy,
     /// (e) recover the journal from its backup copy.
     Recovery,
+    /// (f) save or change a decision to "To Redownload": not backed up, fetched again
+    /// after the wipe, so like an erase mark it accepts losing the data.
+    Redownload,
 }
 
 impl Category {
@@ -55,6 +58,7 @@ impl Category {
             Self::MirrorConfirmation => "mirror-confirmation",
             Self::Copy => "copy",
             Self::Recovery => "journal-recovery",
+            Self::Redownload => "redownload-mark",
         }
     }
 }
@@ -62,6 +66,7 @@ impl Category {
 fn status_category(status: &Value) -> Option<Category> {
     match status.as_str() {
         Some("erase") => Some(Category::Erase),
+        Some("redownload") => Some(Category::Redownload),
         Some("on-external" | "manual-confirmed") => Some(Category::BackupAssertion),
         _ => None,
     }
@@ -98,12 +103,15 @@ fn operation_sensitivity(s: &AppState, op: &Value, basis: &Value) -> Result<Opti
         Some("classify") if basis.as_str() == Some("assistant_suggestion") => None,
         Some("classify" | "assistAnswer" | "bulkClassify") => status_category(&op["status"]),
         Some("mirrorConfirm") => Some(Category::MirrorConfirmation),
-        // Grouped Undo is not limited to the agent's own groups, so restoring an erase
-        // mark or a backup assertion that a group replaced counts as saving one.
+        // Grouped Undo is not limited to the agent's own groups, so restoring an erase or
+        // redownload mark or a backup assertion that a group replaced counts as saving one.
+        // With several kinds restored, the category names the one that loses the most.
         Some("undoGroup") => {
             let restored = restored_members(&crate::document(s)?, &op["groupId"]);
             if restored.iter().any(|(_, status)| status == "erase") {
                 Some(Category::Erase)
+            } else if restored.iter().any(|(_, status)| status == "redownload") {
+                Some(Category::Redownload)
             } else if restored.is_empty() {
                 None
             } else {
@@ -133,8 +141,8 @@ fn ui_sensitivity(command: &Value) -> Result<Option<Category>, String> {
     })
 }
 
-/// Members of an open grouped mark whose earlier decision was an erase mark or a backup
-/// assertion, as (path, status). Undoing the group restores those decisions.
+/// Members of an open grouped mark whose earlier decision was an erase or redownload mark
+/// or a backup assertion, as (path, status). Undoing the group restores those decisions.
 fn restored_members(doc: &Value, group: &Value) -> Vec<(String, String)> {
     doc["history"].as_array()
         .and_then(|history| history.iter().rev().find(|event| event["id"] == *group
@@ -249,7 +257,7 @@ fn describe(s: &AppState, method: &str, params: &Value) -> (String, Vec<String>)
                 Some("undoGroup") => {
                     let restored = restored_members(&crate::document(s).unwrap_or_default(), &op["groupId"]);
                     let count = |wanted: &str| restored.iter().filter(|(_, status)| status == wanted).count();
-                    let parts: Vec<String> = ["erase", "on-external", "manual-confirmed"].into_iter()
+                    let parts: Vec<String> = ["erase", "redownload", "on-external", "manual-confirmed"].into_iter()
                         .filter(|status| count(status) > 0)
                         .map(|status| format!("\"{}\" on {}", status_label(status), entries(count(status))))
                         .collect();
@@ -580,15 +588,18 @@ mod tests {
             ("mutate", op(json!({"type":"classify","path":path,"status":"manual-confirmed"})), Some(BackupAssertion)),
             ("mutate", op(json!({"type":"classify","path":path,"status":"migrate-now"})), None),
             ("mutate", op(json!({"type":"classify","path":path,"status":"last-moment"})), None),
-            ("mutate", op(json!({"type":"classify","path":path,"status":"redownload"})), None),
+            ("mutate", op(json!({"type":"classify","path":path,"status":"redownload"})), Some(Redownload)),
             ("mutate", op(json!({"type":"classify","path":path,"status":"manual-pending"})), None),
             ("mutate", op(json!({"type":"classify","path":path,"status":"attention"})), None),
             ("mutate", json!({"basis":"assistant_suggestion","operation":{"type":"classify","path":path,"status":"erase"}}), None),
+            ("mutate", json!({"basis":"assistant_suggestion","operation":{"type":"classify","path":path,"status":"redownload"}}), None),
             ("mutate", op(json!({"type":"assistAnswer","status":"erase"})), Some(Erase)),
+            ("mutate", op(json!({"type":"assistAnswer","status":"redownload"})), Some(Redownload)),
             ("mutate", op(json!({"type":"assistAnswer","status":"on-external"})), Some(BackupAssertion)),
             ("mutate", op(json!({"type":"assistAnswer","status":"manual-confirmed"})), Some(BackupAssertion)),
             ("mutate", op(json!({"type":"assistAnswer","status":"manual-pending"})), None),
             ("mutate", op(json!({"type":"bulkClassify","status":"erase"})), Some(Erase)),
+            ("mutate", op(json!({"type":"bulkClassify","status":"redownload"})), Some(Redownload)),
             ("mutate", op(json!({"type":"bulkClassify","status":"on-external"})), Some(BackupAssertion)),
             ("mutate", op(json!({"type":"bulkClassify","status":"manual-confirmed"})), Some(BackupAssertion)),
             ("mutate", op(json!({"type":"bulkClassify","status":"migrate-now"})), None),
@@ -605,9 +616,10 @@ mod tests {
             ("control_ui", ez("next", "on-external"), Some(BackupAssertion)),
             ("control_ui", ez("next", "manual-confirmed"), Some(BackupAssertion)),
             ("control_ui", ez("next", "migrate-now"), None), ("control_ui", ez("next", "last-moment"), None),
-            ("control_ui", ez("next", "redownload"), None), ("control_ui", ez("next", "manual-pending"), None),
+            ("control_ui", ez("next", "redownload"), Some(Redownload)), ("control_ui", ez("next", "manual-pending"), None),
             ("control_ui", ez("next", "children"), None), ("control_ui", ez("next", "compare"), None),
             ("control_ui", ez("next", "history"), None), ("control_ui", ez("choose", "erase"), None),
+            ("control_ui", ez("choose", "redownload"), None),
             ("control_ui", ez("choose", "on-external"), None), ("control_ui", ez("skip", ""), None),
             ("control_ui", ui(json!({"action":"setFollowAI"})), None), ("control_ui", ui(json!({"action":"openPanel"})), None),
             ("control_ui", ui(json!({"action":"closePanels"})), None), ("control_ui", ui(json!({"action":"refreshVisible"})), None),

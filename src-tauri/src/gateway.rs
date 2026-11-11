@@ -652,7 +652,7 @@ pub(crate) fn api_capabilities()->Value {
         "uiControl":"registered native UI session; accepted commands require an applied/error acknowledgement",
         "textContinuation":"read_review_text for saved text; control_ui listPending/readPendingText for retained drafts",
         "authority":"Authenticated delegated clients must assert explicit user_instruction. This is actor provenance, not cryptographic human-presence proof.",
-        "ownerApproval":"Erase marks, backup assertions (on-external, manual-confirmed), mirror confirmation, copy start/resume, Auto-copy on and journal recovery first return approvalRequired. Nothing runs until the user clicks Allow once in the app window; then repeat the identical request with approvalId."})
+        "ownerApproval":"Erase marks, To Redownload marks, backup assertions (on-external, manual-confirmed), mirror confirmation, copy start/resume, Auto-copy on and journal recovery first return approvalRequired. Nothing runs until the user clicks Allow once in the app window; then repeat the identical request with approvalId."})
 }
 
 fn review_view_summary(state: &AppState) -> Result<Value, String> {
@@ -1451,6 +1451,75 @@ mod tests {
         assert_eq!(state.approvals.list().unwrap()["requests"][0]["approvalId"], id, "still waiting");
         assert_eq!(state.approvals.counts()["pending"], 1);
         assert_eq!(boot(&state)["agentApprovals"]["pending"], 1, "the window's regular poll carries the count");
+    }
+    #[test]
+    fn agent_redownload_marks_wait_for_the_owner_like_erase_marks() {
+        let state = Arc::new(crate::tests::fixture());
+        let path = format!("{}\\Work", state.volumes[0].root);
+        let instance = state.gateway.lock().unwrap()["instanceId"].clone();
+        let mut request = erase_request(&state, "redownload-once");
+        request["operation"]["status"] = json!("redownload");
+        let before = document(&state).unwrap();
+        let held = dispatch(&state, "mutate", &request).unwrap();
+        assert_eq!(held["approvalRequired"], true, "{held}");
+        assert_eq!(held["summary"], format!("Mark as \"To Redownload\": {path} (folder)"));
+        assert_eq!(state.approvals.list().unwrap()["requests"][0]["category"], "redownload-mark");
+        assert_eq!(document(&state).unwrap(), before, "nothing is saved before the owner's click");
+        state.approvals.resolve(held["approvalId"].as_str().unwrap(), true).unwrap();
+        let mut repeat = request.clone();
+        repeat["approvalId"] = held["approvalId"].clone();
+        for (pointer, value) in [("/operation/status", json!("erase")), ("/operation/path", json!(format!("{path}\\Child")))] {
+            let mut changed = repeat.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(dispatch(&state, "mutate", &changed).unwrap_err().contains("differs"), "{pointer}");
+            assert_eq!(document(&state).unwrap(), before, "{pointer}: nothing ran");
+        }
+        let saved = dispatch(&state, "mutate", &repeat).unwrap();
+        assert_eq!(saved["decision"]["status"], "redownload");
+        assert_eq!(saved["decision"]["provenance"]["userApproval"]["category"], "redownload-mark");
+        assert!(dispatch(&state, "mutate", &repeat).unwrap_err().contains("already used"));
+
+        let leaf = std::path::Path::new(&state.volumes[0].root).join("redownload-leaf.txt");
+        fs::write(&leaf, b"redownload fixture leaf").unwrap();
+        let entry = filesystem::inspect(&leaf);
+        let (volume, relative, key) = filesystem::identify(&entry.path, &state.volumes).unwrap();
+        let target = json!({"path":entry.path,"volumeId":volume.id,"relativePath":relative,"kind":entry.kind,"fingerprint":entry.fingerprint});
+        let agent = |operation: Value, id: &str| json!({"expectedInstanceId":instance,"expectedRevision":document(&state).unwrap()["revision"],
+            "operationId":id,"basis":"user_instruction","reason":"The user asked for this","operation":operation});
+        let group = |status: &str| json!({"type":"bulkClassify","targets":[target],"status":status,"confirmed":true,"acknowledgeQueueEffects":true});
+        let unchanged = document(&state).unwrap();
+        for (method, request, summary) in [
+            ("mutate", agent(group("redownload"), "group-redownload"), "Mark 1 entry as \"To Redownload\"".to_string()),
+            ("mutate", agent(json!({"type":"assistAnswer","path":path,"questionId":"a".repeat(64),"status":"redownload"}), "answer-redownload"),
+                format!("Answer the review question: mark as \"To Redownload\": {path} (folder)")),
+            ("control_ui", json!({"expectedInstanceId":instance,"expectedUiSessionId":"no-session","expectedRevision":0,
+                "operationId":"ez-redownload","basis":"user_instruction","reason":"The user asked","confirmed":true,
+                "command":{"action":"ezReview","mode":"next","questionId":"a".repeat(64),"choice":"redownload"}}),
+                "EZ review: mark the shown question as \"To Redownload\"".to_string()),
+        ] {
+            let result = dispatch(&state, method, &request).unwrap();
+            assert_eq!(result["approvalRequired"], true, "{method} {result}");
+            assert_eq!(result["summary"], summary);
+        }
+        assert_eq!(document(&state).unwrap(), unchanged, "no held request saved anything");
+        // Other marks by an agent are not gated; the owner's own redownload mark never is.
+        for status in ["migrate-now", "last-moment", "manual-pending", "attention"] {
+            let saved = call(&state, "mutate", agent(json!({"type":"classify","path":leaf,"status":status}), &format!("agent-{status}")));
+            assert_eq!(saved["decision"]["status"], status);
+        }
+        let owner = crate::run_mutation(&state, document(&state).unwrap()["revision"].as_u64().unwrap(), "owner-redownload".into(),
+            json!({"type":"classify","path":leaf,"status":"redownload"})).unwrap();
+        assert_eq!(owner["decisions"][&key]["status"], "redownload");
+        assert_eq!(owner["decisions"][&key]["provenance"]["kind"], "manual-ui");
+        // Undoing a group that replaced a redownload mark would restore it.
+        call(&state, "mutate", agent(group("migrate-now"), "agent-group-over-redownload"));
+        let undo = dispatch(&state, "mutate", &agent(json!({"type":"undoGroup","groupId":"agent-group-over-redownload",
+            "confirmed":true,"acknowledgeQueueEffects":true}), "agent-undo-redownload-group")).unwrap();
+        assert_eq!(undo["approvalRequired"], true, "{undo}");
+        assert_eq!(undo["summary"], "Undo a grouped mark, which restores \"To Redownload\" on 1 entry");
+        let pending = state.approvals.list().unwrap();
+        assert_eq!(pending["requests"].as_array().unwrap().last().unwrap()["category"], "redownload-mark");
+        assert_eq!(document(&state).unwrap()["decisions"][&key]["status"], "migrate-now", "the group was not undone");
     }
     #[test]
     fn every_sensitive_route_is_held_and_other_requests_are_unaffected() {
