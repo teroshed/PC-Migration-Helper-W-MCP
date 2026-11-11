@@ -49,6 +49,7 @@ const SAVE_GAP_WAIT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const SAVE_GAP_WAIT: Duration = Duration::from_millis(1000);
 const PAUSED: &str = "Copy paused";
+const CHANGED_SCOPE_PAUSE: &str = "A decision inside this copy changed. Start another pass to use the current marks.";
 const SCOPE: &str = "Copies eligible regular files and empty folders. Each new file's unnamed data stream is checked with SHA-256. A downloaded file's Zone.Identifier (\"from the internet\") label stream is not copied; each file copied without it is counted in zoneLabelsLeftBehind. Files with any other additional stream, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
 
 #[derive(Clone, Serialize)]
@@ -83,6 +84,8 @@ struct Progress {
     issues: Vec<Value>,
     issue_log: Option<String>,
     issue_log_problem: Option<String>,
+    // Why the pass was told to stop when it was not the owner's or an agent's request.
+    pause_reason: Option<String>,
     // Lowercased marked paths of the running pass. A policy skip of one of
     // these is a failure: nothing inside the mark was copied.
     #[serde(skip)]
@@ -274,6 +277,31 @@ impl CopyQueue {
 
     pub fn pause(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// After a saved classification: stop a running pass only when a changed decision is at,
+    /// below or above a path the pass copies (its marks and roots), since its remaining files
+    /// would follow outdated marks. `None` means the changed paths are unknown: stop it. With
+    /// no pass running, nothing is touched. Returns whether the pass was told to stop.
+    pub(crate) fn pause_for_changed_marks(&self, changed: Option<&[String]>) -> bool {
+        let Ok(mut progress) = self.progress.lock() else {
+            return false;
+        };
+        if !active(&progress.phase) || self.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        // Before planning records its scope, the pass cannot be judged unaffected.
+        let affected = progress.marked_roots.is_empty()
+            || changed.is_none_or(|paths| paths.iter().any(|path| {
+                progress.marked_roots.iter().any(|root| {
+                    filesystem::under(path, root) || filesystem::under(root, path)
+                })
+            }));
+        if affected {
+            progress.pause_reason = Some(CHANGED_SCOPE_PAUSE.into());
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        affected
     }
 
     pub fn join_stopped(&self) -> Result<(), String> {

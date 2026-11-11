@@ -932,6 +932,8 @@ fn run_mutation_with(
     let is_agent = matches!(&origin, MutationOrigin::Agent { .. });
     let mut activity = None;
     let mut classification_changed = false;
+    // Paths whose decision this save changes; None when they cannot be named.
+    let mut changed_paths: Option<Vec<String>> = Some(Vec::new());
     let mut group_targets = Vec::new();
     let mut mirror_guard = None;
     if operation_type == "classify" && matches!(&origin,MutationOrigin::Agent{basis,..} if basis=="assistant_suggestion") {
@@ -1003,6 +1005,7 @@ fn run_mutation_with(
                 bulk_mark::apply_group(&mut doc, event);
                 group_targets = prepared.targets;
                 classification_changed = true;
+                changed_paths = Some(group_targets.iter().map(|member| member.target.path.clone()).collect());
             }
             "undoGroup" => {
                 let prepared = bulk_mark::prepare_undo(s, &doc, &op)?;
@@ -1010,6 +1013,7 @@ fn run_mutation_with(
                     group_hash.as_deref().expect("grouped request digest"), &provenance)?;
                 group_targets = prepared.targets;
                 classification_changed = true;
+                changed_paths = Some(group_targets.iter().map(|member| member.target.path.clone()).collect());
             }
             "classify" | "note" | "assistAnswer" => {
                 let question = if operation_type == "assistAnswer" {
@@ -1024,6 +1028,7 @@ fn run_mutation_with(
                 let mut after = decision_record(&before, &path, &volume.id, &relative, &provenance);
                 if operation_type != "note" {
                     classification_changed = true;
+                    changed_paths = Some(vec![path.clone()]);
                     let status = op["status"]
                         .as_str()
                         .filter(|s| store::valid_status(s))
@@ -1092,6 +1097,7 @@ fn run_mutation_with(
                     return Err("The latest edit is a grouped mark. Review the group before using grouped Undo.".into());
                 }
                 classification_changed = original["type"] == "classify";
+                changed_paths = original["path"].as_str().map(|path| vec![path.to_string()]);
                 let key = original["key"]
                     .as_str()
                     .ok_or("History entry cannot be undone")?;
@@ -1188,9 +1194,10 @@ fn run_mutation_with(
         Ok(())
     })?;
     if classification_changed {
-        // A running pass owns the decision snapshot from its start. Stop further
-        // queued work after an intent change, so the next pass uses the new marks.
-        s.copy_queue.pause();
+        // A running pass owns the decision snapshot from its start. Stop its queued work only
+        // when the change is inside what it copies, where the rest would follow outdated marks;
+        // the next pass uses the new ones. A change elsewhere leaves it running.
+        s.copy_queue.pause_for_changed_marks(changed_paths.as_deref());
     }
     if classification_changed || operation_type == "inventoryPriority" {
         s.index.update_priority(&saved, &s.volumes);
@@ -1823,6 +1830,164 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(details_service(&s, path).unwrap()["decision"]["status"], "manual-pending");
+    }
+
+    /// `Work` holds 1,000 files and is marked Migrate now; `Other` is an unrelated folder
+    /// with one file. Returns (work, other).
+    fn copy_fixture(s: &AppState) -> (PathBuf, PathBuf) {
+        let root = PathBuf::from(&s.volumes[0].root);
+        let work = root.join("Work");
+        let other = root.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("elsewhere.txt"), b"elsewhere").unwrap();
+        for index in 0..1_000 {
+            std::fs::write(work.join(format!("file-{index:04}.txt")), "synthetic bytes").unwrap();
+        }
+        apply(s, "copy-work", json!({"type":"classify","path":work.to_string_lossy(),"status":"migrate-now"}));
+        std::fs::create_dir_all(s.data_path.parent().unwrap().join("destination")).unwrap();
+        (work, other)
+    }
+    /// Start a full pass and return once it is copying (its scope is recorded).
+    fn start_copying(s: &AppState) {
+        s.copy_queue.start(document(s).unwrap(), s.volumes.clone(), copy_destination(s), "all", None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let status = s.copy_queue.status().unwrap();
+            if status["phase"] == "copying" || status["running"] == false {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    fn finished_copy(s: &AppState) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let status = s.copy_queue.status().unwrap();
+            if status["running"] == false {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn file_target(s: &AppState, path: &std::path::Path) -> Value {
+        let entry = filesystem::inspect(path);
+        let (volume, relative, _) = filesystem::identify(&entry.path, &s.volumes).unwrap();
+        json!({"path":entry.path,"volumeId":volume.id,"relativePath":relative,"kind":entry.kind,"fingerprint":entry.fingerprint})
+    }
+    fn group(s: &AppState, id: &str, paths: &[&std::path::Path], status: &str) {
+        let targets: Vec<Value> = paths.iter().map(|path| file_target(s, path)).collect();
+        apply(s, id, json!({"type":"bulkClassify","targets":targets,"status":status,"confirmed":true,"acknowledgeQueueEffects":true}));
+    }
+    const CHANGED_SCOPE: &str = "A decision inside this copy changed. Start another pass to use the current marks.";
+
+    #[test]
+    fn a_change_outside_a_running_copy_lets_it_finish() {
+        let s = fixture();
+        let (_work, other) = copy_fixture(&s);
+        start_copying(&s);
+        apply(&s, "unrelated", json!({"type":"classify","path":other.to_string_lossy(),"status":"redownload"}));
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "complete", "{status}");
+        assert_eq!(status["copied"], 1_000, "{status}");
+        assert!(status["pauseReason"].is_null(), "{status}");
+    }
+
+    #[test]
+    fn a_new_migrate_now_mark_elsewhere_waits_for_the_next_pass() {
+        let s = fixture();
+        let (_work, other) = copy_fixture(&s);
+        start_copying(&s);
+        apply(&s, "new-copy", json!({"type":"classify","path":other.to_string_lossy(),"status":"migrate-now"}));
+        let first = finished_copy(&s);
+        assert_eq!(first["phase"], "complete", "{first}");
+        assert_eq!(first["copied"], 1_000, "{first}");
+        s.copy_queue.start(document(&s).unwrap(), s.volumes.clone(), copy_destination(&s), "all", None).unwrap();
+        let second = finished_copy(&s);
+        assert_eq!(second["phase"], "complete", "{second}");
+        assert_eq!(second["copied"], 1, "{second}");
+        assert!(s.data_path.parent().unwrap().join("destination").join("Other").join("elsewhere.txt").is_file());
+    }
+
+    #[test]
+    fn a_change_inside_or_above_a_running_copy_pauses_it_and_says_why() {
+        let s = fixture();
+        let (work, _other) = copy_fixture(&s);
+        start_copying(&s);
+        apply(&s, "child-override", json!({"type":"classify","path":work.join("Child").to_string_lossy(),"status":"erase"}));
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "paused", "{status}");
+        assert_eq!(status["pauseReason"], CHANGED_SCOPE, "{status}");
+
+        let s = fixture();
+        copy_fixture(&s);
+        start_copying(&s);
+        apply(&s, "ancestor", json!({"type":"classify","path":s.volumes[0].root,"status":"redownload"}));
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "paused", "{status}");
+        assert_eq!(status["pauseReason"], CHANGED_SCOPE, "{status}");
+    }
+
+    #[test]
+    fn grouped_marks_pause_a_running_copy_only_with_a_member_inside_it() {
+        let s = fixture();
+        let (_work, other) = copy_fixture(&s);
+        std::fs::write(other.join("second.txt"), b"second").unwrap();
+        start_copying(&s);
+        group(&s, "outside-group", &[&other.join("elsewhere.txt"), &other.join("second.txt")], "last-moment");
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "complete", "{status}");
+
+        let s = fixture();
+        let (work, other) = copy_fixture(&s);
+        start_copying(&s);
+        group(&s, "mixed-group", &[&other.join("elsewhere.txt"), &work.join("file-0999.txt")], "last-moment");
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "paused", "{status}");
+        assert_eq!(status["pauseReason"], CHANGED_SCOPE, "{status}");
+    }
+
+    #[test]
+    fn undo_pauses_a_running_copy_only_when_it_restores_a_decision_inside_it() {
+        let s = fixture();
+        let (_work, other) = copy_fixture(&s);
+        apply(&s, "outside-mark", json!({"type":"classify","path":other.to_string_lossy(),"status":"redownload"}));
+        start_copying(&s);
+        apply(&s, "undo-outside", json!({"type":"undo"}));
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "complete", "{status}");
+
+        let s = fixture();
+        let (work, _other) = copy_fixture(&s);
+        apply(&s, "inside-mark", json!({"type":"classify","path":work.join("Child").to_string_lossy(),"status":"erase"}));
+        start_copying(&s);
+        apply(&s, "undo-inside", json!({"type":"undo"}));
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "paused", "{status}");
+        assert_eq!(status["pauseReason"], CHANGED_SCOPE, "{status}");
+    }
+
+    #[test]
+    fn a_change_with_no_pass_running_and_an_owner_pause_keep_their_meaning() {
+        let s = fixture();
+        let (work, other) = copy_fixture(&s);
+        // No pass is running: nothing is stopped, and the next pass is not born paused.
+        apply(&s, "idle-change", json!({"type":"classify","path":work.join("Child").to_string_lossy(),"status":"erase"}));
+        apply(&s, "idle-other", json!({"type":"classify","path":other.to_string_lossy(),"status":"redownload"}));
+        assert_eq!(s.copy_queue.status().unwrap()["pauseRequested"], false);
+        start_copying(&s);
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "complete", "{status}");
+
+        // The owner's Pause: paused, without the changed-decision reason.
+        let s = fixture();
+        copy_fixture(&s);
+        start_copying(&s);
+        s.copy_queue.pause();
+        let status = finished_copy(&s);
+        assert_eq!(status["phase"], "paused", "{status}");
+        assert!(status["pauseReason"].is_null(), "{status}");
     }
 
     #[test]
