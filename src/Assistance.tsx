@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import type { UiControlRef } from './UIBridge';
@@ -14,6 +14,8 @@ import { approveButtonText } from './ui-rules';
 import { ResizeGrip } from './ReviewLayout';
 import { parseChildDecisions, staleAnswerNote } from './ez-choices';
 import type { ChildDecisions } from './ez-choices';
+import { classifyQuestionChange, clickAllowed, clickGuardUntil, ownerActionFinished, questionChangedNote } from './question-change';
+import type { OwnerAction } from './question-change';
 import './assistance.css';
 
 export interface Question {
@@ -179,6 +181,32 @@ export function useAssistedInterview(revision: number, scanSignal?: string, enab
   return { interview, reading, problem, refresh };
 }
 
+// Tracks the live question: a replacement the owner did not cause in this window is reported
+// (`swapped`) and clicks are ignored briefly after any question appears or is replaced.
+export function useQuestionChangeGuard(liveId: string | null) {
+  const last = useRef<string | null>(null);
+  const action = useRef<OwnerAction | null>(null);
+  const guard = useRef(0);
+  const [swappedId, setSwappedId] = useState<string | null>(null);
+  // Before paint, so a click can never reach a replaced question that is not yet guarded.
+  useLayoutEffect(() => {
+    const now = Date.now();
+    const change = classifyQuestionChange(last.current, liveId, action.current, now);
+    last.current = liveId;
+    if (change === 'same') return;
+    if (change === 'owner') action.current = null;
+    guard.current = clickGuardUntil(change, now, guard.current);
+    setSwappedId(change === 'swapped' ? liveId : null);
+  }, [liveId]);
+  return {
+    swapped: liveId !== null && swappedId === liveId,
+    clickAllowed: () => clickAllowed(guard.current, Date.now()),
+    finished: (fromId: string | null, succeeded: boolean) => { action.current = ownerActionFinished(fromId, succeeded, Date.now()); },
+    /** Forget the last question, e.g. while the view is hidden; its return is not a swap. */
+    forget: () => { last.current = null; setSwappedId(null); },
+  };
+}
+
 export function AssistanceInterview({ currentPath, revision, scanSignal, readOnly, onEdit, controlRef,
   footerHost, inspectQuestion, browser, deferMarked, onOpenMirror, onResizeScanDetails, inventoryReview, suspended }: {
   currentPath: string;
@@ -211,6 +239,10 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const reviewScroll = useRef<HTMLDivElement>(null);
   const question = interview?.question;
   const questionId = question?.id;
+  // A question replaced without the owner's action here offers every decision with none
+  // approved by one click, and a click already on its way is ignored.
+  const change = useQuestionChangeGuard(questionId ?? null);
+  const swapped = change.swapped && Boolean(question) && !question?.manualConfirmation;
   const choosing = questionId !== undefined && overrideQuestion === questionId;
   const changedChoice = choosing && overrideDraft?.questionId === questionId ? overrideDraft.status : null;
   function changeScanDetails(open: boolean): void {
@@ -253,6 +285,8 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     },
   };
   useEffect(() => () => { controlRef.current = null; }, [controlRef]);
+  // While EZ review covers this panel the owner answers there; what is shown on return is not a swap.
+  useEffect(() => { if (suspended) change.forget(); }, [suspended]);
 
   useEffect(() => {
     if (questionId && !suspended) {
@@ -274,11 +308,14 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     inFlight.current = true;
     setWorking(true);
     setActionProblem(null);
+    const fromId = questionId ?? null;
     try {
       await work();
+      change.finished(fromId, true);
       setOverrideQuestion(null);
       setOverrideDraft(null);
     } catch (error) {
+      change.finished(fromId, false);
       setActionProblem(staleAnswerNote(String(error)) ?? String(error));
     } finally {
       inFlight.current = false;
@@ -289,6 +326,10 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
 
   function edit(operation: Operation): void {
     void perform(() => onEdit(operation, interview?.revision ?? revision));
+  }
+  // A click on the question that lands just after it appeared or changed is ignored.
+  function clicked(action: () => void): () => void {
+    return () => { if (change.clickAllowed()) action(); };
   }
 
   function answer(status: Status, overrideConfirmed = false): void {
@@ -331,7 +372,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const stage = working ? 'Updating review' : problem || actionProblem ? 'Needs attention'
     : early && scanActive ? (question ? 'Question ready · scan running' : 'Branch ready · scan running')
     : reviewStage(interview);
-  const showDetails = detailsOpen || choosing || Boolean(problem || actionProblem);
+  const showDetails = detailsOpen || choosing || swapped || Boolean(problem || actionProblem);
   const approveLabel = question?.manualConfirmation ? 'Compare manual backup' : question?.adaptive
     ? approveButtonText(LABELS[question.status], true)
     : question ? approveButtonText(decisionChoiceLabel(question.status), false) : 'Approve';
@@ -388,6 +429,8 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
     {phase === 'scanning' && <p className="assistance-waiting">Questions appear as soon as a finished branch has enough coverage to review.</p>}
     {phase === 'other-scan' && <p>Another folder is being inventoried. You can start this scope when that scan stops.</p>}
     {phase === 'paused' && <p>The inventory is paused. Resume it to continue the interview.</p>}
+    {change.swapped && question && !actionProblem &&
+      <p role="alert" className="assistance-question-changed">{questionChangedNote(question.path)}</p>}
     {question && <section className="assistance-question" aria-labelledby="assistance-question-title">
       <div className="assistance-recommendation">
         <span><Sparkles size={15} aria-hidden="true"/>{question.manualConfirmation
@@ -408,16 +451,17 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
         ? <p>{question.kind === 'file' ? 'Compare its parent folder with the manual backup to verify this file.' : 'Compare this folder with its manual backup to verify the match.'}</p>
         : <p>If Auto-copy is on, Migrate now can enter the copy queue.</p>}
       {question.early && <p>This question covers one inventoried branch while the rest of the inventory continues.</p>}
-      {choosing ? <fieldset ref={override} className="assistance-overrides">
-        <legend>Choose a different decision</legend>
+      {choosing || swapped ? <fieldset ref={override} className="assistance-overrides">
+        <legend>{swapped && !choosing ? 'Choose a decision' : 'Choose a different decision'}</legend>
         <p>Choose To Redownload only if you can recreate what you need. To be ERASED excludes the item from migration.</p>
         <p>Manual backup records your plan. A matching mirror comparison can verify it.</p>
-        {DECISION_CHOICES.filter(status => status !== 'attention' && status !== question.status &&
+        {DECISION_CHOICES.filter(status => status !== 'attention' && (swapped || status !== question.status) &&
           !(question.manualConfirmation && status === 'manual-pending')).map(status =>
           <button key={status} aria-pressed={question.adaptive ? changedChoice === status : undefined}
             disabled={locked || Boolean(problem)}
-            onClick={() => answer(status)}>
+            onClick={clicked(() => answer(status))}>
             <span className={`decision-dot status-${status}`} aria-hidden="true"/>{decisionChoiceLabel(status)}
+            {status === question.status && <small>{question.source === 'codex' ? 'AI suggestion' : 'Suggested'}</small>}
           </button>)}
       </fieldset> : null}
     </section>}
@@ -480,20 +524,22 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
         {changedChoice && <>
           <span>Apply {LABELS[changedChoice]} to this exact path</span>
           <button ref={overrideConfirm} className="primary" disabled={locked || Boolean(problem)}
-            onClick={() => answer(changedChoice, true)}>Confirm override</button>
+            onClick={clicked(() => answer(changedChoice, true))}>Confirm override</button>
         </>}
       </div> : <div className="assistance-actions assistance-review-actions">
         {browsingElsewhere && <button onClick={returnToQuestion}>Show question folder</button>}
         {question.kind === 'folder' && !question.manualConfirmation && <button disabled={locked || Boolean(problem)}
-          onClick={() => edit({ type: 'assist', action: 'split', path: question.path, questionId: question.id })}>
+          onClick={clicked(() => edit({ type: 'assist', action: 'split', path: question.path, questionId: question.id }))}>
           <FolderTree size={16} aria-hidden="true"/> Review children
         </button>}
-        <button disabled={locked || Boolean(problem)} onClick={() => chooseOverride(true)}>Override</button>
+        {!swapped && <button disabled={locked || Boolean(problem)} onClick={() => chooseOverride(true)}>Override</button>}
         <button disabled={locked || Boolean(problem)}
-          onClick={() => edit({ type: 'assist', action: 'defer', path: question.path, questionId: question.id })}>Skip for now</button>
-        <button className="primary" aria-label={approveLabel} title={approveLabel} disabled={locked || Boolean(problem)}
-          onClick={() => { if (question.manualConfirmation) compareManualBackup(question); else answer(question.status); }}>
-          <Check size={16} aria-hidden="true"/>{question.manualConfirmation ? 'Compare backup' : approveLabel}
+          onClick={clicked(() => edit({ type: 'assist', action: 'defer', path: question.path, questionId: question.id }))}>Skip for now</button>
+        {/* After an unexpected change nothing is approved by one click: the owner picks above. */}
+        <button className="primary" aria-label={swapped ? 'Choose a decision' : approveLabel} title={swapped ? 'Choose a decision' : approveLabel}
+          disabled={swapped || locked || Boolean(problem)}
+          onClick={clicked(() => { if (question.manualConfirmation) compareManualBackup(question); else answer(question.status); })}>
+          <Check size={16} aria-hidden="true"/>{swapped ? 'Choose a decision' : question.manualConfirmation ? 'Compare backup' : approveLabel}
         </button>
       </div>}
     </div>, footerHost)}

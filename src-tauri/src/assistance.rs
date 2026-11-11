@@ -11,9 +11,19 @@ use std::{
 #[derive(Default)]
 pub struct Cache(
     Mutex<Option<Arc<Inventory>>>,
-    Mutex<Option<(String, String)>>,
+    Mutex<Option<Offered>>,
     Mutex<Option<BranchRefresh>>,
 );
+
+/// The question last offered for a scope. It keeps being offered until it is answered,
+/// skipped, split or becomes invalid; a branch that finishes later queues behind it.
+#[derive(Clone)]
+struct Offered {
+    scope: String,
+    /// The finished branch it was asked from while the inventory ran, if any.
+    branch: Option<String>,
+    path: String,
+}
 
 struct BranchRefresh {
     scope: String,
@@ -416,13 +426,25 @@ fn branch_eligible(s: &AppState, doc: &Value, path: &str, confirmations: &crate:
     !resolved(s, doc, path, confirmations) || split.contains(&path.to_lowercase())
 }
 
+/// The question offered earlier for this scope, if any.
+fn offered(s: &AppState, scope: &str) -> Result<Option<Offered>, String> {
+    Ok(s.assistance.1.lock().map_err(error)?.clone()
+        .filter(|offered| offered.scope.eq_ignore_ascii_case(scope)))
+}
+
+/// `prefer` orders the offered question first when it is still a question of this branch;
+/// `exact` offers nothing unless the first question is that path.
+#[allow(clippy::too_many_arguments)]
 fn offer_early_branch(s: &AppState, doc: &Value, scope: &str, path: &str, scan: &Value,
-    slate: &mut Vec<Value>, limit: usize, view: &mut Value) -> Result<bool, String> {
+    slate: &mut Vec<Value>, limit: usize, view: &mut Value, prefer: Option<&str>, exact: bool) -> Result<bool, String> {
     let Some(basis) = current_early_basis(s, path)? else { return Ok(false) };
     let inventory = Inventory::load(s, path, scan, &basis.stamp)?;
     if inventory.directories[0].gap_below || inventory.gaps != 0 { return Ok(false); }
-    let (questions, unavailable) = pick_question(s, doc, &inventory, limit)?;
+    let (questions, unavailable) = pick_question(s, doc, &inventory, limit, prefer)?;
     if questions.is_empty() || unavailable != 0 || !early_branch_current(s, path, &basis.stamp)? {
+        return Ok(false);
+    }
+    if exact && !prefer.is_some_and(|prefer| questions[0].path.eq_ignore_ascii_case(prefer)) {
         return Ok(false);
     }
     slate.extend(questions.into_iter().map(|question| {
@@ -430,7 +452,6 @@ fn offer_early_branch(s: &AppState, doc: &Value, scope: &str, path: &str, scan: 
         displayed["earlyBranch"] = json!(path);
         displayed
     }));
-    *s.assistance.1.lock().map_err(error)? = Some((scope.to_owned(), path.to_owned()));
     view["phase"] = json!("question");
     view["question"] = slate[0].clone();
     view["earlyBranch"] = json!(path);
@@ -443,21 +464,24 @@ fn offer_early_branch(s: &AppState, doc: &Value, scope: &str, path: &str, scan: 
 
 fn early_questions(s: &AppState, doc: &Value, scope: &str, scan: &Value,
     slate: &mut Vec<Value>, limit: usize, view: &mut Value) -> Result<(), String> {
-    let pinned = s.assistance.1.lock().map_err(error)?.clone();
+    // The branch of the question already offered comes first, so a branch that finishes
+    // later queues behind it instead of replacing it.
+    let pinned = offered(s, scope)?;
     let mut candidates = vec![scope.to_owned()];
     candidates.extend(early_children(s, scope)?);
-    if let Some((owner, path)) = pinned {
-        if owner == scope && filesystem::under(&path, scope) {
+    if let Some(path) = pinned.as_ref().and_then(|offered| offered.branch.clone()) {
+        if filesystem::under(&path, scope) {
             candidates.retain(|candidate| !candidate.eq_ignore_ascii_case(&path));
             candidates.insert(0, path);
         }
     }
+    let prefer = pinned.as_ref().map(|offered| offered.path.as_str());
     let confirmations = crate::manual_backup::ConfirmationCache::default();
     let overrides = saved_paths(doc, "split");
     let deferred = saved_paths(doc, "deferred");
     for path in candidates {
         if branch_eligible(s, doc, &path, &confirmations, &overrides, &deferred)
-            && offer_early_branch(s, doc, scope, &path, scan, slate, limit, view)? {
+            && offer_early_branch(s, doc, scope, &path, scan, slate, limit, view, prefer, false)? {
             return Ok(());
         }
     }
@@ -479,7 +503,7 @@ fn completed_branch_questions(s: &AppState, doc: &Value, scope: &str, scan: &Val
         if !branch_eligible(s, doc, &path, &confirmations, &split, &deferred) {
             continue;
         }
-        if offer_early_branch(s, doc, scope, &path, scan, slate, limit, view)? {
+        if offer_early_branch(s, doc, scope, &path, scan, slate, limit, view, None, false)? {
             return Ok(());
         }
         if refresh && stale.len() < AUTO_REFRESH_ATTEMPT_LIMIT && early_basis(&db, &path, scan)?.is_some() {
@@ -499,7 +523,7 @@ fn completed_branch_questions(s: &AppState, doc: &Value, scope: &str, scan: &Val
     });
     for path in stale {
         if s.index.refresh_interview_branch(&path, &s.volumes, AUTO_REFRESH_ENTRY_LIMIT).is_ok()
-            && offer_early_branch(s, doc, scope, &path, scan, slate, limit, view)? {
+            && offer_early_branch(s, doc, scope, &path, scan, slate, limit, view, None, false)? {
             break;
         }
     }
@@ -687,6 +711,7 @@ fn pick_question(
     doc: &Value,
     inventory: &Inventory,
     limit: usize,
+    prefer: Option<&str>,
 ) -> Result<(Vec<Question>, usize), String> {
     let split = saved_paths(doc, "split");
     let deferred = saved_paths(doc, "deferred");
@@ -773,6 +798,12 @@ fn pick_question(
             unresolved[right].cmp(&unresolved[left]).then(b.bytes.cmp(&a.bytes))
                 .then_with(|| a.path.cmp(&b.path))
         });
+        // A decision saved elsewhere can change the counts; the offered question stays first.
+        if let Some(position) = prefer.and_then(|prefer| ids.iter()
+            .position(|&id| inventory.directories[id].path.eq_ignore_ascii_case(prefer))) {
+            let id = ids.remove(position);
+            ids.insert(0, id);
+        }
         ids.into_iter().take(limit).map(|id| Question::directory(&inventory.directories[id])).collect()
     };
     let branch = if !protected_exceptions.is_empty() { choose(protected_exceptions) }
@@ -975,6 +1006,18 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         view["scan"]["error"] = json!("This folder was skipped as generated. Scan including generated folders to review it.");
         return Ok(view);
     }
+    // A question offered from a finished branch while the inventory ran stays offered after
+    // the inventory finishes, until it is answered, skipped, split or its branch changes.
+    let pinned = offered(s, scope)?;
+    if let Some(Offered { branch: Some(branch), path, .. }) = &pinned {
+        let confirmations = crate::manual_backup::ConfirmationCache::default();
+        let (split, deferred) = (saved_paths(doc, "split"), saved_paths(doc, "deferred"));
+        if filesystem::under(branch, scope) && branch_eligible(s, doc, branch, &confirmations, &split, &deferred)
+            && offer_early_branch(s, doc, scope, branch, &scan, slate, limit, &mut view, Some(path), true)? {
+            return Ok(view);
+        }
+    }
+    let prefer = pinned.as_ref().filter(|offered| offered.branch.is_none()).map(|offered| offered.path.as_str());
     let stamp = scan["finishedAt"]
         .as_str()
         .ok_or("Inventory completion time is missing")?;
@@ -1010,7 +1053,7 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
             .cloned()
             .ok_or("Inventory snapshot unavailable")?
     };
-    let (mut questions, unavailable) = pick_question(s, doc, &inventory, limit)?;
+    let (mut questions, unavailable) = pick_question(s, doc, &inventory, limit, prefer)?;
     if questions.is_empty() {
         questions.extend(pending_question(s, doc, &inventory, &pending));
     }
@@ -1038,6 +1081,12 @@ pub(crate) fn external_slate(s: &AppState, doc: &Value, limit: usize) -> Result<
 fn interview_slate(s: &AppState, doc: &Value, limit: usize, refresh_completed: bool) -> Result<(Value,Vec<Value>), String> {
     let mut slate = Vec::new();
     let view = snapshot_inner(s, doc, &mut slate, limit.clamp(1,12), refresh_completed)?;
+    // Remember the question offered now; without one, nothing stays pinned.
+    *s.assistance.1.lock().map_err(error)? = slate.first().and_then(|question| Some(Offered {
+        scope: view["scope"].as_str()?.to_owned(),
+        branch: question["earlyBranch"].as_str().map(str::to_owned),
+        path: question["path"].as_str()?.to_owned(),
+    }));
     Ok((view,slate))
 }
 
@@ -1332,6 +1381,67 @@ mod tests {
         s.audit.record_watch_change(&format!("{ready}\\keep.txt"), "modified").unwrap();
         assert_eq!(edit(&s, "stale-early-answer", answer(&first["question"], "last-moment")).unwrap_err(), QUESTION_CHANGED);
         assert!(document(&s).unwrap()["decisions"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_offered_question_stays_while_more_branches_and_the_inventory_finish() {
+        let s = fixture();
+        write(&s, r"Zed\keep.txt");
+        write(&s, r"Alpha\keep.txt");
+        write(&s, r"Work\Child\pending.txt");
+        let root = s.volumes[0].root.clone();
+        edit(&s, "scope", json!({"type":"assist","action":"scope","path":root})).unwrap();
+        run_inventory(&s, root.clone(), false);
+        let finished = scan_state(&s).unwrap()["finishedAt"].clone();
+        let db = s.index.connect().unwrap();
+        let set_state = |path: &str, state: &str| {
+            db.execute("UPDATE queue SET state=?2 WHERE path=?1", params![format!("{root}\\{path}"), state]).unwrap();
+        };
+        set_state("Alpha", "working");
+        set_state("Work", "working");
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','running','$.finishedAt',null) WHERE key='scan'", []).unwrap();
+        let first = current(&s)["question"].clone();
+        assert_eq!(first["path"], format!("{root}\\Zed"), "{first}");
+
+        // Branches that finish later, Alpha before Zed by name, queue behind the offered question.
+        set_state("Alpha", "done");
+        assert_eq!(current(&s)["question"]["id"], first["id"]);
+        set_state("Work", "done");
+        assert_eq!(current(&s)["question"]["id"], first["id"]);
+        // So does the end of the inventory, whose own order would ask about Alpha first.
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','complete','$.finishedAt',?1) WHERE key='scan'",
+            [finished.as_str().unwrap()]).unwrap();
+        let after = current(&s);
+        assert_eq!(after["question"]["id"], first["id"], "{after}");
+
+        // Answering it yields the next question.
+        edit(&s, "answer-zed", answer(&first, "last-moment")).unwrap();
+        let next = current(&s)["question"].clone();
+        assert!(next.is_object() && next["path"] != first["path"], "{next}");
+        assert_eq!(current(&s)["question"]["id"], next["id"]);
+    }
+
+    #[test]
+    fn a_branch_change_replaces_the_offered_question_and_refuses_its_answer() {
+        let s = fixture();
+        write(&s, r"Alpha\keep.txt");
+        write(&s, r"Zed\keep.txt");
+        write(&s, r"Work\Child\pending.txt");
+        let root = s.volumes[0].root.clone();
+        edit(&s, "scope", json!({"type":"assist","action":"scope","path":root})).unwrap();
+        run_inventory(&s, root.clone(), false);
+        let db = s.index.connect().unwrap();
+        db.execute("UPDATE queue SET state='working' WHERE path=?1", [format!("{root}\\Work")]).unwrap();
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','running','$.finishedAt',null) WHERE key='scan'", []).unwrap();
+        let first = current(&s)["question"].clone();
+        assert_eq!(first["path"], format!("{root}\\Alpha"), "{first}");
+        thread::sleep(Duration::from_millis(3));
+        s.audit.record_watch_change(&format!("{root}\\Alpha\\keep.txt"), "modified").unwrap();
+        let replaced = current(&s)["question"].clone();
+        assert_eq!(replaced["path"], format!("{root}\\Zed"), "{replaced}");
+        let before = document(&s).unwrap();
+        assert_eq!(edit(&s, "stale-answer", answer(&first, "erase")).unwrap_err(), QUESTION_CHANGED);
+        assert_eq!(document(&s).unwrap(), before);
     }
 
     /// A Ready branch whose inventory finished while another branch is still being scanned.

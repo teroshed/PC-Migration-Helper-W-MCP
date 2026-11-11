@@ -162,6 +162,7 @@
 .assistance-overrides button[aria-pressed=true] { border-color: #9ebcff; background: #2c4870; }
 .assistance-reason { overflow-wrap: anywhere; }
 .assistance-error { color: #ffb9b5; }
+.assistance-question-changed { color: #f0d29f; }
 .assistance-coverage { color: #aabdd8; font-size: 12px; }
 
 .assistance-footer {

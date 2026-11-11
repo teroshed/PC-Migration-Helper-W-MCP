@@ -142,5 +142,6 @@
 @media (forced-colors: active) {
   .ez-choice:has(input:checked), .ez-entry[aria-expanded="true"] { border-color: Highlight; }
 }
+.ez-question-changed { color: #f0d29f; background: #362e22; border-color: #6c5a3a; }
 .ez-inside-note { color: #f0d29f; font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
 .ez-saved-note { color: #b8e0c8; overflow-wrap: anywhere; }

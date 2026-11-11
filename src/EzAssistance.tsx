@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, ArrowRight, ChevronDown, File, Folder, LoaderCircle, Sparkles } from 'lucide-react';
-import { reviewStage, useAssistedInterview } from './Assistance';
+import { reviewStage, useAssistedInterview, useQuestionChangeGuard } from './Assistance';
 import type { Question } from './Assistance';
 import { inventoryProgressLabel } from './assistance-progress';
 import { decisionChoiceLabel } from './classifications';
@@ -13,6 +13,7 @@ import { ezHandledLabel, ezPrimaryButton, initialSelection } from './ui-rules';
 import type { Operation } from './model';
 import type { UiCommand, UiControlRef, UiRequest } from './UIBridge';
 import { EzPreview } from './EzPreview';
+import { questionChangedNote } from './question-change';
 import './ez-assistance.css';
 
 type PastQuestion = { question: Question; outcome: string; choice?: Choice };
@@ -54,11 +55,15 @@ export function EzAssistance({
   const preview = useRef<UiControlRef['current']>(null);
   const past = position === null ? null : history[position];
   const live = interview?.question;
+  // A live question replaced without the owner's action here selects nothing until the owner
+  // picks, and a click already on its way is ignored.
+  const change = useQuestionChangeGuard(live?.id ?? null);
   const question = past?.question ?? live;
   const questionId = question?.id;
   const choices = question ? choicesFor(question) : [];
   const suggested = question?.recommendation === 'review-children' ? 'children' : question?.status;
-  const selected = initialSelection<Choice>(suggested, past?.choice, draft && draft.questionId === questionId ? draft.choice : null);
+  const selected = initialSelection<Choice>(change.swapped && !past ? null : suggested, past?.choice,
+    draft && draft.questionId === questionId ? draft.choice : null);
   const nextEffect = past ? 'history' : live?.manualConfirmation ? 'compare' : selected ?? null;
   // Decisions saved inside the folder that the selected folder answer will not replace.
   const insideNote = past || !live ? null : childDecisionNote(selected, live.childDecisions, decisionChoiceLabel);
@@ -92,9 +97,13 @@ export function EzAssistance({
     onWorking(true);
     setActionError(null);
     setSavedNote(null);
+    const fromId = live?.id ?? null;
     try {
       await work();
+      // The next question this brings is the owner's own doing.
+      change.finished(fromId, true);
     } catch (cause) {
+      change.finished(fromId, false);
       const raw = cause instanceof Error ? cause.message : String(cause);
       // A question that changed or was answered meanwhile: nothing was saved, and the
       // refresh below shows the current question.
@@ -140,12 +149,16 @@ export function EzAssistance({
     setPosition(position === null ? history.length - 1 : position - 1);
   }
 
-  function choose(choice: Choice): void {
+  function choose(choice: Choice, fromClick = false): void {
+    if (fromClick && !change.clickAllowed()) return;
     if (past || locked || !live || !choices.includes(choice)) throw new Error('That choice is unavailable for the current question.');
     setDraft({ questionId: live.id, choice });
   }
 
   async function advance(mode: 'next' | 'skip', expectedId?: string, expectedChoice?: unknown, bridge?: string): Promise<void> {
+    // A click that lands just after the question appeared or changed was meant for what was
+    // shown before; an agent's command names the question and choice it expects instead.
+    if (expectedId === undefined && !change.clickAllowed()) return;
     if (working || inFlight.current) throw new Error('Wait for the current review action to finish.');
     if (mode === 'next' && !past && live && !live.manualConfirmation && !selected) {
       throw new Error('No decision is selected. Choose one first; the app never selects To Redownload or To be ERASED for you.');
@@ -242,7 +255,7 @@ export function EzAssistance({
   control.current = {
     read: () => ({ scope, revision: interview?.revision ?? revision, working, reading,
       problem: actionError ?? problem, question, past: Boolean(past),
-      position, handled, choices, selected, nextEffect, scanPhase, scanDetails, provider, tdsh: connection, generating,
+      position, handled, choices, selected, nextEffect, questionChanged: change.swapped, scanPhase, scanDetails, provider, tdsh: connection, generating,
       preview: preview.current?.read() ?? null }),
     execute,
   };
@@ -265,6 +278,8 @@ export function EzAssistance({
     </div>
     {(problem || actionError) && <div className="ez-feedback" role="alert">{actionError ?? problem}
       {problem && <button onClick={() => act('retry')}>Try again</button>}</div>}
+    {change.swapped && live && !past && !actionError && !problem &&
+      <p className="ez-feedback ez-question-changed" role="alert">{questionChangedNote(live.path)}</p>}
     {question ? <>
       <div className="ez-subject">
         <div className="ez-identity">
@@ -289,7 +304,7 @@ export function EzAssistance({
               className={'ez-choice ' + (choice === 'children' ? '' : 'status-' + choice)}
               data-recommended={suggested === choice && question.recommendation !== 'defer'}>
               <input type="radio" name="ez-decision" checked={selected === choice}
-                onChange={() => choose(choice)}/>
+                onChange={() => choose(choice, true)}/>
               <span>{choiceLabel(choice)}</span>
               {suggested === choice && question.recommendation !== 'defer' &&
                 <small>{question.source === 'codex' ? 'AI suggestion' : 'Suggested'}</small>}
