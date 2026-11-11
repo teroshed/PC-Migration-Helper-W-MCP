@@ -60,7 +60,7 @@ pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_a
         };
         Ok(!folder
             || s.index.observed_after(path, &gap)?
-            || s.audit.checksum_complete_after(path, &gap)?)
+            || s.audit.checksum_complete_after(path, &gap, asserted_at)?)
     })()
     .unwrap_or(false)
 }

@@ -2218,6 +2218,69 @@ mod tests {
     }
 
     #[test]
+    fn a_first_checksum_pass_after_a_backup_assertion_keeps_it_current() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), status, "{status}: a first observation is not a change");
+            pause();
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), status, "{status}: an unchanged second pass keeps it current");
+        }
+    }
+
+    #[test]
+    fn a_content_change_between_checksum_passes_after_an_assertion_makes_it_stale() {
+        for status in ASSERTIONS {
+            let (s, work) = asserted_work(status);
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            let file = work.join("Child").join("kept.txt");
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            pause();
+            std::fs::write(&file, b"KEPT").unwrap(); // same size, different bytes
+            std::fs::File::options().write(true).open(&file).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: the digest differs from the first pass");
+        }
+    }
+
+    #[test]
+    fn a_file_added_after_a_backup_assertion_keeps_it_stale_through_checksum_passes() {
+        for status in ASSERTIONS {
+            // Monitoring running: the addition is a recorded change.
+            let (s, work) = asserted_work(status);
+            let added = work.join("Child").join("added.txt");
+            std::fs::write(&added, b"new").unwrap();
+            s.audit.record_watch_change(&added.to_string_lossy(), "created").unwrap();
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: watched addition");
+
+            // Added while the app was closed: the checksum pass finds a file it first
+            // recorded after the assertion, so that pass cannot cover the gap.
+            let s = fixture();
+            let work = PathBuf::from(&s.volumes[0].root).join("Work");
+            std::fs::write(work.join("Child").join("kept.txt"), b"kept").unwrap();
+            observe_tree(&s, &work);
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            pause();
+            apply(&s, &format!("assert-{status}"), json!({"type":"classify","path":work.to_string_lossy(),"status":status}));
+            assert_eq!(effective_status(&s, &work), status);
+            restart_gap(&s);
+            std::fs::write(work.join("Child").join("added.txt"), b"new").unwrap();
+            audit_control_service(&s, "start", "all", None).unwrap();
+            wait_audit(&s);
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: addition during a gap");
+        }
+    }
+
+    #[test]
     fn backup_assertions_and_change_log_exclusions() {
         for status in ASSERTIONS {
             let (s, work) = asserted_work(status);

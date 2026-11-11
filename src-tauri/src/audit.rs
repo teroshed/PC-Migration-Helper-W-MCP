@@ -150,6 +150,12 @@ impl Audit {
                 )
                 .map_err(error)?;
             }
+            // When a row was first recorded; changed_at equal to it means "first
+            // observed", not "differs from an earlier record". NULL for older rows.
+            if !names.iter().any(|n| n == "first_seen_at") {
+                db.execute(&format!("ALTER TABLE {table} ADD COLUMN first_seen_at TEXT"), [])
+                    .map_err(error)?;
+            }
         }
         db.execute(
             "INSERT OR IGNORE INTO meta VALUES('changeSequence','0')",
@@ -345,7 +351,7 @@ impl Audit {
             tx.execute("INSERT INTO runs(phase,roots,started_at,workers,baseline) VALUES('discovering',?1,?2,?3,?4)",params![serde_json::to_string(&selected).map_err(error)?,now(),workers.clamp(1,8) as i64,prior==0]).map_err(error)?;
             let id = tx.last_insert_rowid();
             for root in &selected {
-                tx.execute("INSERT INTO dirs(path,parent,run,state,changed_at) VALUES(?1,'',?2,'pending',?3) ON CONFLICT(path) DO UPDATE SET run=?2,state='pending',problem=NULL,discovered=0,counted=0,hashed=0,failed=0,logical=0,allocated=0,unknown=0,gaps=0",params![root,id,now()]).map_err(error)?;
+                tx.execute("INSERT INTO dirs(path,parent,run,state,changed_at,first_seen_at) VALUES(?1,'',?2,'pending',?3,?3) ON CONFLICT(path) DO UPDATE SET run=?2,state='pending',problem=NULL,discovered=0,counted=0,hashed=0,failed=0,logical=0,allocated=0,unknown=0,gaps=0",params![root,id,now()]).map_err(error)?;
             }
             touch(&tx)?;
             tx.commit().map_err(error)?;
@@ -636,7 +642,7 @@ impl Audit {
         let mut gaps = 0i64;
         for e in items {
             if e.kind == "folder" || e.kind == "gap-folder" {
-                tx.execute("INSERT INTO dirs(path,parent,run,state,changed_at) VALUES(?1,?2,?3,'pending',?4) ON CONFLICT(path) DO UPDATE SET parent=?2,run=?3,state=CASE WHEN run=?3 THEN state ELSE 'pending' END,discovered=CASE WHEN run=?3 THEN discovered ELSE 0 END,counted=CASE WHEN run=?3 THEN counted ELSE 0 END,hashed=CASE WHEN run=?3 THEN hashed ELSE 0 END,failed=CASE WHEN run=?3 THEN failed ELSE 0 END,logical=CASE WHEN run=?3 THEN logical ELSE 0 END,allocated=CASE WHEN run=?3 THEN allocated ELSE 0 END,unknown=CASE WHEN run=?3 THEN unknown ELSE 0 END,gaps=CASE WHEN run=?3 THEN gaps ELSE 0 END",params![e.path,parent,run,now()]).map_err(error)?;
+                tx.execute("INSERT INTO dirs(path,parent,run,state,changed_at,first_seen_at) VALUES(?1,?2,?3,'pending',?4,?4) ON CONFLICT(path) DO UPDATE SET parent=?2,run=?3,state=CASE WHEN run=?3 THEN state ELSE 'pending' END,discovered=CASE WHEN run=?3 THEN discovered ELSE 0 END,counted=CASE WHEN run=?3 THEN counted ELSE 0 END,hashed=CASE WHEN run=?3 THEN hashed ELSE 0 END,failed=CASE WHEN run=?3 THEN failed ELSE 0 END,logical=CASE WHEN run=?3 THEN logical ELSE 0 END,allocated=CASE WHEN run=?3 THEN allocated ELSE 0 END,unknown=CASE WHEN run=?3 THEN unknown ELSE 0 END,gaps=CASE WHEN run=?3 THEN gaps ELSE 0 END",params![e.path,parent,run,now()]).map_err(error)?;
                 tx.execute(
                     "UPDATE dirs SET seen_token=?2 WHERE path=?1",
                     params![e.path, token],
@@ -697,7 +703,7 @@ impl Audit {
             } else {
                 "pending"
             };
-            tx.execute("INSERT INTO files(path,parent,kind,run,state,logical,allocated,identity,mtime,changed_at,first_run,problem) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?4,?11) ON CONFLICT(path) DO UPDATE SET parent=?2,kind=?3,run=?4,state=?5,logical=?6,allocated=?7,identity=?8,mtime=?9,problem=?11,changed_at=CASE WHEN identity<>?8 OR mtime<>?9 OR logical<>?6 OR kind<>?3 THEN ?10 ELSE changed_at END",params![e.path,parent,e.kind,run,state,e.logical,e.allocated,e.identity,e.mtime,now(),e.problem]).map_err(error)?;
+            tx.execute("INSERT INTO files(path,parent,kind,run,state,logical,allocated,identity,mtime,changed_at,first_run,problem,first_seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?4,?11,?10) ON CONFLICT(path) DO UPDATE SET parent=?2,kind=?3,run=?4,state=?5,logical=?6,allocated=?7,identity=?8,mtime=?9,problem=?11,changed_at=CASE WHEN identity<>?8 OR mtime<>?9 OR logical<>?6 OR kind<>?3 THEN ?10 ELSE changed_at END",params![e.path,parent,e.kind,run,state,e.logical,e.allocated,e.identity,e.mtime,now(),e.problem]).map_err(error)?;
             tx.execute(
                 "UPDATE files SET seen_token=?2 WHERE path=?1",
                 params![e.path, token],
@@ -776,7 +782,7 @@ impl Audit {
             .query_row("SELECT state FROM dirs WHERE path=?1", [path], |r| r.get(0))
             .optional()
             .map_err(error)?;
-        tx.execute("INSERT INTO dirs(path,parent,run,state,problem,observed_at,changed_at,gaps) VALUES(?1,'',?2,'gap',?3,?4,?4,1) ON CONFLICT(path) DO UPDATE SET state='gap',problem=?3,observed_at=?4,changed_at=CASE WHEN coalesce(problem,'')<>?3 THEN ?4 ELSE changed_at END,gaps=CASE WHEN state='gap' THEN gaps ELSE gaps+1 END",params![path,run,problem,now()]).map_err(error)?;
+        tx.execute("INSERT INTO dirs(path,parent,run,state,problem,observed_at,changed_at,gaps,first_seen_at) VALUES(?1,'',?2,'gap',?3,?4,?4,1,?4) ON CONFLICT(path) DO UPDATE SET state='gap',problem=?3,observed_at=?4,changed_at=CASE WHEN coalesce(problem,'')<>?3 THEN ?4 ELSE changed_at END,gaps=CASE WHEN state='gap' THEN gaps ELSE gaps+1 END",params![path,run,problem,now()]).map_err(error)?;
         if prior.as_deref() != Some("gap") {
             tx.execute("UPDATE runs SET gaps=gaps+1 WHERE id=?1", [run])
                 .map_err(error)?;
@@ -1288,14 +1294,17 @@ impl Audit {
         }
         Ok(false)
     }
-    /// Observed source changes at or below `path` after `since`: audit rows and live
-    /// watcher events. Unlike `changed_below`, an unobserved interval (coverage gap)
-    /// is not a change here; `gap_since` reports it separately.
+    /// Observed source changes at or below `path` after `since`: audit rows that differ
+    /// from an earlier audit record, and live watcher events. A first audit observation
+    /// (changed_at still equal to first_seen_at) has nothing to differ from and is not a
+    /// change here; while monitoring runs without a gap, anything new since `since`
+    /// raised its own watcher event. Unlike `changed_below`, an unobserved interval
+    /// (coverage gap) is not a change here; `gap_since` reports it separately.
     pub(crate) fn changed_since(&self, path: &str, since: &str) -> Result<bool, String> {
         let db = self.connect()?;
         let (low, high) = prefix_range(path);
         for table in ["files", "dirs", "watch_changes"] {
-            let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)){} LIMIT 1",if table=="watch_changes"{" AND kind<>'coverage-gap'"}else{""});
+            let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)){} LIMIT 1",if table=="watch_changes"{" AND kind<>'coverage-gap'"}else{" AND (first_seen_at IS NULL OR changed_at<>first_seen_at)"});
             if db.query_row(&sql, params![since, path, low, high], |r| r.get::<_, i64>(0)).optional().map_err(error)?.is_some() {
                 return Ok(true);
             }
@@ -1322,10 +1331,18 @@ impl Audit {
     }
     /// Content evidence for a folder after `after`: every folder at or below `path`
     /// finished discovery in a checksum run that started after `after`, and every file
-    /// discovered there has a stable digest (the completeness `stats_for` reports).
-    pub(crate) fn checksum_complete_after(&self, path: &str, after: &str) -> Result<bool, String> {
+    /// discovered there has a stable digest (the completeness `stats_for` reports). A
+    /// file or folder the audit first recorded after `asserted_at` has no earlier record
+    /// to compare, so it cannot show the gap left it unchanged; then this is false.
+    pub(crate) fn checksum_complete_after(&self, path: &str, after: &str, asserted_at: &str) -> Result<bool, String> {
         let db = self.connect()?;
         let (low, high) = prefix_range(path);
+        for table in ["files", "dirs"] {
+            let sql=format!("SELECT 1 FROM {table} WHERE first_seen_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)) LIMIT 1");
+            if db.query_row(&sql, params![asserted_at, path, low, high], |r| r.get::<_, i64>(0)).optional().map_err(error)?.is_some() {
+                return Ok(false);
+            }
+        }
         let (own, unfinished, discovered, settled, failed, gaps): (i64, i64, i64, i64, i64, i64) = db.query_row("SELECT coalesce(sum(path=?1),0),coalesce(sum(state<>'done' OR run NOT IN (SELECT id FROM runs WHERE started_at>?4)),0),coalesce(sum(discovered),0),coalesce(sum(hashed+failed),0),coalesce(sum(failed),0),coalesce(sum(gaps),0) FROM dirs WHERE state<>'missing' AND (path=?1 OR (path>=?2 COLLATE NOCASE AND path<?3 COLLATE NOCASE))",params![path,low,high,after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(error)?;
         Ok(own > 0 && unfinished == 0 && settled == discovered && failed == 0 && gaps == 0)
     }
