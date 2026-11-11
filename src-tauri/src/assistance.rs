@@ -663,13 +663,21 @@ impl Question {
             )
             .as_bytes(),
         );
-        let child_exceptions = doc["decisions"].as_object().into_iter().flat_map(|marks| marks.values())
+        let child_marks: Vec<&Value> = doc["decisions"].as_object().into_iter().flat_map(|marks| marks.values())
             .filter(|mark| mark["noteOnly"] != true && mark["path"].as_str().is_some_and(|path|
-                !path.eq_ignore_ascii_case(&self.path) && filesystem::under(path, &self.path))).count();
+                !path.eq_ignore_ascii_case(&self.path) && filesystem::under(path, &self.path))).collect();
+        let child_exceptions = child_marks.len();
+        // Saved decisions inside this folder, by status: they keep winning over a folder answer.
+        let mut child_statuses = serde_json::Map::new();
+        for status in child_marks.iter().filter_map(|mark| mark["status"].as_str()) {
+            let count = child_statuses.get(status).and_then(Value::as_u64).unwrap_or(0) + 1;
+            child_statuses.insert(status.to_owned(), json!(count));
+        }
         json!({"id":id,"path":self.path,"kind":self.kind,"files":self.files,"bytes":self.bytes,
             "prompt":prompt,"status":proposed,"agentStatus":agent_status,"reason":evidence,
             "source":if suggestion.is_some() {"codex"} else {"local"},"manualConfirmation":self.manual_confirmation,
-            "protected":self.protected,"rebuildableHint":self.reusable,"exceptions":child_exceptions,"coverageGaps":0,
+            "protected":self.protected,"rebuildableHint":self.reusable,"exceptions":child_exceptions,
+            "childDecisions":{"total":child_exceptions,"statuses":child_statuses},"coverageGaps":0,
             "sourceFingerprint":source_fingerprint})
     }
 }
@@ -1041,23 +1049,26 @@ pub fn snapshot(s: &AppState, doc: &Value) -> Result<Value, String> {
     Ok(view)
 }
 
+/// Refusal for an answer to a question that is no longer the displayed one, for example
+/// because its branch changed while it was open. Nothing is saved; the window shows the
+/// refreshed question with this sentence.
+pub(crate) const QUESTION_CHANGED: &str =
+    "This folder changed while the question was open; here is the updated question.";
+/// Refusal for a second answer to a question already answered (by the owner or an agent).
+pub(crate) const ALREADY_ANSWERED: &str =
+    "This question was already answered, so nothing was changed. Here is the next question.";
+
 pub fn validate_question(s: &AppState, doc: &Value, op: &Value) -> Result<Value, String> {
     let current = snapshot(s, doc)?;
     let question = current["question"].clone();
     if !question.is_object() || question["id"] != op["questionId"] || question["path"] != op["path"]
     {
-        return Err(
-            "The interview question changed. Read the current question before applying a decision."
-                .into(),
-        );
+        let answered = doc["history"].as_array().is_some_and(|history| history.iter()
+            .any(|event| event["assistanceQuestion"]["id"] == op["questionId"]));
+        return Err(if answered { ALREADY_ANSWERED } else { QUESTION_CHANGED }.into());
     }
     if question["adaptive"] == true {
         crate::adaptive_review::validate_saved_question(s, doc, op)?;
-    }
-    if question["earlyBranch"].is_string() && op["type"] == "assistAnswer"
-        && matches!(op["status"].as_str(), Some("redownload" | "erase" | "on-external" | "manual-confirmed"))
-    {
-        return Err("Use a keep or manual backup decision for a question offered during inventory.".into());
     }
     Ok(question)
 }
@@ -1314,14 +1325,103 @@ mod tests {
         assert_eq!(first["scan"]["status"], "running");
         assert_eq!(first["phase"], "question", "{first}");
         assert_eq!(first["question"]["path"], ready);
-        assert!(edit(&s, "unsafe-early-answer", answer(&first["question"], "erase")).is_err());
 
         db.execute("UPDATE queue SET state='done' WHERE path=?1", [&work]).unwrap();
         assert_eq!(current(&s)["question"]["id"], first["question"]["id"]);
         thread::sleep(Duration::from_millis(3));
         s.audit.record_watch_change(&format!("{ready}\\keep.txt"), "modified").unwrap();
-        assert!(edit(&s, "stale-early-answer", answer(&first["question"], "last-moment")).is_err());
+        assert_eq!(edit(&s, "stale-early-answer", answer(&first["question"], "last-moment")).unwrap_err(), QUESTION_CHANGED);
         assert!(document(&s).unwrap()["decisions"].as_object().unwrap().is_empty());
+    }
+
+    /// A Ready branch whose inventory finished while another branch is still being scanned.
+    fn early_ready_question(s: &AppState) -> (String, Value) {
+        write(s, r"Ready\keep.txt");
+        write(s, r"Work\Child\pending.txt");
+        let root = &s.volumes[0].root;
+        edit(s, "early-scope", json!({"type":"assist","action":"scope","path":root})).unwrap();
+        run_inventory(s, root.clone(), false);
+        let db = s.index.connect().unwrap();
+        db.execute("UPDATE queue SET state='working' WHERE path=?1", [&format!("{root}\\Work")]).unwrap();
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','running','$.finishedAt',null) WHERE key='scan'", []).unwrap();
+        let view = current(s);
+        assert_eq!(view["scan"]["status"], "running");
+        assert_eq!(view["earlyBranch"], format!("{root}\\Ready"), "{view}");
+        (format!("{root}\\Ready"), view["question"].clone())
+    }
+
+    #[test]
+    fn an_early_question_accepts_every_decision_like_any_other_question() {
+        for status in ["erase", "redownload", "on-external"] {
+            let s = fixture();
+            let (ready, question) = early_ready_question(&s);
+            let agent_answer = json!({"basis":"user_instruction","operation":answer(&question, status)});
+            assert!(crate::agent_approval::sensitivity(&s, "mutate", &agent_answer).unwrap().is_some(),
+                "{status}: an agent's answer still waits for the owner's click");
+            let saved = edit(&s, &format!("early-{status}"), answer(&question, status)).unwrap();
+            let key = filesystem::locate(&ready, &s.volumes).unwrap().2;
+            assert_eq!(saved["decisions"][&key]["status"], status);
+            assert_eq!(saved["decisions"][&key]["provenance"]["kind"], "manual-ui");
+            let event = saved["history"].as_array().unwrap().last().unwrap();
+            assert_eq!(event["type"], "classify");
+            assert_eq!(event["assistanceQuestion"]["id"], question["id"]);
+            // A second answer to the same question is refused and saves nothing.
+            let before = document(&s).unwrap();
+            assert_eq!(edit(&s, "second-answer", answer(&question, "last-moment")).unwrap_err(), ALREADY_ANSWERED);
+            assert_eq!(document(&s).unwrap(), before);
+            if status == "on-external" {
+                assert_eq!(crate::details_service(&s, ready.clone()).unwrap()["effective"]["status"], "on-external",
+                    "current right after the answer, as from the folder list");
+                thread::sleep(Duration::from_millis(5));
+                let added = write(&s, r"Ready\later.txt");
+                s.audit.record_watch_change(&added, "created").unwrap();
+                assert_eq!(crate::details_service(&s, ready.clone()).unwrap()["effective"]["status"], "attention",
+                    "new content under an Already on F: answer asks for review");
+            }
+            // Undo restores the earlier state, and the question can be asked again.
+            edit(&s, "undo-answer", json!({"type":"undo"})).unwrap();
+            assert!(document(&s).unwrap()["decisions"][&key].is_null());
+            if status != "on-external" {
+                let again = current(&s);
+                assert_eq!(again["question"]["path"], ready, "{again}");
+                edit(&s, "answer-again", answer(&again["question"], "migrate-now")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_the_owner_already_gave_cannot_be_applied_again_by_an_agent_approval() {
+        let s = fixture();
+        let (_, question) = early_ready_question(&s);
+        let request = json!({"basis":"user_instruction","reason":"The user asked to erase Ready",
+            "operation":answer(&question, "erase")});
+        let held = crate::agent_approval::gate(&s, "mutate", &request).unwrap().hold.unwrap();
+        s.approvals.resolve(held["approvalId"].as_str().unwrap(), true).unwrap();
+        edit(&s, "owner-answers-first", answer(&question, "last-moment")).unwrap();
+        let mut repeat = request.clone();
+        repeat["approvalId"] = held["approvalId"].clone();
+        let gated = crate::agent_approval::gate(&s, "mutate", &repeat).unwrap();
+        assert!(gated.hold.is_none());
+        let before = document(&s).unwrap();
+        let refused = crate::run_mutation_with(&s, before["revision"].as_u64().unwrap(), "agent-late-answer".into(),
+            gated.params["operation"].clone(), MutationOrigin::Agent { basis: "user_instruction".into(),
+                reason: "The user asked to erase Ready".into() }, &gated.extension).unwrap_err();
+        assert_eq!(refused, ALREADY_ANSWERED);
+        assert_eq!(document(&s).unwrap(), before, "nothing was applied twice");
+    }
+
+    #[test]
+    fn a_folder_question_counts_the_decisions_saved_inside_it() {
+        let s = fixture();
+        let inside = write(&s, r"Work\Child\keep.txt");
+        let child = format!("{}\\Work\\Child", s.volumes[0].root);
+        edit(&s, "child-mark", json!({"type":"classify","path":child,"status":"migrate-now"})).unwrap();
+        edit(&s, "leaf-mark", json!({"type":"classify","path":inside,"status":"manual-pending"})).unwrap();
+        edit(&s, "leaf-note", json!({"type":"note","path":format!("{child}\\other"),"notes":"a note is not a decision"})).ok();
+        scope_and_inventory(&s, "Work");
+        let question = current(&s)["question"].clone();
+        assert!(question["path"].as_str().unwrap().ends_with("\\Work"), "{question}");
+        assert_eq!(question["childDecisions"], json!({"total":2,"statuses":{"migrate-now":1,"manual-pending":1}}));
     }
 
     #[test]

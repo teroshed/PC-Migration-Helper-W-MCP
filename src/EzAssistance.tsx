@@ -4,30 +4,20 @@ import { ArrowLeft, ArrowRight, ChevronDown, File, Folder, LoaderCircle, Sparkle
 import { reviewStage, useAssistedInterview } from './Assistance';
 import type { Question } from './Assistance';
 import { inventoryProgressLabel } from './assistance-progress';
-import { DECISION_CHOICES, decisionChoiceLabel } from './classifications';
+import { decisionChoiceLabel } from './classifications';
+import { childDecisionNote, choicesFor, staleAnswerNote } from './ez-choices';
+import type { Choice } from './ez-choices';
 import type { FolderReadCache, FolderReadContext } from './folder-read-cache';
 import { baseName, parentPath, readableBytes, record } from './model';
 import { ezHandledLabel, ezPrimaryButton, initialSelection } from './ui-rules';
-import type { Operation, Status } from './model';
+import type { Operation } from './model';
 import type { UiCommand, UiControlRef, UiRequest } from './UIBridge';
 import { EzPreview } from './EzPreview';
 import './ez-assistance.css';
 
-type Choice = Status | 'children';
 type PastQuestion = { question: Question; outcome: string; choice?: Choice };
 type Connection = { available: boolean; model: string | null };
 const QUESTION_LIMIT = 12;
-
-function choicesFor(question: Question): Choice[] {
-  if (question.manualConfirmation) return [];
-  const choices: Choice[] = DECISION_CHOICES.filter(status => {
-    if (status === 'attention') return false;
-    if (question.early) return status === 'migrate-now' || status === 'last-moment' || status === 'manual-pending';
-    return !(question.adaptive && question.kind === 'folder' && (status === 'redownload' || status === 'erase'));
-  });
-  if (question.kind === 'folder') choices.push('children');
-  return choices;
-}
 
 function choiceLabel(choice: Choice): string {
   return choice === 'children' ? 'Review children' : decisionChoiceLabel(choice);
@@ -46,6 +36,7 @@ export function EzAssistance({
   const { interview, reading, problem, refresh } = useAssistedInterview(revision, scanSignal);
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [history, setHistory] = useState<PastQuestion[]>([]);
   const [handled, setHandled] = useState(0);
   const [position, setPosition] = useState<number | null>(null);
@@ -69,6 +60,8 @@ export function EzAssistance({
   const suggested = question?.recommendation === 'review-children' ? 'children' : question?.status;
   const selected = initialSelection<Choice>(suggested, past?.choice, draft && draft.questionId === questionId ? draft.choice : null);
   const nextEffect = past ? 'history' : live?.manualConfirmation ? 'compare' : selected ?? null;
+  // Decisions saved inside the folder that the selected folder answer will not replace.
+  const insideNote = past || !live ? null : childDecisionNote(selected, live.childDecisions, decisionChoiceLabel);
   const scope = interview?.scope;
   const adaptive = interview?.adaptive;
   const scanPhase = interview?.scanPhase;
@@ -98,10 +91,14 @@ export function EzAssistance({
     setWorking(true);
     onWorking(true);
     setActionError(null);
+    setSavedNote(null);
     try {
       await work();
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
+      const raw = cause instanceof Error ? cause.message : String(cause);
+      // A question that changed or was answered meanwhile: nothing was saved, and the
+      // refresh below shows the current question.
+      const message = staleAnswerNote(raw) ?? raw;
       setActionError(message);
       throw new Error(message);
     } finally {
@@ -184,7 +181,8 @@ export function EzAssistance({
       } else if (selected) {
         await edit({ type: 'assistAnswer', status: selected, ...target,
           ...(live.adaptive && selected !== live.status ? { overrideConfirmed: true } : {}) }, bridge);
-        outcome = 'Saved ' + choiceLabel(selected);
+        outcome = 'Saved ' + choiceLabel(selected) + (insideNote ? '. ' + insideNote : '');
+        setSavedNote(outcome);
       } else {
         throw new Error('Choose a decision first.');
       }
@@ -261,6 +259,7 @@ export function EzAssistance({
 
   return <div className="ez-review">
     <div className="ez-status" role="status"><strong>{phaseLabel}</strong>
+      {savedNote && <span className="ez-saved-note">{savedNote}</span>}
       <span>{ezHandledLabel(handled)}
         {adaptive?.mode === 'external' && ' · ' + adaptive.remainingQuestions.toLocaleString() + ' external questions left'}</span>
     </div>
@@ -296,6 +295,7 @@ export function EzAssistance({
                 <small>{question.source === 'codex' ? 'AI suggestion' : 'Suggested'}</small>}
             </label>)}
           </fieldset>}
+        {insideNote && <p className="ez-inside-note">{insideNote}</p>}
       </section>
     </> : <div className="ez-wait">
       <Folder size={37} aria-hidden="true"/>

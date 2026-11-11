@@ -49,7 +49,7 @@ Set a column's `width` between 240 and 800 pixels, or use null to return the col
 
 `inventory_status.scan.markedPending` and `markedActive` count queued and active folders in marked branches even when all folders have equal priority. To review ready folders during discovery, choose a scope within the active scan roots with `control_assisted_review`. The same interview can be opened in the window with `control_ui`. Scope selection leaves the active scan running, and questions use branches with sufficient current inventory coverage.
 
-AI Assistance is inline with the folder explorer. During an active inventory, `get_assisted_review` can report an `earlyBranch` once the selected folder or a direct child has a complete, bounded observation. It can offer keep or manual-backup decisions while siblings are still queued. The adaptive packet uses only that branch, and proposal submission and answer application recheck its evidence. Use the existing packet and question IDs and keep paths and notes local.
+AI Assistance is inline with the folder explorer. During an active inventory, `get_assisted_review` can report an `earlyBranch` once the selected folder or a direct child has a complete, bounded observation. It offers the same decisions as a question asked after the inventory while siblings are still queued. The adaptive packet uses only that branch, and proposal submission and answer application recheck its evidence. Use the existing packet and question IDs and keep paths and notes local.
 
 Use `manual-pending` for the **Manual backup** choice. On a complete SHA-256 mirror match with uninterrupted live monitoring, explicitly marked entries in scope report effective status `manual-confirmed` with `manualEvidence: "mirror-verified"`. Their saved decision stays `manual-pending`, so coverage can return to pending after changes or restart. Existing `manual-confirmed` records represent historical user assertions. `suggest_decision` keeps proposals separate from user decisions. Both manual states stay outside automated copy batches.
 
@@ -187,7 +187,8 @@ separate submission fence. Navigation saves leave the packet valid. A
 review edit or changed source evidence requires a fresh packet. A proposal
 does not mark, confirm or copy anything. The user can approve
 retention, explicitly override an allowed decision, review children, or
-defer. Review children before excluding an adaptive folder scope. A
+defer. Any decision, To be ERASED and To Redownload of a whole folder included,
+needs `overrideConfirmed: true` when it differs from the model's suggestion. A
 saved question reopened in a new app session needs a fresh inventory and
 explicit revalidation. `control_adaptive_interview` exposes External model,
 Local questions and revalidation. The app does not measure usage billed by

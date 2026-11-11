@@ -12,6 +12,8 @@ import { OverflowIndicators } from './OverflowIndicators';
 import { reviewPathKey } from './ReviewActivity';
 import { approveButtonText } from './ui-rules';
 import { ResizeGrip } from './ReviewLayout';
+import { parseChildDecisions, staleAnswerNote } from './ez-choices';
+import type { ChildDecisions } from './ez-choices';
 import './assistance.css';
 
 export interface Question {
@@ -30,6 +32,7 @@ export interface Question {
   early: boolean;
   adaptive: boolean;
   recommendation: AdaptiveRecommendation | null;
+  childDecisions: ChildDecisions | null;
 }
 
 const PHASES = ['idle', 'needs-scan', 'scanning', 'other-scan', 'paused', 'question', 'complete'] as const;
@@ -122,7 +125,8 @@ function parseInterview(input: unknown): Interview {
       providerModel: item.provider === 'tdsh' && typeof item.model === 'string' ? item.model : null,
       agentStatus: isStatus(item.agentStatus) ? item.agentStatus : null,
       manualConfirmation: item.manualConfirmation === true, early: typeof item.earlyBranch === 'string', adaptive: item.adaptive === true,
-      recommendation: RECOMMENDATIONS.find(value => value === item.recommendation) ?? null };
+      recommendation: RECOMMENDATIONS.find(value => value === item.recommendation) ?? null,
+      childDecisions: parseChildDecisions(item.childDecisions) };
   }
   const scan = data.scan ? record(data.scan) : {};
   return {
@@ -275,7 +279,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
       setOverrideQuestion(null);
       setOverrideDraft(null);
     } catch (error) {
-      setActionProblem(String(error));
+      setActionProblem(staleAnswerNote(String(error)) ?? String(error));
     } finally {
       inFlight.current = false;
       setWorking(false);
@@ -314,7 +318,6 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const limit = Number(questionLimit);
   const validLimit = Number.isSafeInteger(limit) && limit >= 1 && limit <= MAX_EXTERNAL_QUESTIONS;
   const externalWaiting = external && adaptive.phase !== 'question';
-  const folderExclusionBlocked = question?.adaptive && question.kind === 'folder';
   const early = interview?.earlyBranch;
   const scanActive = interview?.scanPhase === 'running';
   const questionFolder = question?.kind === 'file' ? parentPath(question.path) : question?.path;
@@ -404,17 +407,15 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
       {question.manualConfirmation
         ? <p>{question.kind === 'file' ? 'Compare its parent folder with the manual backup to verify this file.' : 'Compare this folder with its manual backup to verify the match.'}</p>
         : <p>If Auto-copy is on, Migrate now can enter the copy queue.</p>}
-      {question.early && <p>This question covers one inventoried branch. Choose a keep decision or Manual backup.</p>}
+      {question.early && <p>This question covers one inventoried branch while the rest of the inventory continues.</p>}
       {choosing ? <fieldset ref={override} className="assistance-overrides">
         <legend>Choose a different decision</legend>
         <p>Choose To Redownload only if you can recreate what you need. To be ERASED excludes the item from migration.</p>
-        {folderExclusionBlocked && <p>Review children before excluding this folder’s contents.</p>}
         <p>Manual backup records your plan. A matching mirror comparison can verify it.</p>
         {DECISION_CHOICES.filter(status => status !== 'attention' && status !== question.status &&
-          (!question.early || status === 'migrate-now' || status === 'last-moment' || status === 'manual-pending') &&
           !(question.manualConfirmation && status === 'manual-pending')).map(status =>
           <button key={status} aria-pressed={question.adaptive ? changedChoice === status : undefined}
-            disabled={locked || Boolean(problem) || Boolean(folderExclusionBlocked && (status === 'redownload' || status === 'erase'))}
+            disabled={locked || Boolean(problem)}
             onClick={() => answer(status)}>
             <span className={`decision-dot status-${status}`} aria-hidden="true"/>{decisionChoiceLabel(status)}
           </button>)}

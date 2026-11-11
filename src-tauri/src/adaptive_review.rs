@@ -480,13 +480,11 @@ pub(crate) fn validate_saved_question(s: &AppState, doc: &Value, op: &Value) -> 
     let evidence = proposal_evidence(saved)?;
     scope_check(s, &evidence.scope, &evidence.scan_stamp)?;
     let observed = candidate_fence(s, &evidence, &saved["question"])?;
-    if saved["candidateFence"] != observed { return Err("The exact question membership changed.".into()); }
+    // The exact question membership changed: the window shows the refreshed question.
+    if saved["candidateFence"] != observed { return Err(crate::assistance::QUESTION_CHANGED.into()); }
     if op["type"] == "assistAnswer" && op["status"] != saved["question"]["status"] {
         if op["overrideConfirmed"] != true {
             return Err("Confirm the explicit override of this model question.".into());
-        }
-        if saved["question"]["kind"] == "folder" && matches!(op["status"].as_str(), Some("redownload" | "erase")) {
-            return Err("Review child entries before excluding an adaptive folder scope.".into());
         }
     }
     Ok(())
@@ -676,11 +674,12 @@ mod tests {
         let mut answer = json!({"type":"assistAnswer","path":question["path"],"questionId":question["id"],"status":"erase"});
         assert!(crate::run_mutation(&s,revision(&s),"unsafe-model-answer".into(),answer.clone()).is_err());
         answer["overrideConfirmed"] = json!(true);
-        if question["kind"] == "folder" {
-            assert!(crate::run_mutation(&s,revision(&s),"unsafe-group-exclusion".into(),answer.clone()).is_err());
-        }
-        answer["status"] = json!("last-moment");
+        // With the explicit override, a model question (a whole folder included) accepts
+        // To Redownload or To be ERASED like any other decision.
+        answer["status"] = json!("redownload");
         let saved = crate::run_mutation(&s,revision(&s),"model-answer".into(),answer).unwrap();
+        let key = crate::filesystem::locate(question["path"].as_str().unwrap(), &s.volumes).unwrap().2;
+        assert_eq!(saved["decisions"][&key]["status"], "redownload");
         assert!(saved["adaptiveInterview"]["proposal"].is_null());
         assert_eq!(saved["adaptiveInterview"]["answers"].as_array().unwrap().len(),1);
         assert_eq!(saved["decisions"].as_object().unwrap().len(),1);
