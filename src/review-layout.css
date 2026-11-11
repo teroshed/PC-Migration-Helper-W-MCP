@@ -622,3 +622,33 @@
     white-space: nowrap;
   }
 }
+
+/* Problem 8: the default window (1420x920) showed five full rows again after
+   the journal reminder and the copy panel grew. Take a little more block-axis
+   space out of the stacked header blocks at tall heights (these values replace
+   the ones from Problem 3 above): the heading's title block is now as tall as
+   its buttons (36px) instead of 47px, so the heading no longer pads out the
+   row. No control, text or text size changes. */
+@media (min-height: 741px) {
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) {
+    padding-block-start: 6px;
+    gap: 4px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .copy-queue {
+    padding-block: 2px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .backup-reminder {
+    padding-block: 3px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-heading {
+    padding-block: 6px 4px;
+  }
+
+  .app-shell.review-layout .workspace:not(:has(.inline-assistance)) .browser-heading h2 {
+    margin-block-start: 0;
+    line-height: 1.1;
+  }
+}
