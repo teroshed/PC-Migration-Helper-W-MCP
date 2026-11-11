@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   categoryLabel, expiredNote, expiresLabel, parseApprovalCounts, parseApprovalList, reasonExcerpt,
-  sameCounts, shouldAutoOpen, waitingLabel, REASON_PREVIEW_CHARS,
+  sameCounts, shouldAutoOpen, waitingLabel, REASON_PREVIEW_CHARS, answerFollowUp, outcomeLine, OUTCOME_LINE_MS,
 } from '../src/agent-approval.ts';
 import type { AgentApproval } from '../src/agent-approval.ts';
 
@@ -65,4 +65,23 @@ test('a request that leaves the list unanswered is reported as expired', () => {
   assert.equal(expiredNote([a, b], [b], new Set(['a'])), null, 'an answered request is not an expiry');
   assert.equal(expiredNote([a, b], [b], new Set()), 'An AI request expired before it was answered. Nothing was changed by it.');
   assert.equal(expiredNote([a, b], [], new Set()), '2 AI requests expired before they were answered. Nothing was changed by them.');
+});
+
+test('answering the last request closes the dialog with a toast; Denied is a notice', () => {
+  assert.deepEqual(answerFollowUp({ allow: true, summary: 'Start copying', remainingIds: [] }), { closeDialog: true, toast: { text: 'Allowed once: Start copying', kind: 'success' } });
+  assert.deepEqual(answerFollowUp({ allow: false, summary: 'Start copying', remainingIds: [] }), { closeDialog: true, toast: { text: 'Denied: Start copying', kind: 'notice' } });
+  assert.equal(answerFollowUp({ allow: true, summary: 'Start copying', remainingIds: ['b'] }).closeDialog, false);
+  assert.equal(answerFollowUp({ allow: false, summary: '  ', remainingIds: [] }).toast.text, 'Denied: AI request');
+});
+
+test('the outcome line shows only for the unchanged list, never beside a different request, for 6 seconds', () => {
+  const outcome = { approvalId: 'a', allow: true, at: 1000, pendingIds: ['b'] };
+  assert.equal(outcomeLine(null, ['b'], 1000), null);
+  assert.match(outcomeLine(outcome, ['b'], 1000) ?? '', /^Allowed once\./);
+  assert.equal(outcomeLine({ ...outcome, allow: false }, ['b'], 1000 + OUTCOME_LINE_MS - 1), 'Denied. Nothing was changed.');
+  assert.equal(outcomeLine(outcome, ['b'], 1000 + OUTCOME_LINE_MS), null);
+  assert.equal(outcomeLine(outcome, ['b', 'c'], 1500), null);
+  assert.equal(outcomeLine(outcome, ['c'], 1500), null);
+  assert.equal(outcomeLine(outcome, [], 1500), null);
+  assert.equal(outcomeLine(outcome, ['a', 'b'], 1500), null);
 });

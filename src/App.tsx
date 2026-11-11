@@ -59,8 +59,8 @@ import type { SavedGroup, SelectionSets } from './review-selection';
 import { clampedPage, describeOperation, entryActionState, isUndoShortcut, migrateNowCopySuffix, noteEditState, plural, toastDismissDelay } from './ui-rules';
 import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
 import type { JournalExport } from './journal-export';
-import { categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
-import type { AgentApproval, ApprovalCounts } from './agent-approval';
+import { answerFollowUp, categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, OUTCOME_LINE_MS, outcomeLine, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
+import type { AgentApproval, AnsweredOutcome, ApprovalCounts } from './agent-approval';
 import type { MessageKind } from './ui-rules';
 
 const EMPTY_STATUS: AppStatus = { scan: { pending: 0 }, gaps: [], decisionCount: 0 };
@@ -195,6 +195,7 @@ export default function App() {
   const [showApprovals, setShowApprovals] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalNote, setApprovalNote] = useState<string | null>(null);
+  const [answeredOutcome, setAnsweredOutcome] = useState<AnsweredOutcome | null>(null);
   const approvalsRef = useRef<AgentApproval[]>([]);
   approvalsRef.current = approvals;
   const approvalDialogOpen = useRef(false);
@@ -1159,14 +1160,26 @@ export default function App() {
     }).catch(cause => { if (active) setApprovalNote(`Waiting AI requests could not be read: ${String(cause)}`); });
     return () => { active = false; };
   }, [approvalCounts]);
+  // The outcome line of an answered request goes away when the list of waiting requests changes or after 6 seconds.
+  useEffect(() => {
+    if (!answeredOutcome) return;
+    if (!outcomeLine(answeredOutcome, approvals.map(item => item.approvalId), Date.now())) { setAnsweredOutcome(null); return; }
+    const timer = setTimeout(() => setAnsweredOutcome(null), Math.max(0, OUTCOME_LINE_MS - (Date.now() - answeredOutcome.at)));
+    return () => clearTimeout(timer);
+  }, [answeredOutcome, approvals]);
   async function answerApproval(approvalId: string, allow: boolean): Promise<void> {
     if (approvalBusy) return;
     setApprovalBusy(true);
     try {
       answeredApprovals.current.add(approvalId);
       await invoke('resolve_agent_approval', { approvalId, allow });
-      setApprovalNote(allow ? 'Allowed once. The assistant can now repeat exactly this request one time.' : 'Denied. Nothing was changed.');
-      setApprovals(parseApprovalList(await invoke<unknown>('list_agent_approvals')));
+      const summary = approvalsRef.current.find(item => item.approvalId === approvalId)?.summary ?? '';
+      const list = parseApprovalList(await invoke<unknown>('list_agent_approvals'));
+      setApprovals(list);
+      const pendingIds = list.map(item => item.approvalId).filter(id => id !== approvalId);
+      const next = answerFollowUp({ allow, summary, remainingIds: pendingIds });
+      if (next.closeDialog) { setShowApprovals(false); setApprovalNote(null); setAnsweredOutcome(null); setMessage(next.toast.text, next.toast.kind); }
+      else setAnsweredOutcome({ approvalId, allow, at: Date.now(), pendingIds });
     } catch (cause) {
       setApprovalNote(String(cause));
     } finally { setApprovalBusy(false); }
@@ -2013,9 +2026,9 @@ export default function App() {
         <p>Do not rely on this attempt as a backup. Your decisions are unchanged.</p>
       </div>}
     </Modal>}
-    {showApprovals && <AgentApprovalDialog requests={approvals} busy={approvalBusy} note={approvalNote}
+    {showApprovals && <AgentApprovalDialog requests={approvals} busy={approvalBusy} note={approvalNote ?? outcomeLine(answeredOutcome, approvals.map(item => item.approvalId), Date.now())}
       onAnswer={(approvalId, allow) => { void answerApproval(approvalId, allow); }}
-      onClose={() => { setShowApprovals(false); setApprovalNote(null); }}/>}
+      onClose={() => { setShowApprovals(false); setApprovalNote(null); setAnsweredOutcome(null); }}/>}
     {showMcp && <Modal title="Local MCP gateway" compact onClose={() => setShowMcp(false)}><div className={`mcp-state-line mcp-${gateway.state}`}><Link2 size={19}/><strong>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'Gateway needs attention' : 'Gateway unavailable'}</strong></div><p className="modal-intro">Keep the native app open while using an MCP client. This indicator shows the local gateway’s readiness.</p>{gateway.problem && <div className="context-box warning"><TriangleAlert size={16}/><p>{gateway.problem}</p></div>}{gateway.endpoint && <label className="gateway-endpoint">Local endpoint<input aria-label="Local MCP gateway endpoint" readOnly value={gateway.endpoint}/></label>}<p className="modal-intro gateway-instructions">Register the included local stdio server with your MCP client. The bridge shares the app’s saved decisions and revision checks. Agent proposals remain separate from decisions; accepted edits retain their provenance.</p><details className="gateway-diagnostics" open={gatewayDetailsOpen} onToggle={event => setGatewayDetailsOpen(event.currentTarget.open)}><summary>Session details</summary>{gateway.startedAt && <p>Gateway started: {new Date(gateway.startedAt).toLocaleString()}</p>}{gateway.instanceId && <p>Instance: {gateway.instanceId}</p>}<p>Authentication credentials are never displayed here.</p></details></Modal>}
     {discardReview && <DiscardChangeModal review={discardReview} onKeep={() => setDiscardReview(null)} onDiscard={confirmDiscard}
       fallbackFocus={() => window.document.querySelector<HTMLElement>('.error-banner button, #decision-notes')?.focus()}/>}

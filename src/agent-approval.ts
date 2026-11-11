@@ -86,3 +86,22 @@ export function expiredNote(previous: readonly AgentApproval[], current: readonl
   return expired === 1 ? 'An AI request expired before it was answered. Nothing was changed by it.'
     : `${expired} AI requests expired before they were answered. Nothing was changed by them.`;
 }
+
+// What the owner's answer does to the dialog. Answering the last waiting request closes it and
+// reports the outcome in the toast; with others still waiting the dialog stays open.
+export function answerFollowUp(input: { allow: boolean; summary: string; remainingIds: readonly string[] }):
+  { closeDialog: boolean; toast: { text: string; kind: 'success' | 'notice' } } {
+  const summary = input.summary.trim() || 'AI request';
+  return { closeDialog: input.remainingIds.length === 0,
+    toast: input.allow ? { text: `Allowed once: ${summary}`, kind: 'success' } : { text: `Denied: ${summary}`, kind: 'notice' } };
+}
+
+// The outcome line of an answered request stays only while the list of waiting requests is still
+// exactly the one seen when it was set (so it can never sit above a different request) and for 6 seconds.
+export const OUTCOME_LINE_MS = 6000;
+export interface AnsweredOutcome { approvalId: string; allow: boolean; at: number; pendingIds: readonly string[] }
+export function outcomeLine(outcome: AnsweredOutcome | null, currentIds: readonly string[], now: number): string | null {
+  if (!outcome || now - outcome.at >= OUTCOME_LINE_MS || currentIds.includes(outcome.approvalId)) return null;
+  if (currentIds.length !== outcome.pendingIds.length || currentIds.some(id => !outcome.pendingIds.includes(id))) return null;
+  return outcome.allow ? 'Allowed once. The assistant can now repeat exactly this request one time.' : 'Denied. Nothing was changed.';
+}
