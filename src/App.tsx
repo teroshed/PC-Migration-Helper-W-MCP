@@ -56,7 +56,7 @@ import {
   resolvedSelection, rootForSelection, savedGroup, selectedFor, selectionKey, selectionSignature, selectionTarget,
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
-import { clampedPage, describeOperation, entryActionState, isUndoShortcut, migrateNowCopySuffix, noteEditState, plural, GENERATED_FOLDERS_NOTE, showsGeneratedFoldersNote, toastDismissDelay } from './ui-rules';
+import { canPersistEntry, clampedPage, describeOperation, detailsFetchPath, entryActionState, isPersistablePath, isUndoShortcut, persistablePathOrNull, persistableViewPatch, unsupportedSelectionPanel, migrateNowCopySuffix, noteEditState, plural, GENERATED_FOLDERS_NOTE, showsGeneratedFoldersNote, toastDismissDelay } from './ui-rules';
 import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
 import type { JournalExport } from './journal-export';
 import { answerFollowUp, categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, OUTCOME_LINE_MS, outcomeLine, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
@@ -208,6 +208,8 @@ export default function App() {
   const latestMarkRequest = useRef(0);
   const [rowMenu, setRowMenu] = useState<RowMenuTarget | null>(null);
   const [selectedEntryInfo, setSelectedEntryInfo] = useState<Entry | null>(null);
+  // An entry whose name the backend cannot store is selected here only, never in the saved view.
+  const [localSelection, setLocalSelection] = useState<Entry | null>(null);
   const [followAi, setFollowAi] = useState(readFollowPreference);
   const [revealVersion, setRevealVersion] = useState(0);
   const [selections, setSelections] = useState(readSavedSelection);
@@ -268,7 +270,7 @@ export default function App() {
   const loadedDetailsPath = useRef<string | null>(null);
   const loadedListingContext = useRef<string | null>(null);
   const activeAuditReads = useRef(0);
-  const selectedPath = view?.selectedPath ?? view?.path ?? null;
+  const selectedPath = localSelection?.path ?? persistablePathOrNull(view?.selectedPath) ?? view?.path ?? null;
   const previewBranchKey = view?.previewColumns.map(column => column.path).join('\u0000');
   const toolbar = view?.layout?.toolbar ?? 'expanded';
   const requestedFill = view?.layout?.fillDepth;
@@ -355,6 +357,7 @@ export default function App() {
     if (previous?.path !== next.path) setPathDraft(current => current === previous?.path ? next.path : current);
     if (next.revealPath && (revealAgain || previous?.revealPath !== next.revealPath)) setRevealVersion(value => value + 1);
     setSelectedEntryInfo(null);
+    setLocalSelection(null);
     setKnownResults(null);
     setKnownSearch(false);
   }
@@ -411,6 +414,7 @@ export default function App() {
     const writer = queue.current;
     if (!followEnabled.current || !item || !current || !writer || readOnly || followPlanning.current || !canAdoptReview()) return;
     if (Date.now() - item.atMs > 60_000) { followPending.current = null; return; }
+    if (!isPersistablePath(item.path)) { followPending.current = null; return; }
     if (item.revision !== undefined && item.revision > writer.revision) return;
     if (item.kind === 'mark' && Date.now() < holdMarkRowsUntil.current) return;
     const revision = writer.revision;
@@ -608,10 +612,12 @@ export default function App() {
   function updateView(patch: Partial<ViewState>, immediate = false): void {
     const current = viewRef.current;
     if (!current) return;
+    patch = persistableViewPatch(patch);
     const previewChanged = patch.previewColumns && (patch.previewColumns.length !== current.previewColumns.length ||
       patch.previewColumns.some((column, index) => column.path !== current.previewColumns[index]?.path || column.page !== current.previewColumns[index]?.page));
     const semantic = previewChanged || patch.path !== undefined || patch.selectedPath !== undefined ||
       patch.search !== undefined || patch.filter !== undefined || patch.page !== undefined || patch.revealPath !== undefined;
+    if (patch.selectedPath !== undefined || patch.path !== undefined || previewChanged) setLocalSelection(null);
     if (semantic) {
       followPending.current = null;
       pendingExplicitReveal.current = null;
@@ -627,7 +633,7 @@ export default function App() {
         patch.scanDetailsHeight !== undefined || patch.layout !== undefined;
       if (!semantic && !resizedPreview && !resizedLayout) return;
       localFollowView.current = false;
-      patch = savedViewFields(next);
+      patch = persistableViewPatch(savedViewFields(next));
     }
     if (!readOnly) {
       viewBuffer.current = { ...viewBuffer.current, ...patch };
@@ -742,6 +748,7 @@ export default function App() {
   function selectEntry(entry: Entry): void {
     setSelectedEntryInfo(entry);
     flushBuffers();
+    if (!canPersistEntry(entry)) { setLocalSelection(entry); return; }
     updateView({ selectedPath: entry.path }, true);
   }
   function currentSelection() {
@@ -1020,8 +1027,8 @@ export default function App() {
       if (!valid()) return;
       if (attention.observedAt === null && attention.entries.length === 0) attention = await read('attention', true);
       if (!valid()) return;
-      const first = attention.entries.find(entry => entry.effective.rollup?.kind !== 'mixed');
-      const fallback = first ? null : (await read('all')).entries[0];
+      const first = attention.entries.find(entry => entry.effective.rollup?.kind !== 'mixed' && canPersistEntry(entry));
+      const fallback = first ? null : (await read('all')).entries.find(canPersistEntry);
       if (!valid()) return;
       const target = first ?? fallback;
       if (!target) {
@@ -1274,6 +1281,7 @@ export default function App() {
 
   useEffect(() => {
     if (!selectedPath || !boot) return;
+    if (detailsFetchPath(selectedPath) === null) { setDetailsLoading(false); return; }
     let active = true;
     if (loadedDetailsPath.current !== selectedPath) setDetailsLoading(true);
     activeAuditReads.current += 1;
@@ -1327,6 +1335,7 @@ export default function App() {
     await classifyPath(selectedPath, status);
   }
   async function classifyPath(path: string, status: Status): Promise<void> {
+    if (!isPersistablePath(path)) return;
     const pathKey = reviewPathKey(path);
     if (marksInFlight.current.has(pathKey)) return;
     const startedFrom = viewRef.current;
@@ -1386,7 +1395,7 @@ export default function App() {
   async function nextAttention(): Promise<void> {
     if (!view) return;
     try {
-      const response = await invoke<unknown>('next_attention', { path: view.path, after: view.selectedPath });
+      const response = await invoke<unknown>('next_attention', { path: view.path, after: persistablePathOrNull(view.selectedPath) });
       if (response === null) { setMessage('No other known item needs attention. Inventory more folders to extend coverage.', 'notice'); return; }
       const next = record(response);
       if (typeof next.path !== 'string') throw new Error('Invalid next-folder response.');
@@ -1612,6 +1621,7 @@ export default function App() {
     if (action === 'setRowMenu') {
       if (command.path === null) { dismissRowMenu(true); return; }
       const path = String(command.path);
+      if (!isPersistablePath(path)) throw new Error('This name cannot be reviewed or saved, so its row menu cannot be opened by command.');
       const parent = parentPath(path);
       if (!viewRef.current || !parent || ![viewRef.current.path, ...viewRef.current.previewColumns.map(column => column.path)].some(folder => reviewPathKey(folder) === reviewPathKey(parent))) throw new Error('Open the parent review column before opening this row menu.');
       const entry = parseEntry(await invoke('get_review_entry', { path }));
@@ -1681,7 +1691,7 @@ export default function App() {
   const saving = buffered || saveState.saving;
   const visibleError = saveError || error;
   const pageCount = Math.max(1, Math.ceil((listing?.total ?? 0) / 100));
-  const selectedEntry = listing?.entries.find(entry => entry.path === selectedPath) ?? (selectedEntryInfo?.path === selectedPath ? selectedEntryInfo : null);
+  const selectedEntry = listing?.entries.find(entry => entry.path === selectedPath) ?? (selectedEntryInfo?.path === selectedPath ? selectedEntryInfo : localSelection?.path === selectedPath ? localSelection : null);
   const knownInView = Object.values(listing?.counts ?? {}).reduce((sum, count) => sum + count, 0);
   const reviewed = Math.max(0, knownInView - (listing?.attention ?? 0));
   const percent = knownInView ? Math.round(reviewed / knownInView * 100) : 0;
@@ -1689,9 +1699,10 @@ export default function App() {
   const selectedMark = selectedPath ? feedbackForMark(selectedPath) : undefined;
   const selectedMarkPending = selectedMark?.phase === 'saving' || selectedMark?.phase === 'waiting';
   const selectedActions = entryActionState(selectedEntry);
+  const unsupportedPanel = unsupportedSelectionPanel(selectedEntry);
   const exportButton = exportButtonState({ readOnly, recovery: Boolean(boot.problem), busy: exportBusy });
   const exportStatus = exportStatusLine(lastExport, document.revision);
-  const classificationUnavailable = readOnly || !selectedPath || detailsLoading || !details || details.exists === false || !selectedActions.canMark;
+  const classificationUnavailable = readOnly || !selectedPath || detailsLoading || !details || details.exists === false || !selectedActions.canMark || !isPersistablePath(selectedPath);
   const manualContext = effective.status === 'manual-pending' ? 'Manual backup pending · confirm after copying'
     : effective.status === 'manual-confirmed' ? 'Your manual-backup confirmation · checksum verification separate' : null;
   const incompleteRollup = effective.rollup?.kind === 'unknown' && !effective.rollup.coverage?.complete;
@@ -1743,6 +1754,7 @@ export default function App() {
           .find(item => reviewPathKey(item.dataset.entryPath ?? '') === reviewPathKey(path));
         const actual = row?.dataset.entryPath;
         if (!row || !actual) throw new Error('Choose a displayed entry.');
+        if (!isPersistablePath(actual)) throw new Error('This name cannot be reviewed or saved, so this command cannot inspect it.');
         const entry = parseEntry(await invoke('get_review_entry', { path: actual }));
         if (!row.isConnected || entry.path !== actual) throw new Error('The entry changed. Refresh its folder.');
         if (mode === 'menu') {
@@ -1786,7 +1798,7 @@ export default function App() {
     selectedPath,
     menuPath: rowMenu?.entry.path ?? null,
     reviewActivity,
-    revealPath: view.revealPath,
+    revealPath: persistablePathOrNull(view.revealPath),
     revealVersion,
     markFeedbackFor: feedbackForMark,
     suggestionFor: showAssistance ? (entry: Entry) => assistanceSuggestions.get(reviewPathKey(entry.path)) ?? localRowSuggestion(entry) : undefined,
@@ -1977,6 +1989,7 @@ export default function App() {
       <div className="details-controls">
         <div className="selected-title"><div className="selected-icon">{selectedEntry?.kind === 'file' ? <File size={26}/> : selectedEntry?.kind === 'link' ? <Link2 size={26}/> : <Folder size={26}/>}</div><div><h2 title={selectedPath ?? ''}>{selectedPath ? baseName(selectedPath) : 'Select a folder'}</h2><p title={selectedPath ?? ''}>{selectedPath}</p></div></div>
         <div className="review-location-row">{selectedPath === view.path ? <span>Reviewing this folder itself</span> : <button className="text-button" onClick={() => updateView({ selectedPath: null }, true)}><ArrowLeft size={13}/>Review this folder instead</button>}{detailsLoading && <LoaderCircle size={13} className="spin" aria-label="Reading decision"/>}</div>
+        {unsupportedPanel && <small className="unavailable-record" role="status">{unsupportedPanel.name} · {unsupportedPanel.kind} · {unsupportedPanel.problem}</small>}
         <button className={`decision-picker-trigger status-${effective.status}`} aria-haspopup="dialog" aria-expanded={showDecisionPicker}
           disabled={classificationUnavailable} title={selectedActions.reason ?? (effective.status === 'migrate-now' ? migrateNowCopySuffix(effective.copyState).tooltip ?? undefined : undefined)} aria-disabled={selectedMarkPending || undefined}
           onClick={() => { if (!selectedMarkPending) setShowDecisionPicker(true); }}>
@@ -1985,7 +1998,7 @@ export default function App() {
         </button>
         <button className={`context-summary ${details?.exists === false || effective.stale || incompleteRollup ? 'warning' : ''}`} onClick={() => setShowContext(true)} title={contextSummary}><Info size={14}/><span>{contextSummary}</span><ChevronRight size={13}/></button>
         {showsGeneratedFoldersNote(effective.status, selectedEntry ? selectedEntry.kind : selectedPath === view.path ? 'folder' : null) && <small className="unavailable-record">{GENERATED_FOLDERS_NOTE}</small>}
-        <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={!noteState.editable || !selectedActions.canNote} title={selectedActions.reason ?? undefined} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/>{(noteState.reason || selectedActions.reason) && <small className="unavailable-record">{noteState.reason ?? selectedActions.reason}</small>}</div>
+        <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={!noteState.editable || !selectedActions.canNote} title={selectedActions.reason ?? undefined} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/>{(unsupportedPanel ? null : noteState.reason) && <small className="unavailable-record">{noteState.reason}</small>}</div>
         <div className="detail-actions"><button onClick={() => setShowContext(true)} title={pathSuggestions.length ? `${pathSuggestions.length} assistant proposals; separate from your decisions` : 'Review context and child exceptions'}><ListFilter size={14}/><span>Context{effective.mixed ? ` · ${effective.mixed}` : pathSuggestions.length ? ` · ${pathSuggestions.length} proposals` : ''}</span></button><button onClick={() => setShowHistory(true)}><History size={14}/><span>History</span></button></div>
         <p className="compact-safety">{effective.status === 'manual-pending'
           ? 'Manual copy is still pending. Confirm it after you finish copying.'

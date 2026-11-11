@@ -193,3 +193,49 @@ export function entryRowActionName(kind: string, canPreview: boolean): string {
 export function unsupportedMarkerLabel(reason: string): string {
   return `Unsupported name: ${reason}`;
 }
+
+// The saved review state and decisions can only name paths the backend normalizer accepts. This
+// mirrors it (filesystem::normalize): a path with a "." or ".." segment, a segment ending in a
+// space or a period, or a ":" after the drive prefix is rejected there, so it must never be sent
+// in a view operation, get_details or any other invoke.
+export function isPersistablePath(path: string | null | undefined): path is string {
+  if (typeof path !== 'string') return false;
+  const p = path.replaceAll('/', '\\');
+  if (p.length < 3 || p[1] !== ':' || p[2] !== '\\' || !/^[a-z]$/i.test(p.charAt(0))) return false;
+  if (p.slice(2).includes(':')) return false;
+  return !p.split('\\').some(segment => segment === '..' || segment === '.' || segment.endsWith(' ') || segment.endsWith('.'));
+}
+export function persistablePathOrNull(path: string | null | undefined): string | null {
+  return isPersistablePath(path) ? path : null;
+}
+// May this listing entry be written to the saved view, marked or fetched from the backend?
+export function canPersistEntry(entry: { path: string; unsupportedName?: boolean }): boolean {
+  return !entry.unsupportedName && isPersistablePath(entry.path);
+}
+// Removes every unpersistable path from a saved-view patch. An unpersistable selection is dropped
+// (the saved view keeps its previous selection), or cleared when the patch also changes folder.
+export interface PersistableViewPatch { path?: string; selectedPath?: string | null; revealPath?: string | null; previewColumns?: { path: string }[]; recentPaths?: string[] }
+export function persistableViewPatch<T extends PersistableViewPatch>(patch: T): T {
+  const next: T = { ...patch };
+  if (typeof next.selectedPath === 'string' && !isPersistablePath(next.selectedPath)) {
+    if (next.path !== undefined) next.selectedPath = null;
+    else delete next.selectedPath;
+  }
+  if (typeof next.revealPath === 'string' && !isPersistablePath(next.revealPath)) next.revealPath = null;
+  if (next.previewColumns) {
+    const bad = next.previewColumns.findIndex(column => !isPersistablePath(column.path));
+    if (bad >= 0) next.previewColumns = next.previewColumns.slice(0, bad);
+  }
+  if (next.recentPaths) next.recentPaths = next.recentPaths.filter(isPersistablePath);
+  return next;
+}
+// The path whose details are read from the backend, or null when none may be requested.
+export function detailsFetchPath(selectedPath: string | null | undefined): string | null {
+  return persistablePathOrNull(selectedPath);
+}
+// What the details panel shows for a selected entry whose name the app cannot save: read from the
+// listing entry itself, never from the backend.
+export function unsupportedSelectionPanel(entry: { name: string; kind: string; unsupportedName?: boolean; problem?: string | null } | null | undefined): { name: string; kind: string; problem: string } | null {
+  if (!entry?.unsupportedName) return null;
+  return { name: entry.name, kind: entry.kind, problem: entry.problem || UNSUPPORTED_NAME_REASON };
+}
