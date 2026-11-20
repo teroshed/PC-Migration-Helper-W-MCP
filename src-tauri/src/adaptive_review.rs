@@ -322,13 +322,18 @@ fn scope_check(s: &AppState, scope: &str, stamp: &str) -> Result<(), String> {
         else { Err("The inventoried branch changed. Request a fresh question.".into()) };
     }
     let changed = || Err("Inventory or source observations changed. Request a fresh question; if the app was restarted, scan the scope again.".into());
-    let Some((finished, version)) = stamp.strip_prefix("scope:").and_then(|rest| rest.rsplit_once('|')) else {
+    let Some((finished, _)) = stamp.strip_prefix("scope:").and_then(|rest| rest.rsplit_once('|')) else {
         return changed();
     };
     let db = s.index.connect()?;
-    if s.index.scope_basis(&db, scope)?.is_none_or(|basis| basis.finished != finished)
-        || crate::index::change_version(&db, scope)?.to_string() != version
-        || s.audit.gap_since(scope, finished)?.is_some()
+    let Some(basis) = s.index.scope_basis(&db, scope)?.filter(|basis| basis.finished == finished) else {
+        return changed();
+    };
+    // An unobserved interval is acceptable once every folder of the scope was checked again.
+    let unobserved = s.audit.gap_since(scope, finished)?.is_some_and(|gap|
+        basis.verify_gap.as_ref().is_none_or(|queued| queued.as_str() < gap.as_str()));
+    if assistance::scope_stamp(s, scope, finished) != stamp
+        || unobserved || s.index.verifying_below(&db, scope)?
         || s.watcher_fault.lock().map_err(store::error)?.is_some()
     {
         return changed();

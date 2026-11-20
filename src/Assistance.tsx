@@ -82,6 +82,8 @@ interface Interview {
   scanPhase: ScanPhase | null;
   scanSkippedGenerated: number;
   scanProblem: string | null;
+  /** Folders of the scope are being checked again after the app was closed. */
+  verifying: boolean;
   adaptive: AdaptiveInterview;
 }
 
@@ -141,7 +143,8 @@ function parseInterview(input: unknown): Interview {
     skippedGenerated: count(data.skippedGenerated ?? scan.skippedGenerated),
     scanPhase: SCAN_PHASES.find(item => item === scan.status) ?? null,
     scanSkippedGenerated: count(scan.skippedGenerated),
-    progress: parseInventoryProgress(scan), scanProblem: typeof scan.error === 'string' ? scan.error : null, adaptive,
+    progress: parseInventoryProgress(scan), scanProblem: typeof scan.error === 'string' ? scan.error : null,
+    verifying: data.verifying === true, adaptive,
   };
 }
 
@@ -561,7 +564,8 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
 /** What the review says about the interview's phase: its stage, one sentence and the next scan step. */
 export function phaseText(interview: Interview): PhaseText {
   return interviewPhaseText({ phase: interview.phase, scanPhase: interview.scanPhase, scanProblem: interview.scanProblem,
-    hasQuestion: Boolean(interview.question), itemsRemain: Boolean(interview.gaps || interview.deferred || interview.manualPending) });
+    hasQuestion: Boolean(interview.question), itemsRemain: Boolean(interview.gaps || interview.deferred || interview.manualPending),
+    verifying: interview.verifying });
 }
 
 export function reviewStage(interview: Interview | null): string {

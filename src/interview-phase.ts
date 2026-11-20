@@ -16,6 +16,8 @@ export interface PhaseInput {
   scanProblem: string | null;
   hasQuestion: boolean;
   itemsRemain: boolean;
+  /** Folders are being checked again after the app was closed. */
+  verifying?: boolean;
 }
 export interface PhaseText {
   stage: string;
@@ -32,7 +34,8 @@ const SKIPPED_GENERATED = 'skipped as generated';
 export const RESCAN_REASON = 'This scope changed or the app was restarted since it was scanned. Rescan it to continue reviewing.';
 export const NO_FURTHER_QUESTIONS = 'No further questions right now.';
 // One shared inventory queue: scanning this folder joins the running inventory and goes first.
-const OTHER_SCANNING = 'Another folder is being inventoried. Scan this folder to read it first; the other folder continues afterwards.';
+const VERIFYING = 'The app was closed, so each folder is read again and compared in the background. Questions appear for folders already checked; no new scan is needed.';
+const OTHER_SCANNING ='Another folder is being inventoried. Scan this folder to read it first; the other folder continues afterwards.';
 
 function needsScan(input: PhaseInput): PhaseText {
   const problem = input.scanProblem ?? '';
@@ -62,7 +65,9 @@ export function interviewPhaseText(input: PhaseInput): PhaseText {
       if (input.scanPhase === 'paused') return plain('Background inventory paused', 'Choose a folder to review.');
       return plain('Choose a folder', 'Start with the folder open in the explorer.');
     case 'needs-scan': return needsScan(input);
-    case 'scanning': return plain('Scanning review scope', 'Questions appear as soon as a finished branch has enough coverage to review. Folders that just changed are read again first.');
+    case 'scanning': return input.verifying
+      ? plain('Checking folders after restart', VERIFYING)
+      : plain('Scanning review scope', 'Questions appear as soon as a finished branch has enough coverage to review. Folders that just changed are read again first.');
     case 'other-scan': return { stage: 'Another folder is scanning', detail: OTHER_SCANNING, action: 'scan', showProblem: false };
     case 'paused': return plain('Scan paused', 'The inventory is paused. Resume it to continue the interview.');
     case 'question': return plain('No question ready', NO_FURTHER_QUESTIONS);

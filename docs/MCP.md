@@ -176,9 +176,10 @@ In AI Assistance, choose the review scope, run inventory, and choose
 a finished branch while inventory continues. After the inventory completes,
 it can refresh a small branch in place if observations are stale. Source
 changes while the app runs are re-read folder by folder in the background; a
-question whose branch changed is replaced, and a packet prepared before a
-change below the scope is refused as stale. Only an interval without
-monitoring, such as a restart, needs a new inventory of the scope. See
+question whose own folder changed is replaced, and a packet prepared before a
+change to the scope's own listing is refused as stale. After a restart the
+app checks every folder again in the background instead of asking for a new
+inventory; packets are prepared once the scope is checked. See
 [PERFORMANCE.md](PERFORMANCE.md#one-shared-inventory-change-only-re-reads).
 It does not make provider calls or open a chat. A connected MCP client calls
 `get_adaptive_question_packet` and passes only its `packet` to its model.

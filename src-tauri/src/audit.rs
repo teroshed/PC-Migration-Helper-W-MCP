@@ -131,6 +131,7 @@ impl Audit {
             CREATE INDEX IF NOT EXISTS notifications_unread ON notifications(read_at,id);
             CREATE INDEX IF NOT EXISTS notifications_recent ON notifications(created_at DESC,id DESC);
             CREATE TABLE IF NOT EXISTS watch_changes(path TEXT PRIMARY KEY COLLATE NOCASE,changed_at TEXT,kind TEXT);
+            CREATE INDEX IF NOT EXISTS watch_changes_kind_time ON watch_changes(kind,changed_at);
             UPDATE runs SET phase='paused' WHERE phase IN('discovering','hashing');
             UPDATE dirs SET state='pending' WHERE state='working';
             UPDATE files SET state='pending' WHERE state='working';").map_err(error)?;
@@ -1251,9 +1252,10 @@ impl Audit {
         // Atomic with the observation, including repeated events for the same path.
         // Hash progress deliberately does not advance this source-change signal.
         touch_watcher(&tx)?;
-        tx.commit().map_err(error)?;
+        // In the same commit: one connection and one sync per event, not two.
         let parent = parent_path(path);
-        self.notify(&format!("watch|{parent}"),"source-change","Source changes need checksum verification","Filesystem change events were observed. These are pending verification, not proof of changed content or a completed backup.",&parent,1)
+        Self::notify_in(&tx, &format!("watch|{parent}"),"source-change","Source changes need checksum verification","Filesystem change events were observed. These are pending verification, not proof of changed content or a completed backup.",&parent,1)?;
+        tx.commit().map_err(error)
     }
     pub fn record_watch_gap(&self, root: &str, reason: &str) -> Result<(), String> {
         self.record_watch_gap_with_timeout(root, reason, Duration::from_secs(15))

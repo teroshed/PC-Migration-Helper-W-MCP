@@ -121,8 +121,10 @@ fn ensure_watcher(state: &AppState) {
                 path,
                 kind,
             } => index.note_change(&path).and_then(|()| audit.record_watch_change(&path, kind.as_str())),
+            // Monitoring continues after an overflow: check the folders again in the
+            // background instead of requiring a new inventory.
             watcher::WatchEvent::RescanRequired { root, reason } => {
-                audit.record_watch_gap(&root, &reason)
+                audit.record_watch_gap(&root, &reason).map(|()| index.mark_unverified_in_background(root))
             }
             watcher::WatchEvent::Unavailable { root, reason } => {
                 monitoring.stopped(&root);
@@ -160,8 +162,12 @@ fn ensure_watcher(state: &AppState) {
             *running = Some(handle);
             if prior_observations {
                 for root in roots {
-                    if let Err(problem) = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once everything the app reads in its folder is unchanged since the app re-read that folder after you confirmed it, or after a checksum comparison finds no change. A mark confirmed so shortly before this interval that the app had not finished re-reading its folder stays in Needs attention until you confirm it again. Generated folders the app does not read (node_modules, caches, build output) are not part of this check; only their presence and their own entry in the parent folder are compared. A changed or unreadable folder stays in Needs attention.") {
-                        if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); }
+                    // Recorded first, so the check queued next always postdates it.
+                    let verify_root = root.clone();
+                    let recorded = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once everything the app reads in its folder is unchanged since the app re-read that folder after you confirmed it, or after a checksum comparison finds no change. A mark confirmed so shortly before this interval that the app had not finished re-reading its folder stays in Needs attention until you confirm it again. Generated folders the app does not read (node_modules, caches, build output) are not part of this check; only their presence and their own entry in the parent folder are compared. A changed or unreadable folder stays in Needs attention. The inventory's folders below this root are read again in the background and compared; the interview uses each branch once its folders are checked.");
+                    match recorded {
+                        Ok(()) => state.index.mark_unverified_in_background(verify_root),
+                        Err(problem) => if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); },
                     }
                 }
             }

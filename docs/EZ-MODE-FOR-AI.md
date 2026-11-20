@@ -89,11 +89,18 @@ control the scan. This also works while another folder's scan runs or is
 paused: the scope is read first and the other scan keeps its place.
 
 Files that change while EZ mode is open do not need a new scan. The app
-re-reads just the changed folder within a few seconds. Meanwhile a question
-inside that folder is held back (`phase` is `scanning`, `refreshing` counts the
-questions waiting), and a question whose folder changed comes back with a new
-`question.id`. Only after the app was closed or restarted does it ask to scan
-the scope again.
+re-reads just the changed folder within a few seconds. While a folder's own
+listing, or a direct subfolder's, waits for that re-read, its question is held
+back and the next one is offered (`refreshing` counts the questions passed
+over; `phase` is `scanning` when none is left). When the re-read changed the
+question's own folder, it comes back with a new `question.id`. Changes deeper
+inside a folder update its counts but keep its question.
+
+After the app was closed or restarted, it does not ask for a new scan either.
+It reads every folder again in the background and compares it with what it
+knew (`verifying` is `true`). Questions appear for branches already checked;
+the rest follow as the check proceeds. Only when monitoring itself stopped
+does the scope need a new scan.
 
 ## 3. Read the question
 

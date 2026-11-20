@@ -39,12 +39,26 @@ folder's change version (`change_versions`, which also rises for every folder
 above it).
 
 The interview judges readiness per folder. A scope is reviewable when a
-finished pass of its scan root covers it and nothing at or below it waits to be
-read. A question is held back only while its own branch has a re-read due. Its
-identifier includes that branch's change version, so a change inside the branch
-replaces it and a change elsewhere does not. An interval without monitoring
-(the app was closed, or monitoring reconnected) still needs a new pass of the
-scope.
+finished pass of its scan root covers it and no inventory work waits at or
+below it. A question is held back while inventory work or an after-restart
+check waits anywhere in its branch, or while a change re-read waits for its own
+folder or a direct subfolder; the next question is offered instead. Its
+identifier includes its own folder's listing signature, so a change to that
+listing replaces it and changes deeper inside, or elsewhere, do not. The
+interview's in-memory tree of a scope is rebuilt at most every five minutes
+when something deeper changed, and at once when the asked folder's own listing
+changed.
+
+After an interval without monitoring (the app was closed, or the change log
+overflowed), every folder of the finished passes there is queued for an
+after-restart check (`verify_due`, read in path order, the scope under review
+first; `scan_root_checks` records when it was queued). Change re-reads go first. Each branch becomes reviewable as soon
+as its folders are checked; no new pass is needed. When monitoring itself
+stopped, the scope still needs a new pass.
+
+The inventory database is written with `synchronous=NORMAL`; each inventory
+worker and the re-reader keep one connection with a 32 MB page cache. The
+write-ahead log is capped at 64 MB after each checkpoint and truncated at exit.
 
 ## Truthful progress
 

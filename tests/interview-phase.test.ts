@@ -37,6 +37,9 @@ test('the other needs-scan cases name their reason and the next step', () => {
   assert.equal(needs('paused').action, 'scan', 'a paused inventory keeps its place; this folder is scanned first');
   assert.equal(needs('running').action, 'scan', 'scanning joins the running inventory');
   assert.equal(interviewPhaseText({ ...base, phase: 'other-scan', scanPhase: 'running' }).action, 'scan');
+  const verifying = interviewPhaseText({ ...base, phase: 'scanning', scanPhase: 'complete', verifying: true });
+  assert.equal(verifying.stage, 'Checking folders after restart');
+  assert.equal(verifying.action, null, 'no new scan is offered while folders are checked');
   const generated = needs('complete', 'This folder was skipped as generated. Scan including generated folders to review it.');
   assert.equal(generated.action, 'scan-generated');
   assert.equal(generated.showProblem, false);
