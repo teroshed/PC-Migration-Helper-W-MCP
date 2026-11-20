@@ -31,6 +31,8 @@ const SKIPPED_GENERATED = 'skipped as generated';
 
 export const RESCAN_REASON = 'This scope changed or the app was restarted since it was scanned. Rescan it to continue reviewing.';
 export const NO_FURTHER_QUESTIONS = 'No further questions right now.';
+// One shared inventory queue: scanning this folder joins the running inventory and goes first.
+const OTHER_SCANNING = 'Another folder is being inventoried. Scan this folder to read it first; the other folder continues afterwards.';
 
 function needsScan(input: PhaseInput): PhaseText {
   const problem = input.scanProblem ?? '';
@@ -43,8 +45,8 @@ function needsScan(input: PhaseInput): PhaseText {
   }
   const known = { stage: 'Scan needed', action: 'scan' as ScanAction, showProblem: Boolean(problem) };
   switch (input.scanPhase) {
-    case 'running': return { stage: 'Another folder is scanning', detail: 'Another folder is being inventoried. Scan this folder when that scan stops.', action: null, showProblem: Boolean(problem) };
-    case 'paused': return { stage: 'Another inventory is paused', detail: 'Another folder’s inventory is paused. Resume or finish it, then scan this folder to review it.', action: null, showProblem: Boolean(problem) };
+    case 'running': return { ...known, stage: 'Another folder is scanning', detail: OTHER_SCANNING };
+    case 'paused': return { ...known, stage: 'Another inventory is paused', detail: 'Another folder’s inventory is paused. Scan this folder to review it; the paused inventory keeps its place and can be resumed afterwards.' };
     case 'error': return { ...known, detail: 'The last inventory stopped before it finished. Scan this folder again to continue reviewing.' };
     case 'complete': return { ...known, detail: 'The last inventory did not cover this folder. Scan it to start reviewing.' };
     default: return { ...known, detail: 'This folder has not been scanned yet. Scan it to start reviewing.' };
@@ -60,8 +62,8 @@ export function interviewPhaseText(input: PhaseInput): PhaseText {
       if (input.scanPhase === 'paused') return plain('Background inventory paused', 'Choose a folder to review.');
       return plain('Choose a folder', 'Start with the folder open in the explorer.');
     case 'needs-scan': return needsScan(input);
-    case 'scanning': return plain('Scanning review scope', 'Questions appear as soon as a finished branch has enough coverage to review.');
-    case 'other-scan': return plain('Another folder is scanning', 'Another folder is being inventoried. You can start this scope when that scan stops.');
+    case 'scanning': return plain('Scanning review scope', 'Questions appear as soon as a finished branch has enough coverage to review. Folders that just changed are read again first.');
+    case 'other-scan': return { stage: 'Another folder is scanning', detail: OTHER_SCANNING, action: 'scan', showProblem: false };
     case 'paused': return plain('Scan paused', 'The inventory is paused. Resume it to continue the interview.');
     case 'question': return plain('No question ready', NO_FURTHER_QUESTIONS);
     case 'complete': return input.itemsRemain

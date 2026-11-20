@@ -15,7 +15,17 @@ use std::{
     },
 };
 
-const MISSING: &str = "Missing or changed type since the previous observation; retained for review";
+pub(crate) const MISSING: &str = "Missing or changed type since the previous observation; retained for review";
+/// Queue lanes, read in this order: folders a change event made due, folders an
+/// inventory was asked for most recently, then earlier unfinished inventory work.
+const LANE_CHANGE: i64 = 0;
+const LANE_REQUESTED: i64 = 1;
+const LANE_EARLIER: i64 = 2;
+/// A folder with a change event waits this long, so a burst of events is read once.
+const CHANGE_SETTLE_SECONDS: i64 = 2;
+/// A folder that keeps changing is re-read at most this often.
+const CHANGE_REPEAT_SECONDS: i64 = 5;
+const CHANGE_BATCH: usize = 50;
 const LINK: &str = "Reparse point/link intentionally not followed; target coverage unknown";
 pub(crate) const SCAN_OWNS_ENUMERATION: &str = "The running inventory owns directory enumeration.";
 /// A `directories` row the latest inventory recorded as a skipped generated folder, or
@@ -29,6 +39,25 @@ struct PriorityPlan {
     rules: Vec<(String, i64)>,
 }
 
+/// The finished inventory pass that covers a folder: the scan root nearest to it.
+pub(crate) struct ScopeBasis {
+    pub root: String,
+    pub started: String,
+    pub finished: String,
+}
+
+fn subtree(path: &str) -> (String, String) {
+    let low = format!("{}\\", path.trim_end_matches('\\'));
+    let high = format!("{low}\u{10ffff}");
+    (low, high)
+}
+
+fn later(seconds: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(seconds))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[derive(Clone)]
 pub struct Index {
     pub path: PathBuf,
     pub running: Arc<AtomicBool>,
@@ -39,6 +68,9 @@ pub struct Index {
     priority_applied: Arc<Mutex<Option<u64>>>,
     /// Called on the inventory thread after a run ends and `running` is false.
     finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// Set while the app is exiting: change re-reads stop at their next entry.
+    refresh_stop: Arc<AtomicBool>,
+    refresher: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 impl Index {
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -52,6 +84,8 @@ impl Index {
             priority_plan: Arc::new(Mutex::new(PriorityPlan::default())),
             priority_applied: Arc::new(Mutex::new(None)),
             finished: Arc::new(Mutex::new(None)),
+            refresh_stop: Arc::new(AtomicBool::new(false)),
+            refresher: Arc::new(Mutex::new(None)),
         };
         let db = s.connect()?;
         db.execute_batch("PRAGMA journal_mode=WAL;
@@ -87,6 +121,34 @@ impl Index {
         db.execute("CREATE TABLE IF NOT EXISTS assertion_baselines(path TEXT PRIMARY KEY COLLATE NOCASE,decided_at TEXT NOT NULL,completed_at TEXT NOT NULL)", []).map_err(error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS queue_priority_rules(path TEXT PRIMARY KEY COLLATE NOCASE,defer INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS queue_priority_order ON queue(state,priority,length(path),path);").map_err(error)?;
+        let has_lane: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='lane')", [], |row| row.get(0)
+        ).map_err(error)?;
+        if !has_lane {
+            db.execute("ALTER TABLE queue ADD COLUMN lane INTEGER NOT NULL DEFAULT 1", []).map_err(error)?;
+        }
+        // The queue is shared by every inventory and by change re-reads; it is
+        // never emptied wholesale. Per-root completion replaces the single record.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS queue_lane_order ON queue(state,lane,length(path),path);
+            CREATE INDEX IF NOT EXISTS queue_lane_priority_order ON queue(state,lane,priority,length(path),path);
+            CREATE INDEX IF NOT EXISTS queue_state_path ON queue(state,path);
+            CREATE TABLE IF NOT EXISTS refresh_due(path TEXT PRIMARY KEY COLLATE NOCASE,since TEXT NOT NULL,not_before TEXT NOT NULL,reason TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS refresh_due_order ON refresh_due(not_before);
+            CREATE TABLE IF NOT EXISTS scan_roots(path TEXT PRIMARY KEY COLLATE NOCASE,started_at TEXT NOT NULL,finished_at TEXT,include_generated INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS change_versions(parent TEXT PRIMARY KEY,sequence INTEGER NOT NULL);
+            INSERT OR IGNORE INTO meta VALUES('changeSequence','0');").map_err(error)?;
+        let seeded: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM scan_roots)", [], |row| row.get(0)).map_err(error)?;
+        if !seeded {
+            // Data from a build that kept one record for the last inventory.
+            let raw: String = db.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0)).map_err(error)?;
+            let scan: Value = serde_json::from_str(&raw).unwrap_or_default();
+            let finished = (scan["status"] == "complete").then(|| scan["finishedAt"].as_str()).flatten();
+            for root in scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                db.execute("INSERT OR IGNORE INTO scan_roots VALUES(?1,?2,?3,?4)", params![
+                    root, scan["startedAt"].as_str().unwrap_or(""), finished, scan["includeGenerated"] == true,
+                ]).map_err(error)?;
+            }
+        }
         Ok(s)
     }
     pub(crate) fn update_priority(&self, doc: &Value, volumes: &[Volume]) {
@@ -143,6 +205,18 @@ impl Index {
         let c = Connection::open(&self.path).map_err(error)?;
         c.busy_timeout(std::time::Duration::from_secs(15))
             .map_err(error)?;
+        // WAL mode: a crash loses nothing committed; a power cut can lose only the last
+        // commits, which the durable queue reads again. FULL cost about 20x per commit.
+        // The exit checkpoint still syncs fully (`checkpoint_with_timeout`).
+        // After a checkpoint resets the write-ahead log, its file is cut back to 64 MB
+        // instead of keeping the largest size it ever reached.
+        c.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864;").map_err(error)?;
+        Ok(c)
+    }
+    /// A connection kept for a long run of folder reads, with a larger page cache.
+    fn connect_worker(&self) -> Result<Connection, String> {
+        let c = self.connect()?;
+        c.execute_batch("PRAGMA cache_size=-32768;").map_err(error)?;
         Ok(c)
     }
     pub fn join_stopped(&self) -> Result<(), String> {
@@ -169,8 +243,10 @@ impl Index {
         db.busy_timeout(timeout).map_err(error)?;
         db.execute_batch("PRAGMA synchronous=FULL;")
             .map_err(error)?;
+        // TRUNCATE: everything FULL does, then the log file is emptied, so a log that
+        // grew large (two copies once blocked each other's checkpoints) shrinks at exit.
         let (busy, log, saved): (i64, i64, i64) = db
-            .query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(error)?;
@@ -313,7 +389,12 @@ impl Index {
     pub fn record_gap(&self, path: &str, problem: &str) -> Result<(), String> {
         let mut db = self.connect()?;
         let tx = db.transaction().map_err(error)?;
+        let before: Option<Option<String>> = tx.query_row("SELECT problem FROM directories WHERE path=?1 AND observed_at IS NOT NULL",
+            [path], |r| r.get(0)).optional().map_err(error)?;
         tx.execute("INSERT INTO directories(path,problem,observed_at,changed_at) VALUES(?1,?2,?3,?3) ON CONFLICT(path) DO UPDATE SET problem=?2,observed_at=?3,changed_at=CASE WHEN coalesce(problem,'')<>?2 THEN ?3 ELSE changed_at END",params![path,problem,now()]).map_err(error)?;
+        if before.is_some_and(|before| before.as_deref() != Some(problem)) {
+            touch_changes(&tx, path)?;
+        }
         tx.execute(
             "UPDATE observation_heads SET problem=?2 WHERE parent=?1",
             params![path.to_lowercase(), problem],
@@ -393,6 +474,20 @@ impl Index {
         cache_files: bool,
         entry_limit: Option<usize>,
     ) -> Result<(), String> {
+        self.refresh_with(&mut self.connect()?, path, volumes, cancel, cache_files, entry_limit)
+    }
+    /// `refresh_with_limit` on a connection the caller keeps. The first statement on a
+    /// freshly opened connection after another commit costs milliseconds; inventory
+    /// workers read thousands of folders on one connection each.
+    fn refresh_with(
+        &self,
+        db: &mut Connection,
+        path: &str,
+        volumes: &[Volume],
+        cancel: Option<&AtomicBool>,
+        cache_files: bool,
+        entry_limit: Option<usize>,
+    ) -> Result<(), String> {
         // Fixed lock stripes serialize generations of the same directory without retaining a
         // growing map of every visited path. Different directories usually proceed concurrently.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -400,19 +495,33 @@ impl Index {
         let _guard = self.refresh_locks[hasher.finish() as usize % 64]
             .lock()
             .map_err(|_| "Folder refresh lock failed")?;
-        let result = self.refresh_observing(path, volumes, cancel, cache_files, entry_limit, || {});
+        let result = self.refresh_observing_on(db, path, volumes, cancel, cache_files, entry_limit, || {});
         if let Err(e) = &result {
             if e != "Paused" {
                 self.record_gap(path, e)?;
             }
             // Unpublished generations are never visible, even when cleanup
             // itself is interrupted; a later complete refresh can reclaim them.
-            self.clean_observation_generations(&self.connect()?, path)?;
+            self.clean_observation_generations(db, path)?;
         }
         result
     }
+    #[cfg(test)]
     fn refresh_observing(
         &self,
+        path: &str,
+        volumes: &[Volume],
+        cancel: Option<&AtomicBool>,
+        cache_files: bool,
+        entry_limit: Option<usize>,
+        before_publication: impl FnOnce(),
+    ) -> Result<(), String> {
+        self.refresh_observing_on(&mut self.connect()?, path, volumes, cancel, cache_files, entry_limit, before_publication)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_observing_on(
+        &self,
+        db: &mut Connection,
         path: &str,
         volumes: &[Volume],
         cancel: Option<&AtomicBool>,
@@ -440,7 +549,6 @@ impl Index {
         let mut samples = Vec::new();
         let mut errors = 0u64;
         let scanning = self.running.load(Ordering::Relaxed) && cancel.is_some();
-        let mut db = self.connect()?;
         let mut chunk = Vec::with_capacity(500);
         for (offset, item) in listing.enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -478,7 +586,7 @@ impl Index {
             chunk.push(e);
             if chunk.len() == 500 {
                 Self::flush_chunk_on(
-                    &mut db,
+                    db,
                     path,
                     &generation,
                     &chunk,
@@ -538,6 +646,13 @@ impl Index {
             sqlite_count(folders)?,
             sqlite_count(bytes)?,
         );
+        // A re-observation that differs from a published one. A first observation has
+        // nothing to differ from; its parent's changed listing already counted it.
+        let previous: Option<(Option<String>, Option<String>)> = tx.query_row(
+            "SELECT signature,problem FROM directories WHERE path=?1 AND signature IS NOT NULL",
+            [path], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(error)?;
+        let mut differs = previous.is_some_and(|(old_signature, old_problem)|
+            old_signature.as_deref() != Some(signature.as_str()) || old_problem != problem);
         tx.execute("INSERT INTO directories(path,signature,changed_at,observed_at,files,folders,bytes,problem) VALUES(?1,?2,?3,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET changed_at=CASE WHEN signature IS NOT NULL AND signature=?2 AND coalesce(problem,'')=coalesce(?7,'') THEN changed_at ELSE ?3 END,signature=?2,observed_at=?3,files=?4,folders=?5,bytes=?6,problem=?7",params![path,signature,observed,files_sql,folders_sql,bytes_sql,problem]).map_err(error)?;
         // Absence is established only by complete parent enumeration, never by a failed/paused scan.
         if errors == 0 {
@@ -549,9 +664,12 @@ impl Index {
                 .map_err(error)?;
             for row in rows {
                 let absent = row.map_err(error)?;
-                let prefix = format!("{}\\", absent.trim_end_matches('\\'));
-                tx.execute("UPDATE directories SET problem=?1,observed_at=?2,changed_at=?2 WHERE (path=?3 OR substr(lower(path),1,length(?4))=lower(?4)) AND coalesce(problem,'')<>?1",params![MISSING,observed,absent,prefix]).map_err(error)?;
+                let (low, high) = subtree(&absent);
+                differs |= tx.execute("UPDATE directories SET problem=?1,observed_at=?2,changed_at=?2 WHERE (path=?3 OR (path>=?4 AND path<?5)) AND coalesce(problem,'')<>?1",params![MISSING,observed,absent,low,high]).map_err(error)? > 0;
             }
+        }
+        if differs {
+            touch_changes(&tx, path)?;
         }
         if cache_files && errors == 0 && !ambiguous {
             tx.execute("INSERT INTO listing_heads VALUES(?1,?2,?3) ON CONFLICT(parent) DO UPDATE SET generation=?2,observed_at=?3",params![path,generation,observed]).map_err(error)?;
@@ -559,7 +677,7 @@ impl Index {
         tx.execute("INSERT INTO observation_heads VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(parent) DO UPDATE SET source_path=?2,generation=?3,fingerprint=?4,identity=?5,observed_at=?6,problem=?7",params![path.to_lowercase(),path,generation,before.fingerprint,identity,observed,problem]).map_err(error)?;
         touch_observations(&tx, path)?;
         tx.commit().map_err(error)?;
-        self.clean_observation_generations(&db, path)?;
+        self.clean_observation_generations(db, path)?;
         if (errors > 0 || ambiguous) && cache_files {
             return Err(format!(
                 "Directory listing incomplete: {}. Previous complete listing retained.",
@@ -669,9 +787,10 @@ impl Index {
             if e.kind == "folder" {
                 if scanning {
                     tx.execute(
-                        "INSERT OR IGNORE INTO queue(path,state,priority) VALUES(?1,'pending',
+                        "INSERT OR IGNORE INTO queue(path,state,priority,lane) VALUES(?1,'pending',
                          coalesce((SELECT defer FROM queue_priority_rules WHERE path=?1),
-                                  (SELECT priority FROM queue WHERE path=?2),0))",
+                                  (SELECT priority FROM queue WHERE path=?2),0),
+                         coalesce((SELECT lane FROM queue WHERE path=?2),1))",
                         params![e.path, path],
                     )
                     .map_err(error)?;
@@ -737,8 +856,8 @@ impl Index {
             .flatten()
     }
     pub fn changed_below(&self, path: &str, since: &str) -> Result<bool, String> {
-        let prefix = format!("{}\\", path.trim_end_matches('\\'));
-        let found=self.connect()?.query_row("SELECT 1 FROM directories WHERE (path=?1 OR substr(lower(path),1,length(?2))=lower(?2)) AND changed_at>?3 LIMIT 1",params![path,prefix,since],|r|r.get::<_,i64>(0)).optional().map_err(error)?;
+        let (low, high) = subtree(path);
+        let found=self.connect()?.query_row("SELECT 1 FROM directories WHERE (path=?1 OR (path>=?2 AND path<?3)) AND changed_at>?4 LIMIT 1",params![path,low,high,since],|r|r.get::<_,i64>(0)).optional().map_err(error)?;
         Ok(found.is_some())
     }
     /// Metadata evidence after an unobserved interval: `path` and every folder recorded
@@ -799,6 +918,250 @@ impl Index {
         }
         Ok(())
     }
+    /// Add `roots` to the running inventory, ahead of its other work. A root the run
+    /// already covers keeps what it has read and reads the rest first; any other root
+    /// starts over, like a new inventory of it.
+    fn focus(&self, roots: &[String], volumes: &[Volume], include_generated: bool) -> Result<(), String> {
+        for root in roots {
+            filesystem::identify(root, volumes)?;
+        }
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        let raw: String = tx.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0)).map_err(error)?;
+        let mut scan: Value = serde_json::from_str(&raw).map_err(error)?;
+        if (scan["includeGenerated"] == true) != include_generated {
+            return Err("The running inventory made a different choice about generated folders. Pause it or let it finish, then scan this folder.".into());
+        }
+        let running: Vec<String> = scan["roots"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_owned).collect();
+        tx.execute("UPDATE queue SET lane=?1 WHERE state='pending' AND lane=?2", params![LANE_EARLIER, LANE_REQUESTED])
+            .map_err(error)?;
+        let started = now();
+        let mut added = Vec::new();
+        for root in roots {
+            let (low, high) = subtree(root);
+            if running.iter().any(|covering| filesystem::under(root, covering)) {
+                tx.execute("UPDATE queue SET lane=?1 WHERE state='pending' AND (path=?2 OR (path>=?3 AND path<?4))",
+                    params![LANE_REQUESTED, root, low, high]).map_err(error)?;
+            } else {
+                tx.execute("DELETE FROM queue WHERE state<>'working' AND (path=?1 OR (path>=?2 AND path<?3))",
+                    params![root, low, high]).map_err(error)?;
+                tx.execute("INSERT OR IGNORE INTO queue(path,state,lane) VALUES(?1,'pending',?2)", params![root, LANE_REQUESTED])
+                    .map_err(error)?;
+                claim_root(&tx, root, &started, include_generated)?;
+                added.push(root.clone());
+            }
+        }
+        if !added.is_empty() {
+            scan["roots"] = json!(merge_roots(running, &added));
+            tx.execute("UPDATE meta SET value=?1 WHERE key='scan'", [scan.to_string()]).map_err(error)?;
+        }
+        tx.commit().map_err(error)
+    }
+
+    /// Record a change event for `path` (a file or folder). The folder whose listing
+    /// it changes becomes due for re-reading, and so does `path` itself when it is a
+    /// folder the inventory has read. Folders never inventoried, links and folders the
+    /// inventory skipped as generated are left alone, as a scan would.
+    pub(crate) fn note_change(&self, path: &str) -> Result<(), String> {
+        let db = self.connect()?;
+        let since = now();
+        let not_before = later(CHANGE_SETTLE_SECONDS);
+        let parent = Path::new(path).parent().and_then(Path::to_str);
+        // A removed folder is not read itself: its parent's listing records the absence.
+        let itself = Path::new(path).is_dir().then_some(path);
+        for target in parent.into_iter().chain(itself) {
+            let readable: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM directories WHERE path=?1 AND observed_at IS NOT NULL
+                 AND coalesce(problem,'') NOT IN (?2,?3))",
+                params![target, LINK, MISSING], |r| r.get(0)).map_err(error)?;
+            if !readable || skipped_at_or_above(&db, target)? {
+                continue;
+            }
+            db.execute("INSERT INTO refresh_due VALUES(?1,?2,?3,'change') ON CONFLICT(path) DO UPDATE SET since=?2",
+                params![target, since, not_before]).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    /// Stop change re-reads while the app exits (`true`), or let them continue.
+    pub(crate) fn pause_change_refresh(&self, stop: bool) {
+        self.refresh_stop.store(stop, Ordering::SeqCst);
+    }
+
+    /// Re-read folders that change events made due, in the background, for the life
+    /// of the process.
+    pub(crate) fn start_change_refresher(&self, volumes: Vec<Volume>) {
+        let Ok(mut slot) = self.refresher.lock() else { return };
+        if slot.is_some() {
+            return;
+        }
+        let index = self.clone();
+        *slot = std::thread::Builder::new().name("migration-change-refresh".into()).spawn(move || loop {
+            let worked = if index.refresh_stop.load(Ordering::SeqCst) {
+                0
+            } else {
+                index.refresh_due_batch(&volumes).unwrap_or_else(|problem| {
+                    eprintln!("Change re-read failed: {problem}");
+                    0
+                })
+            };
+            if worked < CHANGE_BATCH {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }).ok();
+    }
+
+    /// One pass over folders due for re-reading; how many were handled. While an
+    /// inventory runs they go to the front of its queue instead.
+    pub(crate) fn refresh_due_batch(&self, volumes: &[Volume]) -> Result<usize, String> {
+        let mut db = self.connect_worker()?;
+        let due: Vec<String> = {
+            let mut q = db.prepare("SELECT path FROM refresh_due WHERE not_before<=?1 ORDER BY not_before LIMIT ?2")
+                .map_err(error)?;
+            let rows = q.query_map(params![now(), CHANGE_BATCH as i64], |r| r.get(0)).map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        if due.is_empty() {
+            return Ok(0);
+        }
+        if self.running.load(Ordering::SeqCst) {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            for path in &due {
+                tx.execute("INSERT INTO queue(path,state,priority,lane) VALUES(?1,'pending',0,?2)
+                    ON CONFLICT(path) DO UPDATE SET state='pending',lane=?2 WHERE state<>'working'",
+                    params![path, LANE_CHANGE]).map_err(error)?;
+                tx.execute("UPDATE refresh_due SET not_before=?2 WHERE path=?1", params![path, later(CHANGE_REPEAT_SECONDS)])
+                    .map_err(error)?;
+            }
+            tx.commit().map_err(error)?;
+            return Ok(due.len());
+        }
+        let mut handled = 0;
+        for path in due {
+            if self.refresh_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            // Holding the coordinator lock keeps an inventory from starting meanwhile.
+            let _coordinator = self.worker_handle.lock().map_err(error)?;
+            // Exit drains by taking this lock; nothing starts after it asked.
+            if self.running.load(Ordering::SeqCst) || self.refresh_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let read_from = now();
+            let result = self.refresh_with(&mut db, &path, volumes, Some(&self.refresh_stop), false, None);
+            match &result {
+                Err(problem) if problem == "Paused" => break,
+                _ => self.after_change_refresh(&path, &read_from, &result, volumes)?,
+            }
+            handled += 1;
+        }
+        Ok(handled)
+    }
+
+    fn after_change_refresh(&self, path: &str, read_from: &str, result: &Result<(), String>, volumes: &[Volume])
+        -> Result<(), String> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        let retry = result.as_ref().is_err_and(|problem| problem.starts_with("Directory changed during enumeration"));
+        if !retry {
+            tx.execute("DELETE FROM refresh_due WHERE path=?1 AND since<=?2", params![path, read_from]).map_err(error)?;
+        }
+        // Events during the read, or a folder busy being written: read again later.
+        tx.execute("UPDATE refresh_due SET not_before=?2 WHERE path=?1", params![path, later(CHANGE_REPEAT_SECONDS)])
+            .map_err(error)?;
+        // Inventoried state, as a scan would leave it; pending work is the inventory's.
+        tx.execute("INSERT INTO queue(path,state,lane) VALUES(?1,?2,?3)
+            ON CONFLICT(path) DO UPDATE SET state=excluded.state WHERE state IN ('done','gap')",
+            params![path, if result.is_ok() { "done" } else { "gap" }, LANE_CHANGE]).map_err(error)?;
+        if result.is_ok() {
+            let generation: Option<String> = tx.query_row("SELECT generation FROM observation_heads WHERE parent=?1",
+                [path.to_lowercase()], |r| r.get(0)).optional().map_err(error)?;
+            // Folders that appeared, or came back, are read next.
+            let appeared: Vec<String> = {
+                let mut q = tx.prepare("SELECT c.path FROM directory_children c JOIN directories d ON d.path=c.path
+                    WHERE c.parent=?1 AND c.generation=?2 AND (d.observed_at IS NULL OR d.problem=?3)").map_err(error)?;
+                let rows = q.query_map(params![path, generation, MISSING], |r| r.get(0)).map_err(error)?;
+                rows.collect::<Result<_, _>>().map_err(error)?
+            };
+            for folder in appeared {
+                if filters_generated(&tx, &folder)?
+                    && generated_ancestor(&folder, &[folder.as_str()], volumes).is_some() {
+                    tx.execute("INSERT INTO queue(path,state,lane) VALUES(?1,'skipped',?2)
+                        ON CONFLICT(path) DO UPDATE SET state='skipped'", params![folder, LANE_CHANGE]).map_err(error)?;
+                    continue;
+                }
+                tx.execute("INSERT INTO refresh_due VALUES(?1,?2,?2,'new') ON CONFLICT(path) DO NOTHING",
+                    params![folder, now()]).map_err(error)?;
+            }
+            // Folders that are gone leave the inventoried tree.
+            let gone: Vec<String> = {
+                let mut q = tx.prepare("SELECT path FROM directory_children WHERE parent=?1 AND generation<>?2")
+                    .map_err(error)?;
+                let rows = q.query_map(params![path, generation], |r| r.get(0)).map_err(error)?;
+                rows.collect::<Result<_, _>>().map_err(error)?
+            };
+            for folder in gone {
+                let (low, high) = subtree(&folder);
+                tx.execute("DELETE FROM queue WHERE state IN ('done','gap','skipped','skipped-child') AND (path=?1 OR (path>=?2 AND path<?3))",
+                    params![folder, low, high]).map_err(error)?;
+                tx.execute("DELETE FROM refresh_due WHERE path=?1 OR (path>=?2 AND path<?3)", params![folder, low, high])
+                    .map_err(error)?;
+            }
+        }
+        tx.commit().map_err(error)
+    }
+
+    /// The finished inventory pass that covers `path`, when `path` was inventoried and
+    /// nothing at or below it waits for an inventory to read it. None otherwise.
+    pub(crate) fn scope_basis(&self, db: &Connection, path: &str) -> Result<Option<ScopeBasis>, String> {
+        let done: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM queue WHERE path=?1 AND state='done')", [path], |r| r.get(0))
+            .map_err(error)?;
+        if !done || pending_at_or_below(db, path)? {
+            return Ok(None);
+        }
+        let mut q = db.prepare("SELECT path,started_at,finished_at FROM scan_roots").map_err(error)?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+            .map_err(error)?;
+        let mut nearest: Option<(String, String, Option<String>)> = None;
+        for row in rows {
+            let row = row.map_err(error)?;
+            if filesystem::under(path, &row.0) && nearest.as_ref().is_none_or(|near| row.0.len() > near.0.len()) {
+                nearest = Some(row);
+            }
+        }
+        Ok(nearest.and_then(|(root, started, finished)| Some(ScopeBasis { root, started, finished: finished? })))
+    }
+
+    /// A folder skipped as generated lies at or above `path` and inside `root`, the
+    /// pass covering `path`. A pass started inside a skipped folder read it on request.
+    pub(crate) fn skipped_within(&self, path: &str, root: &str) -> Result<bool, String> {
+        let db = self.connect()?;
+        let mut lookup = db.prepare("SELECT 1 FROM queue WHERE path=?1 AND state='skipped'").map_err(error)?;
+        for ancestor in Path::new(path).ancestors().filter_map(Path::to_str) {
+            if !filesystem::under(ancestor, root) {
+                break;
+            }
+            if lookup.exists([ancestor]).map_err(error)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether anything at or below `path` waits to be read: a change re-read or
+    /// inventory work.
+    pub(crate) fn branch_busy(&self, db: &Connection, path: &str) -> Result<bool, String> {
+        let (low, high) = subtree(path);
+        let due: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM refresh_due WHERE path=?1 OR (path>=?2 AND path<?3))",
+            params![path, low, high], |r| r.get(0)).map_err(error)?;
+        Ok(due || pending_at_or_below(db, path)?)
+    }
+
+    pub(crate) fn pending_below(&self, db: &Connection, path: &str) -> Result<bool, String> {
+        pending_at_or_below(db, path)
+    }
+
     pub fn start(
         &self,
         roots: Vec<String>,
@@ -808,7 +1171,11 @@ impl Index {
     ) -> Result<(), String> {
         let mut coordinator = self.worker_handle.lock().map_err(error)?;
         if self.running.load(Ordering::SeqCst) {
-            return Err("An inventory is already running".into());
+            if resume {
+                return Err("An inventory is already running".into());
+            }
+            // Join the running inventory instead of replacing it.
+            return self.focus(&roots, &volumes, include_generated);
         }
         if let Some(handle) = coordinator.take() {
             handle
@@ -831,12 +1198,30 @@ impl Index {
                 .map_err(error)?;
             tx.execute("DELETE FROM scan_progress", []).map_err(error)?;
             if !resume {
-                tx.execute("DELETE FROM queue", []).map_err(error)?;
+                let started = now();
+                let raw: String = tx.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0))
+                    .map_err(error)?;
+                let previous: Value = serde_json::from_str(&raw).unwrap_or_default();
+                // Only the requested folders start over. Unfinished work elsewhere stays
+                // queued behind them, so one inventory never discards another's progress.
+                tx.execute("UPDATE queue SET lane=?1 WHERE state='pending' AND lane<>?2",
+                    params![LANE_EARLIER, LANE_CHANGE]).map_err(error)?;
                 for root in &roots {
-                    tx.execute("INSERT OR IGNORE INTO queue(path,state) VALUES(?1,'pending')", [root])
+                    let (low, high) = subtree(root);
+                    tx.execute("DELETE FROM queue WHERE path=?1 OR (path>=?2 AND path<?3)", params![root, low, high])
                         .map_err(error)?;
+                    tx.execute("INSERT INTO queue(path,state,lane) VALUES(?1,'pending',?2)", params![root, LANE_REQUESTED])
+                        .map_err(error)?;
+                    claim_root(&tx, root, &started, include_generated)?;
                 }
-                tx.execute("UPDATE meta SET value=?1 WHERE key='scan'",[json!({"status":"running","startedAt":now(),"roots":roots,"includeGenerated":include_generated,"processed":0,"files":0,"bytes":0,"currentFiles":0,"currentBytes":0}).to_string()]).map_err(error)?;
+                let mut earlier = Vec::new();
+                for root in previous["roots"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if pending_at_or_below(&tx, root)? {
+                        earlier.push(root.to_owned());
+                    }
+                }
+                let all = merge_roots(earlier, &roots);
+                tx.execute("UPDATE meta SET value=?1 WHERE key='scan'",[json!({"status":"running","startedAt":started,"roots":all,"includeGenerated":include_generated,"processed":0,"files":0,"bytes":0,"currentFiles":0,"currentBytes":0}).to_string()]).map_err(error)?;
             } else {
                 let pending: i64 = tx
                     .query_row(
@@ -859,16 +1244,7 @@ impl Index {
             self.running.store(false, Ordering::SeqCst);
             return Err(e);
         }
-        let worker = Self {
-            path: self.path.clone(),
-            running: self.running.clone(),
-            cancel: self.cancel.clone(),
-            refresh_locks: self.refresh_locks.clone(),
-            worker_handle: self.worker_handle.clone(),
-            priority_plan: self.priority_plan.clone(),
-            priority_applied: self.priority_applied.clone(),
-            finished: self.finished.clone(),
-        };
+        let worker = self.clone();
         *self.priority_applied.lock().map_err(error)? = None;
         let spawn = std::thread::Builder::new().name("migration-inventory".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(&volumes)))
@@ -919,7 +1295,10 @@ impl Index {
         let filtered_roots: Vec<&str> = if scan["includeGenerated"] == true {
             Vec::new()
         } else {
-            scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+            // Volume roots last: a change re-read outside this inventory's roots
+            // skips generated folders the same way.
+            scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                .chain(volumes.iter().map(|volume| volume.root.as_str())).collect()
         };
         let filtered_roots = filtered_roots.as_slice();
         // Like the audit pool, bound work and retain the durable queue. Workers claim one
@@ -966,12 +1345,25 @@ impl Index {
         } else {
             "complete"
         };
-        tx.execute("UPDATE meta SET value=json_set(value,'$.status',?1,'$.finishedAt',?2,'$.currentPath',null,'$.currentFiles',0,'$.currentBytes',0) WHERE key='scan'", params![status, if status == "complete" { Some(now()) } else { None }]).map_err(error)?;
+        let finished = now();
+        tx.execute("UPDATE meta SET value=json_set(value,'$.status',?1,'$.finishedAt',?2,'$.currentPath',null,'$.currentFiles',0,'$.currentBytes',0) WHERE key='scan'", params![status, (status == "complete").then_some(&finished)]).map_err(error)?;
+        // A root is complete once nothing at or below it waits, even when the run
+        // paused on work elsewhere.
+        let open: Vec<String> = {
+            let mut q = tx.prepare("SELECT path FROM scan_roots WHERE finished_at IS NULL").map_err(error)?;
+            let rows = q.query_map([], |r| r.get(0)).map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        for root in open {
+            if !pending_at_or_below(&tx, &root)? {
+                tx.execute("UPDATE scan_roots SET finished_at=?2 WHERE path=?1", params![root, finished]).map_err(error)?;
+            }
+        }
         tx.commit().map_err(error)?;
         result
     }
     fn run_worker(&self, volumes: &[Volume], filtered_roots: &[&str]) -> Result<(), String> {
-        let mut db = self.connect()?;
+        let mut db = self.connect_worker()?;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
@@ -982,9 +1374,9 @@ impl Index {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(error)?;
             let claim = if equal_priority {
-                "SELECT path FROM queue WHERE state='pending' ORDER BY length(path),path LIMIT 1"
+                "SELECT path FROM queue WHERE state='pending' ORDER BY lane,length(path),path LIMIT 1"
             } else {
-                "SELECT path FROM queue WHERE state='pending' ORDER BY priority,length(path),path LIMIT 1"
+                "SELECT path FROM queue WHERE state='pending' ORDER BY lane,priority,length(path),path LIMIT 1"
             };
             let path: Option<String> = tx.query_row(claim, [], |r| r.get(0)).optional().map_err(error)?;
             let Some(path) = path else {
@@ -1024,12 +1416,16 @@ impl Index {
                 tx.commit().map_err(error)?;
                 continue;
             }
-            let result = self.refresh(&path, volumes, Some(&self.cancel), false);
+            let read_from = now();
+            let result = self.refresh_with(&mut db, &path, volumes, Some(&self.cancel), false, None);
             if result.as_ref().is_err_and(|e| e == "Paused") {
                 return Ok(());
             }
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(error)?;
+            // This read covers every change event recorded before it began.
+            tx.execute("DELETE FROM refresh_due WHERE path=?1 AND since<=?2", params![path, read_from])
                 .map_err(error)?;
             let finished = tx.execute(
                 "UPDATE queue SET state=?2 WHERE path=?1 AND state='working'",
@@ -1044,6 +1440,60 @@ impl Index {
             tx.commit().map_err(error)?;
         }
     }
+}
+
+/// `root` starts a new inventory pass; passes of folders inside it are superseded.
+fn claim_root(tx: &Connection, root: &str, started: &str, include_generated: bool) -> Result<(), String> {
+    let (low, high) = subtree(root);
+    tx.execute("DELETE FROM scan_roots WHERE path>=?1 AND path<?2", params![low, high]).map_err(error)?;
+    tx.execute("INSERT INTO scan_roots VALUES(?1,?2,NULL,?3) ON CONFLICT(path) DO UPDATE SET started_at=?2,finished_at=NULL,include_generated=?3",
+        params![root, started, include_generated]).map_err(error)?;
+    Ok(())
+}
+
+/// `earlier` and `added` without duplicates or roots inside another listed root.
+fn merge_roots(earlier: Vec<String>, added: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for root in earlier.into_iter().chain(added.iter().cloned()) {
+        if all.iter().any(|kept| filesystem::under(&root, kept)) {
+            continue;
+        }
+        all.retain(|kept| !filesystem::under(kept, &root));
+        all.push(root);
+    }
+    all
+}
+
+/// Inventory work waits at or below `path`.
+fn pending_at_or_below(db: &Connection, path: &str) -> Result<bool, String> {
+    let (low, high) = subtree(path);
+    db.query_row("SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('pending','working') AND (path=?1 OR (path>=?2 AND path<?3)))",
+        params![path, low, high], |r| r.get(0)).map_err(error)
+}
+
+/// `path` is, or lies inside, a folder the inventory skipped as generated.
+fn skipped_at_or_above(db: &Connection, path: &str) -> Result<bool, String> {
+    let mut lookup = db.prepare_cached("SELECT 1 FROM queue WHERE path=?1 AND state='skipped'").map_err(error)?;
+    for ancestor in Path::new(path).ancestors().filter_map(Path::to_str) {
+        if lookup.exists([ancestor]).map_err(error)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the inventory pass covering `path` skips generated folders (the default).
+fn filters_generated(db: &Connection, path: &str) -> Result<bool, String> {
+    let mut q = db.prepare_cached("SELECT path,include_generated FROM scan_roots").map_err(error)?;
+    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).map_err(error)?;
+    let mut nearest: Option<(String, bool)> = None;
+    for row in rows {
+        let row = row.map_err(error)?;
+        if filesystem::under(path, &row.0) && nearest.as_ref().is_none_or(|near| row.0.len() > near.0.len()) {
+            nearest = Some(row);
+        }
+    }
+    Ok(nearest.is_none_or(|(_, include)| !include))
 }
 
 fn generated_ancestor<'a>(path: &'a str, roots: &[&str], volumes: &[Volume]) -> Option<&'a str> {
@@ -1106,6 +1556,25 @@ fn touch_observations(db: &Connection, path: &str) -> Result<(), String> {
             .map_err(error)?;
     }
     Ok(())
+}
+/// Like `touch_observations`, but only for a re-observation that found a difference:
+/// a changed listing, a new or cleared problem, or a folder that disappeared.
+fn touch_changes(db: &Connection, path: &str) -> Result<(), String> {
+    db.execute("UPDATE meta SET value=cast(value AS INTEGER)+1 WHERE key='changeSequence'", []).map_err(error)?;
+    let seq: i64 = db.query_row("SELECT cast(value AS INTEGER) FROM meta WHERE key='changeSequence'", [], |r| r.get(0))
+        .map_err(error)?;
+    let mut write = db.prepare_cached("INSERT INTO change_versions VALUES(?1,?2) ON CONFLICT(parent) DO UPDATE SET sequence=?2")
+        .map_err(error)?;
+    for ancestor in Path::new(path).ancestors().take_while(|p| p.has_root()) {
+        write.execute(params![ancestor.to_string_lossy().to_lowercase(), seq]).map_err(error)?;
+    }
+    Ok(())
+}
+/// Rises whenever a re-observation at or below `path` found a difference. Plain
+/// re-reads that found the same listing leave it alone.
+pub(crate) fn change_version(db: &Connection, path: &str) -> Result<i64, String> {
+    db.query_row("SELECT coalesce((SELECT sequence FROM change_versions WHERE parent=?1),0)",
+        [path.to_lowercase()], |r| r.get(0)).map_err(error)
 }
 pub(crate) fn observation_version(db: &Connection, path: &str) -> Result<i64, String> {
     db.query_row(
@@ -1305,6 +1774,200 @@ mod tests {
     }
     fn path(p: &Path) -> String {
         p.to_string_lossy().into()
+    }
+    fn finish(i: &Index) {
+        let started = std::time::Instant::now();
+        while i.running.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        i.join_stopped().unwrap();
+    }
+    fn queued(i: &Index, p: &Path) -> Option<(String, i64)> {
+        i.connect().unwrap().query_row("SELECT state,lane FROM queue WHERE path=?1", [path(p)],
+            |r| Ok((r.get(0)?, r.get(1)?))).optional().unwrap()
+    }
+    /// Read every folder due after a change now, without the settle delay.
+    fn reread_due(i: &Index, v: &[Volume]) -> usize {
+        let db = i.connect().unwrap();
+        let mut total = 0;
+        loop {
+            db.execute("UPDATE refresh_due SET not_before=''", []).unwrap();
+            let handled = i.refresh_due_batch(v).unwrap();
+            if handled == 0 {
+                return total;
+            }
+            total += handled;
+        }
+    }
+    fn changes(i: &Index, p: &Path) -> i64 {
+        change_version(&i.connect().unwrap(), &path(p)).unwrap()
+    }
+
+    /// Folders per second on a tree shaped like the efficiency audit's bench
+    /// (4,111 folders, 32,889 files: 93-105 folders/s at four workers before the
+    /// per-worker connection and synchronous=NORMAL). Run with --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn inventory_wide_tree_rate() {
+        let (i, v, p) = fixture("rate");
+        for a in 0..16 {
+            for b in 0..16 {
+                for c in 0..16 {
+                    let dir = p.join(format!("a{a:02}")).join(format!("b{b:02}")).join(format!("c{c:02}"));
+                    fs::create_dir_all(&dir).unwrap();
+                    for f in 0..8 {
+                        fs::write(dir.join(format!("f{f}.txt")), b"x").unwrap();
+                    }
+                }
+            }
+        }
+        for run in ["fresh", "again"] {
+            i.start(vec![path(&p)], v.clone(), false, false).unwrap();
+            let started = std::time::Instant::now();
+            finish(&i);
+            let processed = i.scan_status().unwrap()["processed"].as_u64().unwrap();
+            let seconds = started.elapsed().as_secs_f64();
+            println!("{run}: {processed} folders in {seconds:.1} s = {:.0} folders/s", processed as f64 / seconds);
+        }
+    }
+
+    #[test]
+    fn a_new_inventory_keeps_the_unfinished_work_of_another() {
+        let (i, v, p) = fixture("shared-queue");
+        let (a, b) = (p.join("A"), p.join("B"));
+        for n in 0..3 {
+            fs::create_dir_all(a.join(format!("a{n}"))).unwrap();
+            fs::create_dir_all(b.join(format!("b{n}"))).unwrap();
+        }
+        i.start(vec![path(&a)], v.clone(), false, false).unwrap();
+        finish(&i);
+        // That inventory paused with two of its folders unread.
+        let db = i.connect().unwrap();
+        for unread in ["a1", "a2"] {
+            db.execute("UPDATE queue SET state='pending' WHERE path=?1", [path(&a.join(unread))]).unwrap();
+        }
+        db.execute("UPDATE scan_roots SET finished_at=NULL WHERE path=?1", [path(&a)]).unwrap();
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','paused','$.finishedAt',null) WHERE key='scan'", []).unwrap();
+        assert!(i.scope_basis(&db, &path(&a)).unwrap().is_none());
+
+        i.start(vec![path(&b)], v.clone(), false, false).unwrap();
+        finish(&i);
+        let status = i.scan_status().unwrap();
+        assert_eq!(status["status"], "complete");
+        assert_eq!(status["roots"], json!([path(&a), path(&b)]));
+        for unread in ["a1", "a2"] {
+            assert_eq!(queued(&i, &a.join(unread)).unwrap().0, "done", "{unread} was read, not discarded");
+        }
+        assert!(i.scope_basis(&db, &path(&a)).unwrap().is_some());
+        assert!(i.scope_basis(&db, &path(&b.join("b1"))).unwrap().is_some());
+    }
+
+    #[test]
+    fn asking_for_a_folder_while_an_inventory_runs_puts_it_first() {
+        let (i, v, p) = fixture("focus");
+        let (a, b) = (p.join("A"), p.join("B"));
+        fs::create_dir_all(a.join("a0")).unwrap();
+        fs::create_dir_all(b.join("b0")).unwrap();
+        i.start(vec![path(&a)], v.clone(), false, false).unwrap();
+        finish(&i);
+        // An inventory of A runs with a0 still to read.
+        let db = i.connect().unwrap();
+        db.execute("UPDATE queue SET state='pending',lane=1 WHERE path=?1", [path(&a.join("a0"))]).unwrap();
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','running') WHERE key='scan'", []).unwrap();
+        i.running.store(true, Ordering::SeqCst);
+
+        i.start(vec![path(&b)], v.clone(), false, false).unwrap();
+        assert_eq!(queued(&i, &b), Some(("pending".into(), LANE_REQUESTED)));
+        assert_eq!(queued(&i, &a.join("a0")), Some(("pending".into(), LANE_EARLIER)));
+        assert_eq!(i.scan_status().unwrap()["roots"], json!([path(&a), path(&b)]));
+        // A folder the run already covers keeps what was read and goes first again.
+        i.start(vec![path(&a)], v.clone(), false, false).unwrap();
+        assert_eq!(queued(&i, &a.join("a0")), Some(("pending".into(), LANE_REQUESTED)));
+        assert_eq!(queued(&i, &a), Some(("done".into(), LANE_REQUESTED)));
+        assert_eq!(queued(&i, &b), Some(("pending".into(), LANE_EARLIER)));
+        assert!(i.start(vec![path(&b)], v.clone(), false, true).is_err(), "a different generated-folder choice");
+        i.running.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_change_event_rereads_only_its_folder_and_follows_new_and_removed_folders() {
+        let (i, v, p) = fixture("change");
+        let work = p.join("Work");
+        fs::create_dir_all(work.join("Old")).unwrap();
+        fs::create_dir_all(p.join("Other")).unwrap();
+        fs::write(work.join("a.txt"), b"1").unwrap();
+        i.start(vec![path(&p)], v.clone(), false, false).unwrap();
+        finish(&i);
+        let other_seen = i.directory_info(&path(&p.join("Other"))).unwrap().unwrap()["observedAt"].clone();
+        let (work_before, other_before) = (changes(&i, &work), changes(&i, &p.join("Other")));
+
+        // Events for folders never inventoried are left alone.
+        i.note_change(&path(&p.join("Unseen").join("x.txt"))).unwrap();
+        assert_eq!(reread_due(&i, &v), 0);
+        // A re-read that finds the same listing changes nothing.
+        i.note_change(&path(&work.join("a.txt"))).unwrap();
+        assert_eq!(reread_due(&i, &v), 1);
+        assert_eq!(changes(&i, &work), work_before);
+
+        // A file grows, a folder with a subfolder appears, a folder is removed.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(work.join("a.txt"), b"12").unwrap();
+        fs::create_dir_all(work.join("New").join("Deep")).unwrap();
+        fs::write(work.join("New").join("Deep").join("n.txt"), b"n").unwrap();
+        fs::remove_dir(work.join("Old")).unwrap();
+        for changed in [work.join("a.txt"), work.join("New"), work.join("Old")] {
+            i.note_change(&path(&changed)).unwrap();
+        }
+        assert_eq!(reread_due(&i, &v), 3, "Work, then the new New and Deep");
+        assert!(changes(&i, &work) > work_before);
+        assert_eq!(changes(&i, &p.join("Other")), other_before);
+        assert_eq!(i.directory_info(&path(&p.join("Other"))).unwrap().unwrap()["observedAt"], other_seen, "Other was not read");
+        assert_eq!(queued(&i, &work.join("New").join("Deep")).unwrap().0, "done");
+        assert_eq!(i.directory_info(&path(&work.join("New").join("Deep"))).unwrap().unwrap()["files"], 1);
+        assert_eq!(queued(&i, &work.join("Old")), None, "a removed folder leaves the inventoried tree");
+        assert!(i.directory_info(&path(&work.join("Old"))).unwrap().unwrap()["problem"].as_str().unwrap().contains("Missing"));
+        let db = i.connect().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM refresh_due", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(i.scope_basis(&db, &path(&work)).unwrap().is_some(), "still covered by the finished pass");
+    }
+
+    #[test]
+    fn a_generated_folder_that_appears_is_recorded_as_skipped_not_read() {
+        let (i, v, p) = fixture("change-generated");
+        let work = p.join("Work");
+        fs::create_dir_all(&work).unwrap();
+        i.start(vec![path(&p)], v.clone(), false, false).unwrap();
+        finish(&i);
+        fs::create_dir_all(work.join("node_modules").join("pkg")).unwrap();
+        i.note_change(&path(&work.join("node_modules"))).unwrap();
+        assert_eq!(reread_due(&i, &v), 1, "only Work");
+        assert_eq!(queued(&i, &work.join("node_modules")).unwrap().0, "skipped");
+        assert_eq!(queued(&i, &work.join("node_modules").join("pkg")), None);
+        // Events inside it are ignored, as a scan ignores its contents.
+        i.note_change(&path(&work.join("node_modules").join("pkg").join("index.js"))).unwrap();
+        assert_eq!(reread_due(&i, &v), 0);
+    }
+
+    #[test]
+    fn while_an_inventory_runs_due_folders_go_to_the_front_of_its_queue() {
+        let (i, v, p) = fixture("change-running");
+        let work = p.join("Work");
+        fs::create_dir_all(&work).unwrap();
+        i.start(vec![path(&p)], v.clone(), false, false).unwrap();
+        finish(&i);
+        fs::write(work.join("added.txt"), b"x").unwrap();
+        i.note_change(&path(&work.join("added.txt"))).unwrap();
+        let db = i.connect().unwrap();
+        db.execute("UPDATE refresh_due SET not_before=''", []).unwrap();
+        i.running.store(true, Ordering::SeqCst);
+        assert_eq!(i.refresh_due_batch(&v).unwrap(), 1);
+        assert_eq!(queued(&i, &work), Some(("pending".into(), LANE_CHANGE)));
+        i.run(&v).unwrap();
+        i.running.store(false, Ordering::SeqCst);
+        assert_eq!(queued(&i, &work).unwrap().0, "done");
+        assert_eq!(i.directory_info(&path(&work)).unwrap().unwrap()["files"], 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM refresh_due", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
     #[test]
     fn streaming_and_cancel_preserve_complete_listing() {

@@ -369,7 +369,9 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const scanRunning = interview?.scanPhase === 'running';
   const hasCompletedInventory = interview?.scanPhase === 'complete' &&
     (phase === 'complete' || Boolean(interview.scanProblem));
-  const canScan = Boolean(scope) && !scanRunning && (phase === 'needs-scan' || phase === 'complete' || Boolean(problem));
+  // While another folder's inventory runs, scanning this one joins it and goes first.
+  const canScan = Boolean(scope) && (phase === 'needs-scan' || phase === 'other-scan'
+    || (!scanRunning && (phase === 'complete' || Boolean(problem))));
   const canIncludeGenerated = Boolean(scope) && !scanRunning &&
     (phase === 'needs-scan' || phase === 'complete' || (phase === 'question' && Boolean(interview?.skippedGenerated)));
   const stage = working ? 'Updating review' : problem || actionProblem ? 'Needs attention'
@@ -378,7 +380,7 @@ export function AssistanceInterview({ currentPath, revision, scanSignal, readOnl
   const showDetails = detailsOpen || choosing || swapped || phase === 'needs-scan' || Boolean(problem || actionProblem);
   // Why no question is shown, and the scan step that continues the review.
   const waitText = interview ? phaseText(interview) : null;
-  const scanAction = phase === 'needs-scan' ? waitText?.action ?? null : null;
+  const scanAction = phase === 'needs-scan' || phase === 'other-scan' ? waitText?.action ?? null : null;
   const approveLabel = question?.manualConfirmation ? 'Compare manual backup' : question?.adaptive
     ? approveButtonText(LABELS[question.status], true)
     : question ? approveButtonText(decisionChoiceLabel(question.status), false) : 'Approve';

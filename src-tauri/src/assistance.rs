@@ -38,6 +38,21 @@ struct Inventory {
     directories: Vec<Directory>,
     gaps: usize,
     skipped_generated: usize,
+    /// `index::change_version` of the scope when this snapshot was read.
+    version: i64,
+    loaded: Instant,
+}
+
+/// A snapshot whose scope has since changed somewhere is reused for this long,
+/// unless the question it would offer is inside the change.
+const INVENTORY_REUSE: Duration = Duration::from_secs(10);
+/// Extra candidates picked so a question waiting for a re-read can be passed over.
+const BUSY_SLACK: usize = 4;
+
+/// The folder whose change version stands for a question: the folder itself, or a
+/// file's parent folder.
+fn anchor<'a>(path: &'a str, kind: &str) -> &'a str {
+    if kind == "folder" { path } else { Path::new(path).parent().and_then(Path::to_str).unwrap_or(path) }
 }
 
 struct Directory {
@@ -102,10 +117,13 @@ impl Inventory {
             .query_row("SELECT value FROM meta WHERE key='scan'", [], |r| r.get(0))
             .map_err(error)?;
         let current: Value = serde_json::from_str(&current).map_err(error)?;
+        let version = crate::index::change_version(&db, scope)?;
+        let mut pass_started = scan["startedAt"].as_str().unwrap_or("").to_owned();
         let observed_after = if is_early_stamp(stamp) {
             early_basis(&db, scope, &current)?.filter(|basis| basis.stamp == stamp)
                 .map(|basis| basis.observed_after)
-        } else if current["status"] == "complete" && current["finishedAt"] == stamp {
+        } else if let Some(basis) = s.index.scope_basis(&db, scope)?.filter(|basis| basis.finished == stamp) {
+            pass_started = basis.started;
             Some(stamp.to_owned())
         } else {
             None
@@ -175,13 +193,15 @@ impl Inventory {
             .collect();
         let mut gaps = db
             .prepare(
-                "SELECT path FROM directories WHERE problem IS NOT NULL
+                // A folder that is gone has left the inventoried tree: its parent's
+                // listing, which is part of the tree, already shows the absence.
+                "SELECT path FROM directories WHERE problem IS NOT NULL AND problem<>?4
              AND observed_at>=?1 AND path>=?2 AND path<?3",
             )
             .map_err(error)?;
         for row in gaps
             .query_map(
-                params![scan["startedAt"].as_str().unwrap_or(""), low, high],
+                params![pass_started, low, high, crate::index::MISSING],
                 |row| row.get::<_, String>(0),
             )
             .map_err(error)?
@@ -229,8 +249,42 @@ impl Inventory {
             directories,
             gaps: gap_paths.len(),
             skipped_generated,
+            version,
+            loaded: Instant::now(),
         })
     }
+}
+
+/// The scope's snapshot for `stamp`, read again when the scope changed and the
+/// cached one is older than `INVENTORY_REUSE`, or at once with `force`.
+fn inventory_for(s: &AppState, scope: &str, scan: &Value, stamp: &str, force: bool) -> Result<Arc<Inventory>, String> {
+    let version = crate::index::change_version(&s.index.connect()?, scope)?;
+    let mut cache = s.assistance.0.lock().map_err(error)?;
+    if cache.as_ref().is_none_or(|cached| cached.stamp != stamp || cached.scope != scope
+        || (cached.version != version && (force || cached.loaded.elapsed() >= INVENTORY_REUSE))) {
+        *cache = Some(Arc::new(Inventory::load(s, scope, scan, stamp)?));
+    }
+    cache.as_ref().cloned().ok_or("Inventory snapshot unavailable".into())
+}
+
+/// Questions whose branch has nothing waiting to be read, and how many were passed
+/// over because a re-read is still due there.
+fn pick_ready(s: &AppState, doc: &Value, inventory: &Inventory, limit: usize, prefer: Option<&str>)
+    -> Result<(Vec<Question>, usize, usize), String> {
+    let (questions, unavailable) = pick_question(s, doc, inventory, limit + BUSY_SLACK, prefer)?;
+    let db = s.index.connect()?;
+    let (mut ready, mut busy) = (Vec::new(), 0);
+    for question in questions {
+        if ready.len() == limit {
+            break;
+        }
+        if s.index.branch_busy(&db, anchor(&question.path, question.kind))? {
+            busy += 1;
+        } else {
+            ready.push(question);
+        }
+    }
+    Ok((ready, unavailable, busy))
 }
 
 const EARLY_DIRECTORY_LIMIT: usize = 256;
@@ -327,8 +381,11 @@ fn current_early_basis(s: &AppState, path: &str) -> Result<Option<EarlyBasis>, S
     let scan: String = db.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0)).map_err(error)?;
     let scan = serde_json::from_str(&scan).map_err(error)?;
     let Some(basis) = early_basis(&db, path, &scan)? else { return Ok(None) };
+    // A change event makes its folder due for re-reading; once re-read, the
+    // signatures in the stamp show the change. An unobserved interval cannot be re-read.
     if s.watcher_fault.lock().map_err(error)?.is_some()
-        || s.audit.watch_changed(path, &basis.observed_after)?
+        || s.index.branch_busy(&db, path)?
+        || s.audit.gap_since(path, &basis.observed_after)?.is_some()
     {
         return Ok(None);
     }
@@ -675,9 +732,13 @@ impl Question {
         let source_fingerprint = filesystem::guard_path(&self.path, &s.volumes, false)
             .ok()
             .map(|(path, _guards)| filesystem::inspect(&path).fingerprint);
+        // A re-read that found a difference inside this branch replaces the question;
+        // changes elsewhere in the scope leave it as it is.
+        let branch_version = s.index.connect().ok()
+            .and_then(|db| crate::index::change_version(&db, anchor(&self.path, self.kind)).ok());
         let id = crate::store::hash(
             format!(
-                "{stamp}|{scope}|{}|{}|{proposed}|{agent_status:?}|{evidence}|{}|{}|{}|{:?}|{source_fingerprint:?}",
+                "{stamp}|{branch_version:?}|{scope}|{}|{}|{proposed}|{agent_status:?}|{evidence}|{}|{}|{}|{:?}|{source_fingerprint:?}",
                 self.path.to_lowercase(),
                 self.kind,
                 self.files,
@@ -988,21 +1049,23 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
     let scoped = scan_contains(&scan, scope);
     let mut view = json!({"phase":"needs-scan","scope":scope,"revision":doc["revision"],
         "deferred":saved_paths(doc,"deferred").len(),"manualPending":pending.len(),"scan":scan});
-    if scan["status"] == "running" || s.index.running.load(Ordering::SeqCst) {
-        view["phase"] = json!(if scoped { "scanning" } else { "other-scan" });
-        if scoped { early_questions(s, doc, scope, &scan, slate, limit, &mut view)?; }
+    // Readiness is judged for this folder, not by the last inventory: a finished pass
+    // of the scan root covering it, with nothing at or below it waiting to be read.
+    // Another folder's inventory, running or paused, does not undo it.
+    let basis = s.index.scope_basis(&s.index.connect()?, scope)?;
+    let Some(basis) = basis else {
+        let scoped = scoped || s.index.pending_below(&s.index.connect()?, scope)?;
+        if scan["status"] == "running" || s.index.running.load(Ordering::SeqCst) {
+            view["phase"] = json!(if scoped { "scanning" } else { "other-scan" });
+            if scoped { early_questions(s, doc, scope, &scan, slate, limit, &mut view)?; }
+        } else if scoped && scan["status"] == "paused" {
+            view["phase"] = json!("paused");
+            early_questions(s, doc, scope, &scan, slate, limit, &mut view)?;
+        }
         return Ok(view);
-    }
-    if scoped && scan["status"] == "paused" {
-        view["phase"] = json!("paused");
-        early_questions(s, doc, scope, &scan, slate, limit, &mut view)?;
-        return Ok(view);
-    }
-    if !scoped || scan["status"] != "complete" {
-        return Ok(view);
-    }
+    };
     let skipped_generated = scan["skippedGenerated"].as_u64().unwrap_or(0) > 0;
-    if skipped_generated && s.index.skipped_ancestor(scope)? {
+    if skipped_generated && s.index.skipped_within(scope, &basis.root)? {
         view["scan"]["error"] = json!("This folder was skipped as generated. Scan including generated folders to review it.");
         return Ok(view);
     }
@@ -1018,17 +1081,16 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         }
     }
     let prefer = pinned.as_ref().filter(|offered| offered.branch.is_none()).map(|offered| offered.path.as_str());
-    let stamp = scan["finishedAt"]
-        .as_str()
-        .ok_or("Inventory completion time is missing")?;
+    let stamp = basis.finished.as_str();
     let monitoring_failed = s
         .watcher_fault
         .lock()
         .map(|fault| fault.is_some())
         .unwrap_or(true);
-    let stale = monitoring_failed
-        || s.index.changed_below(scope, stamp)?
-        || s.audit.changed_below(scope, stamp)?;
+    // Changes while monitoring runs are re-read folder by folder as they happen. Only
+    // an interval nobody observed (the app closed, monitoring reconnected) needs a
+    // new pass.
+    let stale = monitoring_failed || s.audit.gap_since(scope, stamp)?.is_some();
     if crate::adaptive_review::active(doc) && !monitoring_failed && (skipped_generated || stale) {
         early_questions(s, doc, scope, &scan, slate, limit, &mut view)?;
         if slate.is_empty() {
@@ -1040,29 +1102,32 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         view["scan"]["error"] = json!("Source observations changed or monitoring was interrupted after this inventory. Scan this folder again before continuing the interview.");
         return Ok(view);
     }
-    let inventory = {
-        let mut cache = s.assistance.0.lock().map_err(error)?;
-        if cache
-            .as_ref()
-            .is_none_or(|cached| cached.stamp != stamp || cached.scope != scope)
-        {
-            *cache = Some(Arc::new(Inventory::load(s, scope, &scan, stamp)?));
-        }
-        cache
-            .as_ref()
-            .cloned()
-            .ok_or("Inventory snapshot unavailable")?
+    let mut inventory = inventory_for(s, scope, &scan, stamp, false)?;
+    let (mut questions, mut unavailable, mut busy) = pick_ready(s, doc, &inventory, limit, prefer)?;
+    // Never offer a question from a snapshot older than a change inside its branch.
+    let outdated = |inventory: &Inventory, questions: &[Question]| -> Result<bool, String> {
+        let Some(first) = questions.first() else { return Ok(false) };
+        Ok(crate::index::change_version(&s.index.connect()?, anchor(&first.path, first.kind))? > inventory.version)
     };
-    let (mut questions, unavailable) = pick_question(s, doc, &inventory, limit, prefer)?;
-    if questions.is_empty() {
+    if outdated(&inventory, &questions)? {
+        inventory = inventory_for(s, scope, &scan, stamp, true)?;
+        (questions, unavailable, busy) = pick_ready(s, doc, &inventory, limit, prefer)?;
+    }
+    if questions.is_empty() && busy == 0 {
         questions.extend(pending_question(s, doc, &inventory, &pending));
     }
     slate.extend(questions.into_iter().map(|question| question.display(s, doc, scope, stamp, stamp)));
     view["phase"] = json!(if !slate.is_empty() {
         "question"
+    } else if busy > 0 {
+        // The remaining questions wait for folders being re-read after a change.
+        "scanning"
     } else {
         "complete"
     });
+    view["refreshing"] = json!(busy);
+    view["scopeStamp"] = json!(format!("scope:{stamp}|{}",
+        crate::index::change_version(&s.index.connect()?, scope)?));
     view["question"] = slate.first().cloned().unwrap_or(Value::Null);
     view["files"] = json!(inventory.directories[0].leaves);
     view["gaps"] = json!(inventory.gaps + unavailable);
@@ -1208,21 +1273,62 @@ mod tests {
     use crate::document;
 
     #[test]
-    fn source_observations_fence_prepared_questions_until_a_fresh_inventory() {
+    fn a_source_change_holds_its_question_until_the_folder_is_read_again() {
         let s = fixture();
         let leaf = write(&s, "Work\\Child\\change.txt");
         scope_and_inventory(&s, "Work");
         let question = current(&s)["question"].clone();
+        assert!(question.is_object(), "{question}");
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&leaf, "changed source").unwrap();
-        s.audit.record_watch_change(&leaf, "modified").unwrap();
+        watched(&s, &leaf, "modified");
+        let waiting = current(&s);
+        assert_eq!(waiting["phase"], "scanning", "a re-read is due inside the asked branch: {waiting}");
+        assert!(edit(&s, "answer-while-due", answer(&question, "last-moment")).is_err());
+
+        // Only the changed folder is read again; no new inventory pass is needed.
+        assert_eq!(reread_due(&s), 1);
+        let fresh = current(&s);
+        assert_eq!(fresh["phase"], "question", "{fresh}");
+        assert_eq!(fresh["question"]["path"], question["path"]);
+        assert_ne!(fresh["question"]["id"], question["id"], "the changed listing replaces the question");
+        assert_eq!(edit(&s, "answer-old-source", answer(&question, "last-moment")).unwrap_err(), QUESTION_CHANGED);
+        edit(&s, "answer-fresh", answer(&fresh["question"], "last-moment")).unwrap();
+    }
+
+    #[test]
+    fn an_unobserved_interval_still_needs_a_new_pass() {
+        let s = fixture();
+        write(&s, "Work\\Child\\keep.txt");
+        scope_and_inventory(&s, "Work");
+        let question = current(&s)["question"].clone();
+        std::thread::sleep(Duration::from_millis(5));
+        s.audit.record_watch_gap(&s.volumes[0].root, "Monitoring reconnected").unwrap();
         let stale = current(&s);
         assert_eq!(stale["phase"], "needs-scan");
-        assert!(stale["scan"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("Source observations"));
-        assert!(edit(&s, "answer-old-source", answer(&question, "last-moment")).is_err());
+        assert!(stale["scan"]["error"].as_str().unwrap().contains("Source observations"), "{stale}");
+        assert!(edit(&s, "answer-after-gap", answer(&question, "last-moment")).is_err());
+    }
+
+    #[test]
+    fn a_change_elsewhere_in_the_scope_keeps_the_question() {
+        let s = fixture();
+        write(&s, "Work\\Alpha\\keep.txt");
+        let elsewhere = write(&s, "Work\\Zed\\other.txt");
+        scope_and_inventory(&s, "Work");
+        // Split the scope so the question is about a branch, not the whole scope.
+        let scope_question = current(&s)["question"].clone();
+        edit(&s, "split-work", op(&scope_question, "split")).unwrap();
+        let question = current(&s)["question"].clone();
+        assert!(question["path"].as_str().unwrap().ends_with("Alpha"), "{question}");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&elsewhere, "changed elsewhere").unwrap();
+        watched(&s, &elsewhere, "modified");
+        assert_eq!(current(&s)["question"]["id"], question["id"], "Zed is due, Alpha is not");
+        assert_eq!(reread_due(&s), 1);
+        let after = current(&s);
+        assert_eq!(after["question"]["id"], question["id"], "{after}");
+        edit(&s, "answer-alpha", answer(&question, "last-moment")).unwrap();
     }
 
     #[test]
@@ -1351,6 +1457,26 @@ mod tests {
         json!({"type":"assistAnswer","path":question["path"],"questionId":question["id"],"status":status})
     }
 
+    /// What the watcher does with a change event.
+    fn watched(s: &AppState, path: &str, kind: &str) {
+        s.index.note_change(path).unwrap();
+        s.audit.record_watch_change(path, kind).unwrap();
+    }
+
+    /// Read every folder due after a change now, without the settle delay.
+    fn reread_due(s: &AppState) -> usize {
+        let db = s.index.connect().unwrap();
+        let mut total = 0;
+        loop {
+            db.execute("UPDATE refresh_due SET not_before=''", []).unwrap();
+            let handled = s.index.refresh_due_batch(&s.volumes).unwrap();
+            if handled == 0 {
+                return total;
+            }
+            total += handled;
+        }
+    }
+
     fn write(s: &AppState, relative: &str) -> String {
         let path = Path::new(&s.volumes[0].root).join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1404,7 +1530,7 @@ mod tests {
         db.execute("UPDATE queue SET state='done' WHERE path=?1", [&work]).unwrap();
         assert_eq!(current(&s)["question"]["id"], first["question"]["id"]);
         thread::sleep(Duration::from_millis(3));
-        s.audit.record_watch_change(&format!("{ready}\\keep.txt"), "modified").unwrap();
+        watched(&s, &format!("{ready}\\keep.txt"), "modified");
         assert_eq!(edit(&s, "stale-early-answer", answer(&first["question"], "last-moment")).unwrap_err(), QUESTION_CHANGED);
         assert!(document(&s).unwrap()["decisions"].as_object().unwrap().is_empty());
     }
@@ -1491,7 +1617,7 @@ mod tests {
         let first = current(&s)["question"].clone();
         assert_eq!(first["path"], format!("{root}\\Alpha"), "{first}");
         thread::sleep(Duration::from_millis(3));
-        s.audit.record_watch_change(&format!("{root}\\Alpha\\keep.txt"), "modified").unwrap();
+        watched(&s, &format!("{root}\\Alpha\\keep.txt"), "modified");
         let replaced = current(&s)["question"].clone();
         assert_eq!(replaced["path"], format!("{root}\\Zed"), "{replaced}");
         let before = document(&s).unwrap();

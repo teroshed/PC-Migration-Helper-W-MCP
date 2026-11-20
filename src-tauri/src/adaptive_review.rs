@@ -310,20 +310,28 @@ fn evidence_directory(s: &AppState) -> PathBuf { s.runtime.join("interview-evide
 
 fn ready_scan(view: &Value) -> Option<&str> {
     matches!(view["phase"].as_str(), Some("question" | "complete"))
-        .then(|| view["earlyStamp"].as_str().or_else(|| view["scan"]["finishedAt"].as_str())).flatten()
+        .then(|| view["earlyStamp"].as_str().or_else(|| view["scopeStamp"].as_str())).flatten()
 }
 
+/// The evidence a question was prepared from is still what the inventory shows:
+/// the same finished pass, no difference found below the scope since, and no
+/// unobserved interval.
 fn scope_check(s: &AppState, scope: &str, stamp: &str) -> Result<(), String> {
     if assistance::is_early_stamp(stamp) {
         return if assistance::early_branch_current(s, scope, stamp)? { Ok(()) }
         else { Err("The inventoried branch changed. Request a fresh question.".into()) };
     }
-    let scan = s.index.scan_status()?;
-    if scan["status"] != "complete" || scan["finishedAt"] != stamp
-        || s.index.changed_below(scope, stamp)? || s.audit.changed_below(scope, stamp)?
+    let changed = || Err("Inventory or source observations changed. Request a fresh question; if the app was restarted, scan the scope again.".into());
+    let Some((finished, version)) = stamp.strip_prefix("scope:").and_then(|rest| rest.rsplit_once('|')) else {
+        return changed();
+    };
+    let db = s.index.connect()?;
+    if s.index.scope_basis(&db, scope)?.is_none_or(|basis| basis.finished != finished)
+        || crate::index::change_version(&db, scope)?.to_string() != version
+        || s.audit.gap_since(scope, finished)?.is_some()
         || s.watcher_fault.lock().map_err(store::error)?.is_some()
     {
-        return Err("Inventory or source observations changed. Scan the scope and review again.".into());
+        return changed();
     }
     Ok(())
 }

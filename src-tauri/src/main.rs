@@ -12,6 +12,7 @@ mod copy_queue;
 mod filesystem;
 mod gateway;
 mod index;
+mod instance;
 mod journal_export;
 mod manual_backup;
 mod mirror;
@@ -108,15 +109,18 @@ fn ensure_watcher(state: &AppState) {
         return;
     }
     let audit = state.audit.clone();
+    let index = state.index.clone();
     let fault = state.watcher_fault.clone();
     let monitoring = state.monitoring.clone();
     let callback = Arc::new(move |event: watcher::WatchEvent| {
         let result = match event {
+            // The folder is marked for re-reading before the change is recorded, so
+            // no reader sees the change without the pending re-read.
             watcher::WatchEvent::Changed {
                 root: _,
                 path,
                 kind,
-            } => audit.record_watch_change(&path, kind.as_str()),
+            } => index.note_change(&path).and_then(|()| audit.record_watch_change(&path, kind.as_str())),
             watcher::WatchEvent::RescanRequired { root, reason } => {
                 audit.record_watch_gap(&root, &reason)
             }
@@ -1641,6 +1645,21 @@ fn main() {
         .map(|path| path.join("runtime"))
         .or(data_directory)
         .unwrap_or_else(|| base.join("runtime"));
+    // One copy per data folder; a second launch brings the first window forward.
+    // Leaked: the lock must outlive the setup closure that uses it.
+    let instance: &'static instance::Instance = match instance::claim(&runtime) {
+        Ok(instance::Claim::Owner(instance)) => Box::leak(Box::new(instance)),
+        Ok(instance::Claim::Taken) => {
+            if !instance::signal_owner(&runtime) {
+                instance::already_open_notice(&runtime);
+            }
+            std::process::exit(0);
+        }
+        Err(problem) => {
+            eprintln!("{problem}");
+            std::process::exit(2);
+        }
+    };
     let data_path = fixture
         .as_ref()
         .map(|path| path.join("data.json"))
@@ -1693,7 +1712,10 @@ fn main() {
         fixture.is_some(),
     );
     let state = Arc::new(AppState {
-        background: background::Control::new(args.iter().any(|arg| matches!(arg.as_str(), "--background" | "--fixture-tray"))),
+        // Closing the window hides it to the tray; Exit is in the tray menu.
+        // `--no-tray` restores close-means-exit. `--background` and
+        // `--fixture-tray` are accepted for older shortcuts and scripts.
+        background: background::Control::new(!args.iter().any(|arg| arg == "--no-tray")),
         store: Mutex::new(store),
         startup_problem: problem,
         volumes: roots,
@@ -1733,6 +1755,9 @@ fn main() {
         .setup(move |app| {
             ensure_gateway(&state);
             ensure_watcher(&state);
+            if healthy_owner(&state).is_ok() {
+                state.index.start_change_refresher(state.volumes.clone());
+            }
             manual_backup::start_recheck(&state);
             let title = if fixture.is_some() {
                 "PC Migration Helper — Test fixture"
@@ -1752,6 +1777,12 @@ fn main() {
             };
             builder.build()?;
             background::setup(app.handle(), &state);
+            let handle = app.handle().clone();
+            instance.listen(move || {
+                if let Err(problem) = background::show(&handle) {
+                    eprintln!("Could not show the window for a second launch: {problem}");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -3,7 +3,7 @@
 The native app owns the review journal, volume guards, inventory, source audit,
 copy coordinator and recovery service. The desktop and authenticated loopback
 HTTP gateway use those operations. The stdio MCP bridge translates typed tool
-inputs to the same HTTP operations. API version **0.4.0** advertises **29 tools**
+inputs to the same HTTP operations. API version **0.8.0** advertises **49 tools**
 on fresh initialization.
 
 Window presentation has a separate acknowledged command channel. Inspect

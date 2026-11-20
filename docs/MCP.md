@@ -94,7 +94,7 @@ The stdio bridge uses the same native operations over the authenticated HTTP end
 
 For example, `{"method":"get_assisted_review","params":{}}` inspects the interview. Journal writes use `method: "mutate"` with `expectedInstanceId`, `expectedRevision`, `operationId`, `basis: "user_instruction"`, `reason` and an `operation` such as `{"type":"classify","path":"E:\\Example","status":"manual-pending"}`. Apply the same explicit-user-decision and retry rules as the MCP tools. Source paths must be inside the configured review roots.
 
-`get_state` and `get_recovery_state` report the versioned HTTP operation inventory in `api`. The current operation version is **0.4.0**. Fresh MCP initialization advertises the matching bridge version and **29 tools**. A previously running client can retain its earlier catalog; source discovery and current host activation must be checked separately. The bridge never reloads or restarts other client connections.
+`get_state` and `get_recovery_state` report the versioned HTTP operation inventory in `api`. The current operation version is **0.8.0**. Fresh MCP initialization advertises the matching bridge version and **49 tools**. A previously running client can retain its earlier catalog; source discovery and current host activation must be checked separately. The bridge never reloads or restarts other client connections.
 
 ## Guarded copy control
 
@@ -174,7 +174,12 @@ a decision. Use the exact grouped operation to save a reviewed selection.
 In AI Assistance, choose the review scope, run inventory, and choose
 **External model** with a question limit. The app can prepare a question from
 a finished branch while inventory continues. After the inventory completes,
-it can refresh a small branch in place if observations are stale.
+it can refresh a small branch in place if observations are stale. Source
+changes while the app runs are re-read folder by folder in the background; a
+question whose branch changed is replaced, and a packet prepared before a
+change below the scope is refused as stale. Only an interval without
+monitoring, such as a restart, needs a new inventory of the scope. See
+[PERFORMANCE.md](PERFORMANCE.md#one-shared-inventory-change-only-re-reads).
 It does not make provider calls or open a chat. A connected MCP client calls
 `get_adaptive_question_packet` and passes only its `packet` to its model.
 The packet contains opaque IDs, bounded candidate statistics and choice
@@ -202,6 +207,9 @@ Centering a folder changes the displayed view. Use the separate assisted
 review scope action to change which folder the interview covers.
 
 ### EZ mode
+
+For the order of steps when helping the owner through EZ mode, see
+[EZ mode: a walkthrough for an AI](EZ-MODE-FOR-AI.md).
 
 Open the modal with `control_ui` and `{"action":"openPanel","panel":"ez"}`.
 `get_ui_state.state.ez` reports the displayed question, current choice,

@@ -2056,7 +2056,7 @@ export default function App() {
         <input type="checkbox" checked={includeGeneratedForIndex} onChange={event => setIncludeGeneratedForIndex(event.target.checked)}/>
         <span>Include generated folders in the next new index</span>
       </label>}
-      <div>{scanRunning ? <button onClick={() => void scan('pause')}><Pause size={13}/>Pause directory index</button> : appStatus.scan.pending > 0 ? <button onClick={() => void scan('resume')}><Play size={13}/>Resume directory index</button> : <button onClick={() => void scan('all')}><Play size={13}/>Index all roots</button>}{!scanRunning && <button onClick={() => void scan('current')}>Index this subtree</button>}
+      <div>{scanRunning ? <button onClick={() => void scan('pause')}><Pause size={13}/>Pause directory index</button> : appStatus.scan.pending > 0 ? <button onClick={() => void scan('resume')}><Play size={13}/>Resume directory index</button> : <button onClick={() => void scan('all')}><Play size={13}/>Index all roots</button>}<button onClick={() => void scan('current')} title={scanRunning ? 'Adds this folder to the running index and reads it first' : undefined}>Index this subtree{scanRunning ? ' first' : ''}</button>
         {offerScanAssistance && <button className="primary" disabled={startingScanAssistance}
           title={`Review ready folders in ${inventoryScope} while inventory continues`} aria-controls="inline-assistance"
           onClick={() => void startAssistanceFromInventory(inventoryScope)}>

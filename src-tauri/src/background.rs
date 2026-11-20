@@ -121,6 +121,7 @@ pub fn cancel_exit(s: &AppState, ticket: u64) -> Result<(), String> {
     }
     guard.watcher_stopped = false;
     guard.watcher_gap_pending = false;
+    s.index.pause_change_refresh(false);
     guard.pending = None;
     guard.exit_problem = None;
     s.adaptive.reopen();
@@ -287,6 +288,7 @@ pub fn drain_exit(
         guard.draining = true;
         guard.exit_problem = None;
         s.index.cancel.store(true, Ordering::SeqCst);
+        s.index.pause_change_refresh(true);
         s.audit.pause();
         s.copy_queue.pause();
         s.mirrors.cancel();

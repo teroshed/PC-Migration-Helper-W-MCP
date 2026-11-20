@@ -73,12 +73,14 @@ export function EzAssistance({
   const scanPhase = interview?.scanPhase;
   const progress = interview?.progress;
   const locked = working || reading || readOnly || Boolean(problem);
-  const canScan = Boolean(scope && (interview?.phase === 'needs-scan' || scanPhase === 'error')
-    && scanPhase !== 'running' && scanPhase !== 'paused');
+  // Scanning this folder while another inventory runs or is paused joins the shared
+  // queue and goes first; the other inventory keeps its work.
+  const needsScan = interview?.phase === 'needs-scan' || interview?.phase === 'other-scan';
+  const canScan = Boolean(scope && (needsScan || (scanPhase === 'error' && interview?.phase !== 'scanning')));
   const waitingModel = adaptive?.phase === 'waiting-model';
   // Without a question: why, in one sentence, and the scan step that continues the review.
   const waitText = interview ? phaseText(interview) : null;
-  const scanAction = canScan && interview?.phase === 'needs-scan' ? waitText?.action ?? null : null;
+  const scanAction = canScan && needsScan ? waitText?.action ?? null : null;
   const providerOptions = !past && Boolean(scope) && (!live || !live.adaptive);
 
   useEffect(() => {

@@ -19,6 +19,33 @@ connection, and commits final entries with their summary. Pausing drains the
 workers; unfinished claims are recoverable after a restart. It does not weaken
 reparse-point, source-change, inaccessible-directory or backup-verification rules.
 
+## One shared inventory, change-only re-reads
+
+Every inventory, whether started from the toolbar, AI Assistance or EZ mode,
+works one shared queue. Starting an inventory of a folder starts only that
+folder over. Unfinished work of an earlier inventory elsewhere stays queued
+behind it. Starting one while another runs adds the folder to the running
+inventory and reads it first. Each scan root keeps its own record of when its
+pass finished (`scan_roots`), so one inventory no longer undoes another.
+
+While the app runs, a source change event makes only the changed entry's folder
+due for re-reading (`refresh_due`). After a short settle delay, the background
+re-reader reads that one folder with the same code as an inventory. It follows
+folders that appeared, records folders that are gone, and skips new generated
+folders the way an inventory does. While an inventory runs, due folders go to
+the front of its queue instead. Each folder's metadata signature decides
+whether anything changed. Only a re-read that finds a difference advances the
+folder's change version (`change_versions`, which also rises for every folder
+above it).
+
+The interview judges readiness per folder. A scope is reviewable when a
+finished pass of its scan root covers it and nothing at or below it waits to be
+read. A question is held back only while its own branch has a re-read due. Its
+identifier includes that branch's change version, so a change inside the branch
+replaces it and a change elsewhere does not. An interval without monitoring
+(the app was closed, or monitoring reconnected) still needs a new pass of the
+scope.
+
 ## Truthful progress
 
 The metadata inventory skips known generated trees by default, including
