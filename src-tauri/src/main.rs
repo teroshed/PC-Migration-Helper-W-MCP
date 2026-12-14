@@ -1285,7 +1285,10 @@ async fn get_status(state: State<'_, Shared>) -> Result<Value, String> {
         .map_err(error)?
 }
 
-fn scan_service(s: &AppState, mode: String, path: String) -> Result<Value, String> {
+fn scan_service(s: &AppState, mode: String, path: String, include_generated: bool) -> Result<Value, String> {
+    if include_generated && !matches!(mode.as_str(), "all" | "current") {
+        return Err("Choose whether to include generated folders when starting an inventory.".into());
+    }
     let _start = if mode != "pause" { Some(s.background.start_guard()?) } else { None };
     {
         let guard = s.store.lock().map_err(error)?;
@@ -1300,7 +1303,7 @@ fn scan_service(s: &AppState, mode: String, path: String) -> Result<Value, Strin
         "pause" => {
             s.index.cancel.store(true, Ordering::Relaxed);
         }
-        "resume" => s.index.start(Vec::new(), s.volumes.clone(), true)?,
+        "resume" => s.index.start(Vec::new(), s.volumes.clone(), true, false)?,
         "all" => s.index.start(
             s.volumes
                 .iter()
@@ -1309,20 +1312,22 @@ fn scan_service(s: &AppState, mode: String, path: String) -> Result<Value, Strin
                 .collect(),
             s.volumes.clone(),
             false,
+            include_generated,
         )?,
         "current" => s.index.start(
             vec![filesystem::normalize(&path)?],
             s.volumes.clone(),
             false,
+            include_generated,
         )?,
         _ => return Err("Unknown inventory action".into()),
     }
     s.index.scan_status()
 }
 #[tauri::command]
-async fn scan(state: State<'_, Shared>, mode: String, path: String) -> Result<Value, String> {
+async fn scan(state: State<'_, Shared>, mode: String, path: String, include_generated: Option<bool>) -> Result<Value, String> {
     let s = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || scan_service(&s, mode, path))
+    tauri::async_runtime::spawn_blocking(move || scan_service(&s, mode, path, include_generated.unwrap_or(false)))
         .await
         .map_err(error)?
 }
