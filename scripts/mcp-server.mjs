@@ -76,7 +76,7 @@ register('get_ui_state', 'Inspect the current application controls', 'Read the r
 const uiCommand = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('setFollowAI'), enabled: z.boolean() }),
   z.strictObject({ action: z.literal('setAutoCopy'), enabled: z.boolean() }),
-  z.strictObject({ action: z.literal('openPanel'), panel: z.enum(['assistance', 'ez', 'decision', 'context', 'history', 'saved', 'gaps', 'gateway', 'conflict', 'mirror']) }),
+  z.strictObject({ action: z.literal('openPanel'), panel: z.enum(['assistance', 'ez', 'finalCheck', 'decision', 'context', 'history', 'saved', 'gaps', 'gateway', 'conflict', 'mirror']) }),
   z.strictObject({ action: z.literal('closePanels') }),
   z.strictObject({ action: z.literal('setSavedRecords'), search: z.string().max(4000).optional(), filter: z.union([status, z.literal('all')]).optional(), page: page.optional() }),
   z.strictObject({ action: z.literal('setNotifications'), mode: z.enum(['closed', 'preview', 'full']), offset: z.number().int().min(0).max(10_000).multipleOf(50).optional() }),

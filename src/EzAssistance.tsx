@@ -26,14 +26,14 @@ function choiceLabel(choice: Choice): string {
 }
 
 export function EzAssistance({
-  currentPath, revision, scanSignal, readOnly, onEdit, onOpenMirror, onWorking, onCorrect, onOpenCopy, control,
+  currentPath, revision, scanSignal, readOnly, onEdit, onOpenMirror, onWorking, onCorrect, onOpenCopy, onOpenFinalCheck, control,
   cache, cacheContext,
 }: {
   currentPath: string; revision: number; scanSignal: string; readOnly: boolean;
   onEdit: (operation: Operation, reviewedRevision: number, bridgeOperationId?: string) => Promise<void>;
   onOpenMirror: (path: string) => void;
   onWorking: (working: boolean) => void;
-  onCorrect?: (path: string) => void; onOpenCopy?: () => void;
+  onCorrect?: (path: string) => void; onOpenCopy?: () => void; onOpenFinalCheck?: () => void;
   control: UiControlRef; cache: FolderReadCache; cacheContext: FolderReadContext;
 }) {
   const { interview, reading, problem, refresh } = useAssistedInterview(revision, scanSignal);
@@ -352,6 +352,7 @@ export function EzAssistance({
         <p>{interview.deferred.toLocaleString()} skipped · {interview.manualPending.toLocaleString()} manual backups pending · {interview.gaps.toLocaleString()} coverage gaps</p>
         {interview.deferred > 0 && <button disabled={locked} onClick={() => act('restoreDeferred')}>Review skipped items</button>}
         {onOpenCopy && <button disabled={locked} onClick={() => act('openCopy')}>Open copy queue</button>}
+        {onOpenFinalCheck && <button disabled={locked} onClick={onOpenFinalCheck}>Open final check</button>}
       </div>}
       {adaptive?.phase === 'revalidate' && <button disabled={locked} onClick={() => act('revalidate')}>Revalidate question</button>}
     </div>}

@@ -55,6 +55,11 @@ impl Runtime {
         Some(Self::matching_window(&live)?.manifest_digest.clone())
     }
 
+    pub(crate) fn matching_binding_id(&self) -> Option<String> {
+        let live = self.0.lock().ok()?;
+        Some(Self::matching_window(&live)?.binding_id.clone())
+    }
+
     pub(crate) fn verifies_manual_scope(
         &self,
         doc: &Value,
@@ -316,6 +321,9 @@ pub(crate) fn start(s: &AppState, request: &Value, origin: MutationOrigin) -> Re
     }
     if store.revision() != expected {
         return Err("The review changed. Inspect mirror state before starting again.".into());
+    }
+    if s.final_check.active() {
+        return Err("Final check is using the current mirror evidence. Wait for it to finish or cancel it before starting a comparison.".into());
     }
     let binding = current_binding(&store.doc, binding_id)?;
     let env = environment(s)?;

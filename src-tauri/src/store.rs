@@ -273,6 +273,11 @@ pub fn fresh(root: &str) -> Value {
 }
 
 impl Store {
+    pub(crate) fn checked_disk_hash(&self) -> Result<String,String> {
+        require_fingerprint(&self.path,self.fingerprint.as_deref())?;
+        self.fingerprint.clone().ok_or("Save a decision before checking this journal.".into())
+    }
+
     pub fn open(path: PathBuf, root: &str) -> Result<Self, String> {
         fs::create_dir_all(path.parent().ok_or("Data path has no parent")?).map_err(error)?;
         let lock_path = path.with_extension("json.lock");

@@ -73,7 +73,7 @@ impl Drop for Observation<'_> {
 fn activity_at(s: &AppState, observations: usize) -> Result<Value, String> {
     Ok(
         json!({"inventory":s.index.running.load(Ordering::SeqCst), "hash":s.audit.is_running(), "copy":s.copy_queue.status()?["running"] == true,
-            "mirror":s.mirrors.active()?,"observations":observations}),
+            "mirror":s.mirrors.active()?,"finalCheck":s.final_check.active(),"observations":observations}),
     )
 }
 pub fn activity(s: &AppState) -> Result<Value, String> {
@@ -293,6 +293,7 @@ pub fn drain_exit(
         s.copy_queue.pause();
         s.mirrors.cancel();
         s.recheck.cancel();
+        s.final_check.interrupt();
     }
     let result: Result<Value, String> = (|| {
         let deadline = std::time::Instant::now() + timeout;
@@ -302,6 +303,7 @@ pub fn drain_exit(
                 && current["hash"] == false
                 && current["copy"] == false
                 && current["observations"] == 0
+                && current["finalCheck"] == false
                 && s.mirrors.stopped()?
             {
                 break;

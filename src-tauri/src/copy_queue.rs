@@ -1,4 +1,6 @@
 //! Explicit, no-replace copying of the unnamed data stream from a decision snapshot.
+
+pub(crate) mod final_verify;
 use crate::{
     filesystem::{self, Volume},
     store::{error, hash, now},

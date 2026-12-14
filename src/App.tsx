@@ -28,6 +28,7 @@ import { NotificationBell } from './NotificationBell';
 import { CopyQueue } from './CopyQueue';
 import { AssistanceInterview } from './Assistance';
 import { EzAssistance } from './EzAssistance';
+import { FinalCheck } from './FinalCheck';
 import { ResizeGrip, ReviewSidebar } from './ReviewLayout';
 import { FolderReadCache } from './folder-read-cache';
 import { BUSY_DETAILS_READ, retryBusyRead } from './busy-read';
@@ -157,6 +158,7 @@ export default function App() {
   const [gatewayDetailsOpen, setGatewayDetailsOpen] = useState(false);
   const [showAssistance, setShowAssistance] = useState(false);
   const [showEz, setShowEz] = useState(false);
+  const [showFinalCheck, setShowFinalCheck] = useState(false);
   const [ezWorking, setEzWorking] = useState(false);
   const [startingScanAssistance, setStartingScanAssistance] = useState(false);
   const [assistanceFooter, setAssistanceFooter] = useState<HTMLDivElement | null>(null);
@@ -242,6 +244,7 @@ export default function App() {
   const notificationControl = useRef<UiParticipant | null>(null);
   const assistanceControl = useRef<UiParticipant | null>(null);
   const ezControl = useRef<UiParticipant | null>(null);
+  const finalCheckControl = useRef<UiParticipant | null>(null);
   const mirrorControl = useRef<UiParticipant | null>(null);
   const documentRef = useRef<Document | null>(null);
   const conflictReviewOpen = useRef(false);
@@ -1463,7 +1466,7 @@ export default function App() {
     if (submittingGroup.current || attemptedGroup.current) throw new Error('Reconcile the submitted group before closing its review.');
     closeGroupReview();
     setShowGaps(false); setShowHistory(false); setShowDecisionPicker(false); setShowContext(false);
-    setShowMcp(false); setShowAssistance(false); setShowEz(false); setShowMirror(false); setMirrorReviewPath(null); setShowSaved(false); closeConflictReview(); dismissRowMenu(true);
+    setShowMcp(false); setShowAssistance(false); setShowEz(false); setShowFinalCheck(false); setShowMirror(false); setMirrorReviewPath(null); setShowSaved(false); closeConflictReview(); dismissRowMenu(true);
     void notificationControl.current?.execute({ action: 'setNotifications', mode: 'closed' }, { command: { action: 'setNotifications' } });
     void copyControl.current?.execute({ action: 'setCopyDetails', open: false }, { command: { action: 'setCopyDetails' } });
   }
@@ -1475,7 +1478,7 @@ export default function App() {
     return {
       revision: documentRef.current?.revision, readOnly, followAi, close: { ...closeState, nativeAtRequest: lifecycleSnapshot },
       panels: { gaps: showGaps, history: showHistory, decision: showDecisionPicker, context: showContext,
-        gateway: showMcp, assistance: showAssistance, ez: showEz, saved: showSaved, conflict: showConflict, mirror: showMirror, selection: groupReview?.mode ?? null },
+        gateway: showMcp, assistance: showAssistance, ez: showEz, finalCheck: showFinalCheck, saved: showSaved, conflict: showConflict, mirror: showMirror, selection: groupReview?.mode ?? null },
       selection: { rootId: selectionRoot?.id ?? null, total: groupTargets.length, visible: visibleGroupCount,
         hidden: groupTargets.length - visibleGroupCount, targets: groupTargets.map(reportSelectionTarget),
         review: groupReview ? { mode: groupReview.mode, revision: groupReview.revision, operationId: groupReview.operationId,
@@ -1497,6 +1500,7 @@ export default function App() {
       copy: copyControl.current?.read() ?? null,
       assistance: assistanceControl.current?.read() ?? null,
       ez: ezControl.current?.read() ?? null,
+      finalCheck: finalCheckControl.current?.read() ?? null,
       mirror: mirrorControl.current?.read() ?? null,
       feedback: { status: message, error, saveError: saveState.error },
     };
@@ -1617,11 +1621,11 @@ export default function App() {
         await beginConflictReview(true); return;
       }
       if (command.panel === 'decision' && (readOnly || !selectedPath || detailsLoading || !details || !details.exists)) throw new Error('The selected decision is not available for editing.');
-      if (command.panel === 'ez' && !showEz && window.document.querySelector('dialog[open]')) {
-        throw new Error('Close the open dialog before opening EZ mode.');
+      if ((command.panel === 'ez' && !showEz || command.panel === 'finalCheck' && !showFinalCheck) && window.document.querySelector('dialog[open]')) {
+        throw new Error('Close the open dialog before opening this panel.');
       }
       const setters: Record<string, (open: boolean) => void> = { assistance: changeAssistance, ez: setShowEz, decision: setShowDecisionPicker,
-        context: setShowContext, history: setShowHistory, saved: setShowSaved, gaps: setShowGaps, gateway: setShowMcp, mirror: setShowMirror };
+        context: setShowContext, history: setShowHistory, saved: setShowSaved, gaps: setShowGaps, gateway: setShowMcp, mirror: setShowMirror, finalCheck: setShowFinalCheck };
       const setter = setters[String(command.panel)];
       if (!setter) throw new Error('Unsupported panel');
       setter(true); return;
@@ -1900,7 +1904,8 @@ export default function App() {
       </div></div>}
       <div className="backup-reminder"><Info size={16}/><span title="Review journal. Include migration_master_data.json in your external backup."><strong>Review journal.</strong> Include migration_master_data.json in your external backup.</span>
         <span className="journal-export">
-          <button type="button" disabled={exportButton.disabled} title={exportButton.reason ?? undefined} onClick={() => void exportJournal()}>{exportBusy && <LoaderCircle size={12} className="spin" aria-hidden="true"/>}{exportButton.label}</button>
+          <button type="button" onClick={() => setShowFinalCheck(true)}>Final check</button>
+          <button type="button" className="journal-export-button" disabled={exportButton.disabled} title={exportButton.reason ?? undefined} onClick={() => void exportJournal()}>{exportBusy && <LoaderCircle size={12} className="spin" aria-hidden="true"/>}{exportButton.label}</button>
           {exportButton.reason && <small title={exportButton.reason}>{exportButton.reason}</small>}
           {exportStatus && <small role="status" title={exportStatus}>{exportStatus}</small>}</span></div>
       {boot.problem && <div className="recovery-banner" role="alert"><TriangleAlert size={20}/><div><strong>Saved data needs recovery</strong><p>{boot.problem}</p>{boot.recoveryAvailable && <button onClick={() => { void invoke<unknown>('recover').then(parseDocument).then(doc => { setDocument(doc); documentRef.current = doc; setView(doc.view); viewRef.current = doc.view; setBoot({ ...boot, document: doc, problem: null }); queue.current = new MutationQueue(doc, (revision, operationId, operation) => invoke('mutate', { expectedRevision: revision, operationId, operation }), receiveDocument); setDataTick(v => v + 1); setMessage('Recovered the last-known-good copy. The malformed original was preserved separately.'); }).catch(report); }}>Recover last-known-good copy</button>}</div></div>}
@@ -2101,7 +2106,46 @@ export default function App() {
           setShowEz(false);
           requestAnimationFrame(() => window.dispatchEvent(new Event('migration-open-copy-queue')));
         }}
+        onOpenFinalCheck={() => { setShowEz(false); setShowFinalCheck(true); }}
         onOpenMirror={path => { setShowEz(false); setMirrorReviewPath(path); setShowMirror(true); }}/>
+    </Modal>}
+    {showFinalCheck && <Modal title="Final check" onClose={() => setShowFinalCheck(false)}>
+      <FinalCheck disabled={readOnly} control={finalCheckControl} onOpenExport={() => {
+        setShowFinalCheck(false);
+        requestAnimationFrame(() => window.document.querySelector<HTMLButtonElement>('.journal-export-button')?.focus());
+      }} onReviewPath={async path => {
+        const roots = boot.volumes.filter(volume => volume.available).map(volume => volume.root);
+        if (!isPersistablePath(path)) throw new Error('This name cannot be opened safely here. Review it outside the app.');
+        let candidate: string;
+        try { candidate = normalizeReviewPath(path, roots); }
+        catch { throw new Error('The source drive is unavailable. Reconnect the original drive before reviewing this path.'); }
+        const original = candidate;
+        let found: Entry | null = null;
+        while (candidate) {
+          try { found = parseEntry(await invoke('get_review_entry', { path: candidate })); break; }
+          catch {
+            const parent = parentPath(candidate);
+            if (!parent || !roots.some(root => reviewPathKey(parent) === reviewPathKey(root) || reviewPathKey(parent).startsWith(reviewPathKey(root).replace(/\\+$/, '') + '\\'))) break;
+            candidate = parent;
+          }
+        }
+        if (!found) throw new Error('This path and its source folder are unavailable. Reconnect the original drive and try again.');
+        const exact = reviewPathKey(candidate) === reviewPathKey(original);
+        const folder = found.kind === 'folder' ? candidate : parentPath(candidate);
+        if (!folder) throw new Error('The parent folder is unavailable. Reconnect the source and try again.');
+        const selected = found.kind === 'folder' ? null : candidate;
+        setShowFinalCheck(false);
+        requestAnimationFrame(() => {
+          if (!navigate(folder, selected)) return;
+          if (selected) { updateView({ revealPath: selected }, true); setRevealVersion(value => value + 1); }
+          keyboard.requestFocus({ depth: 0, folder, target: selected ? 'row' : 'heading', ...(selected ? { path: selected } : {}) });
+          if (!exact) setMessage('The reported path is unavailable. Opened its nearest available parent; locate it or review the original backup.', 'notice');
+        });
+      }} beforeStart={async () => {
+        flushBuffers();
+        if (!queue.current) throw new Error('The journal is not ready. Try again after it loads.');
+        await queue.current.flush();
+      }}/>
     </Modal>}
     {showMirror && <Modal title="Manual mirror comparison" onClose={() => { setShowMirror(false); setMirrorReviewPath(null); }}>
       <MirrorReview currentPath={mirrorReviewPath ?? view.path} instanceId={gateway.instanceId} enabled={!readOnly}

@@ -39,6 +39,10 @@ const CHANNEL_CAPACITY: usize = 256;
 const MAX_PENDING_PATHS: usize = 1024;
 const DEBOUNCE: Duration = Duration::from_secs(1);
 
+// Stream-specific filters from the Windows file-system notification protocol.
+// Directory last-write notifications alone do not reliably identify stream changes.
+const FILE_NOTIFY_CHANGE_STREAMS: u32 = 0x0200 | 0x0400 | 0x0800;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
     Created,
@@ -267,6 +271,17 @@ pub fn start_batched(
     excluded_paths: Vec<String>,
     callback: Arc<dyn Fn(Vec<WatchEvent>) + Send + Sync>,
 ) -> Result<WatchHandle, String> {
+    start_filtered(roots, excluded_paths, callback, None)
+}
+
+pub(crate) type PathFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+pub(crate) fn start_filtered(
+    roots: Vec<String>,
+    excluded_paths: Vec<String>,
+    callback: Arc<dyn Fn(Vec<WatchEvent>) + Send + Sync>,
+    relevant: Option<PathFilter>,
+) -> Result<WatchHandle, String> {
     if roots.is_empty() || roots.len() > 32 {
         return Err("Configure between 1 and 32 watcher roots".into());
     }
@@ -366,6 +381,7 @@ pub fn start_batched(
         let worker_stopped = stopped.clone();
         let worker_signals = signals.clone();
         let worker_exclusions = exclusions.clone();
+        let worker_filter = relevant.clone();
         let worker_sender = sender.clone();
         let worker = thread::Builder::new()
             .name(format!("migration-watch-{index}"))
@@ -380,6 +396,7 @@ pub fn start_batched(
                     worker_sender,
                     worker_signals,
                     worker_exclusions,
+                    worker_filter,
                     ready_sender,
                 );
             })
@@ -444,6 +461,7 @@ fn watch_directory(
     sender: SyncSender<Message>,
     signals: Arc<Vec<RootSignals>>,
     exclusions: Arc<Vec<Exclusion>>,
+    relevant: Option<PathFilter>,
     ready: SyncSender<()>,
 ) {
     // u32 allocation ensures the DWORD alignment required by ReadDirectoryChangesW.
@@ -467,7 +485,8 @@ fn watch_directory(
                     | FILE_NOTIFY_CHANGE_SIZE
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
                     | FILE_NOTIFY_CHANGE_CREATION
-                    | FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                    | FILE_NOTIFY_CHANGE_STREAMS,
                 std::ptr::null_mut(),
                 &mut operation,
                 None,
@@ -571,7 +590,7 @@ fn watch_directory(
                             continue;
                         }
                     };
-                    if excluded(&path, &exclusions) {
+                    if excluded(&path, &exclusions) || relevant.as_ref().is_some_and(|keep| !keep(&path)) {
                         continue;
                     }
                     match ancestors_safe(&path, &root) {
@@ -654,23 +673,33 @@ fn parse_notifications(bytes: &[u8]) -> Result<Vec<(String, ChangeKind)>, String
             .collect::<Vec<_>>();
         let name = String::from_utf16(&wide)
             .map_err(|_| "Unrepresentable Unicode notification; rescan required")?;
+        let (name, kind) = match action {
+            1 => (name.as_str(), ChangeKind::Created),
+            2 => (name.as_str(), ChangeKind::Removed),
+            3 => (name.as_str(), ChangeKind::Modified),
+            4 => (name.as_str(), ChangeKind::RenamedFrom),
+            5 => (name.as_str(), ChangeKind::RenamedTo),
+            // Stream notifications carry "owner:stream". Report the owning
+            // entry rather than an unsupported path containing a colon. Do not
+            // classify this as a directory's ordinary metadata-only write.
+            6..=8 => {
+                let (owner, _) = name.split_once(':')
+                    .filter(|(_, stream)| !stream.is_empty() && !stream.contains(['\\', '/', '\0']))
+                    .ok_or("Invalid named stream notification; rescan required")?;
+                (owner, ChangeKind::Multiple)
+            }
+            _ => return Err("Unknown directory notification action; rescan required".into()),
+        };
         if name.is_empty()
             || name.starts_with(['\\', '/'])
+            || name.contains([':', '\0'])
             || name
                 .split(['\\', '/'])
                 .any(|part| part == ".." || part == ".")
         {
             return Err("Invalid relative notification path; rescan required".into());
         }
-        let kind = match action {
-            1 => ChangeKind::Created,
-            2 => ChangeKind::Removed,
-            3 => ChangeKind::Modified,
-            4 => ChangeKind::RenamedFrom,
-            5 => ChangeKind::RenamedTo,
-            _ => return Err("Unknown directory notification action; rescan required".into()),
-        };
-        result.push((name, kind));
+        result.push((name.to_owned(), kind));
         if next == 0 {
             break;
         }
@@ -746,6 +775,37 @@ mod tests {
         drop(watcher);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
+    #[test]
+    fn native_named_stream_events_report_the_owning_directory_and_file() {
+        let root = fixture("named-streams");
+        let directory = root.join("Work");
+        let file = root.join("file.txt");
+        fs::create_dir(&directory).unwrap();
+        fs::write(&file, b"primary").unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = events.clone();
+        let watcher = start(
+            vec![root.to_string_lossy().into()], Vec::new(),
+            Arc::new(move |event| received.lock().unwrap().push(event)),
+        ).unwrap();
+        for path in [&directory, &file] {
+            fs::write(format!("{}:Notes", path.display()), b"named stream").unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        let both_seen = |events: &[WatchEvent]| [&directory, &file].iter().all(|owner| {
+            events.iter().any(|event| matches!(event,
+                WatchEvent::Changed { path, kind: ChangeKind::Multiple, .. }
+                    if path.eq_ignore_ascii_case(&owner.to_string_lossy())))
+        });
+        while Instant::now() < until && !both_seen(&events.lock().unwrap()) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let captured = events.lock().unwrap().clone();
+        assert!(both_seen(&captured), "{captured:?}");
+        assert!(!captured.iter().any(|event| matches!(event, WatchEvent::RescanRequired { .. })), "{captured:?}");
+        assert!(watcher.evidence_position(0).is_some_and(|position| position.continuous && position.sequence >= 2));
+    }
+
     #[test]
     fn parser_and_prefix_rules_reject_ambiguous_paths_and_signal_gaps() {
         let mut valid = Vec::new();

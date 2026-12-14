@@ -10,6 +10,8 @@ mod copy_control;
 mod copy_effect_ledger;
 mod copy_queue;
 mod filesystem;
+mod final_check;
+mod final_coverage;
 mod gateway;
 mod index;
 mod instance;
@@ -58,6 +60,7 @@ struct AppState {
     review: review::ReviewBridge,
     copy_queue: Arc<copy_queue::CopyQueue>,
     copy_control: Mutex<()>,
+    final_check: Arc<final_check::Runtime>,
     copy_inspection_only: bool,
     assistance: assistance::Cache,
     adaptive: adaptive_review::Runtime,
@@ -113,7 +116,9 @@ fn ensure_watcher(state: &AppState) {
     let index = state.index.clone();
     let fault = state.watcher_fault.clone();
     let monitoring = state.monitoring.clone();
+    let check = state.final_check.clone();
     let callback = Arc::new(move |events: Vec<watcher::WatchEvent>| {
+        check.observe(&events);
         let mut changes = Vec::new();
         let mut failures = Vec::new();
         for event in events {
@@ -1773,6 +1778,7 @@ fn main() {
         approvals: agent_approval::Approvals::default(),
         copy_queue,
         copy_control: Mutex::new(()),
+        final_check: Arc::default(),
         copy_inspection_only,
     });
     let _ = state.this.set(Arc::downgrade(&state));
@@ -1862,6 +1868,10 @@ fn main() {
             copy_queue_snapshot,
             control_copy_queue,
             journal_export::export_journal,
+            final_check::final_check_start,
+            final_check::final_check_status,
+            final_check::final_check_cancel,
+            final_check::final_check_issues,
             copy_control::preview_copy_conflict,
             copy_control::reconcile_copy_history,
             copy_control::read_copy_effect_history,
@@ -3284,6 +3294,7 @@ mod tests {
             approvals: agent_approval::Approvals::default(),
             copy_queue,
             copy_control: Mutex::new(()),
+            final_check: Arc::default(),
             copy_inspection_only: false,
         }
     }

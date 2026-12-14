@@ -170,6 +170,7 @@ fn validate_command_structure(command: &Value) -> Result<(), String> {
                 command["panel"].as_str(),
                 Some(
                     "assistance"
+                        | "finalCheck"
                         | "ez"
                         | "decision"
                         | "context"

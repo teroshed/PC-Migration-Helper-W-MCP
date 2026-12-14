@@ -1,0 +1,18 @@
+.final-check { display:grid; gap:14px; min-width:0; padding:16px; }
+.final-check p { line-height:1.4; overflow-wrap:anywhere; }
+.final-check h3 { margin:0 0 6px; font-size:15px; }
+.final-check-intro { color:#cedcf0; }
+.final-check-actions,.final-check-pages { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.final-check-actions { position:sticky; top:0; z-index:2; padding:6px; background:#0f1b2b; border-radius:6px; }
+.final-check-status,.final-check section,.final-check-facts { background:#18263a; border:1px solid #30435e; border-radius:8px; padding:12px; }
+.final-check-status progress { display:block; width:100%; margin:8px 0; }
+.final-check-problem { color:#ffd5cb; }
+.final-check-path { overflow-wrap:anywhere; word-break:break-word; }
+.final-check-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; margin:0; }
+.final-check-facts dt { color:#a9bfdb; font-size:12px; }
+.final-check-facts dd { margin:3px 0 0; }
+.final-check-issues { list-style:none; display:grid; gap:8px; margin:0 0 10px; padding:0; }
+.final-check-list-frame { position:relative; }
+.final-check-list { max-height:min(36vh, 320px); overflow:auto; scrollbar-gutter:stable; }
+.final-check-issues li { display:grid; gap:4px; padding:9px; border:1px solid #455a78; border-radius:6px; }
+.final-check-pages span { flex:1; text-align:center; }

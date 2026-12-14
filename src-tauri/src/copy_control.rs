@@ -333,6 +333,7 @@ fn control_inner(
         return Err("Alternate filename fields require a separate-file request.".into());
     }
     let _admission = if action == "pause" { s.background.edit_guard()? } else { s.background.start_guard()? };
+    if action != "pause" && s.final_check.active() { return Err("Final check is reading the source and backup. Wait for it to finish or cancel it before copying.".into()); }
     let operation_id = text(request, "operationId")?;
     if operation_id.len() > 200 {
         return Err("Invalid operation identifier".into());
