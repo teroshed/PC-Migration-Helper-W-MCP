@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -158,15 +158,42 @@ impl Index {
                 |r| r.get::<_, i64>(0)
             )
             .map_err(error)?);
+        v["skippedGenerated"] = json!(db.query_row(
+            "SELECT count(*) FROM queue WHERE state='skipped'",
+            [], |row| row.get::<_, i64>(0),
+        ).map_err(error)?);
         Ok(v)
     }
     pub fn gaps(&self) -> Result<Value, String> {
         let db = self.connect()?;
-        let mut q=db.prepare("SELECT path,problem,observed_at FROM directories WHERE problem IS NOT NULL ORDER BY observed_at DESC LIMIT 200").map_err(error)?;
+        let mut q = db.prepare(
+            "SELECT path,problem,observed_at FROM (
+                 SELECT path,problem,observed_at FROM directories WHERE problem IS NOT NULL
+                 ORDER BY observed_at DESC
+                 LIMIT 200-min(20,(SELECT count(*) FROM queue WHERE state='skipped'))
+             )
+             UNION ALL
+             SELECT path,problem,observed_at FROM (
+                 SELECT path,'Generated folder skipped by the metadata scan. Index it explicitly to include its contents.' AS problem,
+                        json_extract((SELECT value FROM meta WHERE key='scan'),'$.finishedAt') AS observed_at
+                 FROM queue WHERE state='skipped' ORDER BY path LIMIT 20
+             )",
+        ).map_err(error)?;
         let rows=q.query_map([],|r|Ok(json!({"path":r.get::<_,String>(0)?,"problem":r.get::<_,String>(1)?,"observedAt":r.get::<_,Option<String>>(2)?}))).map_err(error)?;
         Ok(Value::Array(
             rows.collect::<Result<Vec<_>, _>>().map_err(error)?,
         ))
+    }
+    pub(crate) fn skipped_ancestor(&self, path: &str) -> Result<bool, String> {
+        let db = self.connect()?;
+        let mut lookup = db.prepare("SELECT 1 FROM queue WHERE path=?1 AND state='skipped'")
+            .map_err(error)?;
+        for ancestor in Path::new(path).ancestors().filter_map(Path::to_str) {
+            if lookup.exists([ancestor]).map_err(error)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn directory_info(&self, path: &str) -> Result<Option<Value>, String> {
         self.connect()?.query_row("SELECT observed_at,files,folders,bytes,problem,signature,(SELECT observed_at FROM listing_heads WHERE parent=?1) FROM directories WHERE path=?1",[path],|r|Ok(json!({"observedAt":r.get::<_,Option<String>>(0)?,"files":optional_count(r,1)?,"folders":optional_count(r,2)?,"bytes":optional_count(r,3)?,"problem":r.get::<_,Option<String>>(4)?,"signature":r.get::<_,Option<String>>(5)?,"listingObservedAt":r.get::<_,Option<String>>(6)?}))).optional().map_err(error)
@@ -576,6 +603,7 @@ impl Index {
         roots: Vec<String>,
         volumes: Vec<Volume>,
         resume: bool,
+        include_generated: bool,
     ) -> Result<(), String> {
         let mut coordinator = self.worker_handle.lock().map_err(error)?;
         if self.running.load(Ordering::SeqCst) {
@@ -607,7 +635,7 @@ impl Index {
                     tx.execute("INSERT OR IGNORE INTO queue VALUES(?1,'pending')", [root])
                         .map_err(error)?;
                 }
-                tx.execute("UPDATE meta SET value=?1 WHERE key='scan'",[json!({"status":"running","startedAt":now(),"roots":roots,"processed":0,"files":0,"bytes":0,"currentFiles":0,"currentBytes":0}).to_string()]).map_err(error)?;
+                tx.execute("UPDATE meta SET value=?1 WHERE key='scan'",[json!({"status":"running","startedAt":now(),"roots":roots,"includeGenerated":include_generated,"processed":0,"files":0,"bytes":0,"currentFiles":0,"currentBytes":0}).to_string()]).map_err(error)?;
             } else {
                 let pending: i64 = tx
                     .query_row(
@@ -675,13 +703,22 @@ impl Index {
             [workers as i64],
         )
         .map_err(error)?;
+        let raw: String = db.query_row("SELECT value FROM meta WHERE key='scan'", [],
+            |row| row.get(0)).map_err(error)?;
+        let scan: Value = serde_json::from_str(&raw).map_err(error)?;
+        let filtered_roots: Vec<&str> = if scan["includeGenerated"] == true {
+            Vec::new()
+        } else {
+            scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+        };
+        let filtered_roots = filtered_roots.as_slice();
         // Like the audit pool, bound work and retain the durable queue. Workers claim one
         // directory at a time; no growing in-memory list or unbounded thread creation.
         let result = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for n in 0..workers {
                 let handle = std::thread::Builder::new().name(format!("migration-inventory-{n}")).spawn_scoped(scope, || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_worker(volumes)))
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_worker(volumes, filtered_roots)))
                         .unwrap_or_else(|_| Err("Inventory worker stopped unexpectedly; the durable queue can be resumed".into()));
                     if result.is_err() { self.cancel.store(true, Ordering::SeqCst); }
                     result
@@ -723,7 +760,7 @@ impl Index {
         tx.commit().map_err(error)?;
         result
     }
-    fn run_worker(&self, volumes: &[Volume]) -> Result<(), String> {
+    fn run_worker(&self, volumes: &[Volume], filtered_roots: &[&str]) -> Result<(), String> {
         let mut db = self.connect()?;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -757,6 +794,20 @@ impl Index {
             )
             .map_err(error)?;
             tx.commit().map_err(error)?;
+            if let Some(root) = generated_ancestor(&path, filtered_roots, volumes) {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+                let descendant_start = format!("{root}\\");
+                let descendant_end = format!("{root}]");
+                tx.execute("UPDATE queue SET state='skipped-child'
+                    WHERE path>=?1 AND path<?2 AND state IN ('pending','working')",
+                    params![descendant_start, descendant_end]).map_err(error)?;
+                tx.execute("UPDATE queue SET state='skipped' WHERE path=?1", [root])
+                    .map_err(error)?;
+                tx.execute("DELETE FROM scan_progress WHERE path=?1 OR (path>=?2 AND path<?3)",
+                    params![root, descendant_start, descendant_end]).map_err(error)?;
+                tx.commit().map_err(error)?;
+                continue;
+            }
             let result = self.refresh(&path, volumes, Some(&self.cancel), false);
             if result.as_ref().is_err_and(|e| e == "Paused") {
                 return Ok(());
@@ -764,17 +815,57 @@ impl Index {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(error)?;
-            tx.execute(
-                "UPDATE queue SET state=?2 WHERE path=?1",
+            let finished = tx.execute(
+                "UPDATE queue SET state=?2 WHERE path=?1 AND state='working'",
                 params![path, if result.is_ok() { "done" } else { "gap" }],
             )
             .map_err(error)?;
             tx.execute("DELETE FROM scan_progress WHERE path=?1", [&path])
                 .map_err(error)?;
-            tx.execute("UPDATE meta SET value=json_set(value,'$.processed',coalesce(json_extract(value,'$.processed'),0)+1,'$.files',coalesce(json_extract(value,'$.files'),0)+CASE WHEN ?2 THEN coalesce((SELECT files FROM directories WHERE path=?1),0) ELSE 0 END,'$.bytes',coalesce(json_extract(value,'$.bytes'),0)+CASE WHEN ?2 THEN coalesce((SELECT bytes FROM directories WHERE path=?1),0) ELSE 0 END) WHERE key='scan'",params![path,result.is_ok()]).map_err(error)?;
+            if finished != 0 {
+                tx.execute("UPDATE meta SET value=json_set(value,'$.processed',coalesce(json_extract(value,'$.processed'),0)+1,'$.files',coalesce(json_extract(value,'$.files'),0)+CASE WHEN ?2 THEN coalesce((SELECT files FROM directories WHERE path=?1),0) ELSE 0 END,'$.bytes',coalesce(json_extract(value,'$.bytes'),0)+CASE WHEN ?2 THEN coalesce((SELECT bytes FROM directories WHERE path=?1),0) ELSE 0 END) WHERE key='scan'",params![path,result.is_ok()]).map_err(error)?;
+            }
             tx.commit().map_err(error)?;
         }
     }
+}
+
+fn generated_ancestor<'a>(path: &'a str, roots: &[&str], volumes: &[Volume]) -> Option<&'a str> {
+    const GENERATED_NAMES: &[&str] = &[
+        "node_modules", ".npm-cache", ".pnpm-store", "__pycache__", ".pytest_cache",
+        ".ruff_cache", ".next", ".nuxt", ".svelte-kit",
+    ];
+    let scope = roots.iter().find(|scope| filesystem::under(path, scope))?;
+    let mut generated = None;
+    for ancestor in Path::new(path).ancestors() {
+        let Some(raw) = ancestor.to_str() else { break };
+        if !filesystem::under(raw, scope) {
+            break;
+        }
+        let name = ancestor.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let named = GENERATED_NAMES.iter().any(|generated| name.eq_ignore_ascii_case(generated));
+        let cmake = name.eq_ignore_ascii_case("build");
+        let cargo = name.eq_ignore_ascii_case("target");
+        let npm_cache = name.eq_ignore_ascii_case("_cacache");
+        if !(named || cmake || cargo || npm_cache) {
+            continue;
+        }
+        let Ok((directory, _guards)) = filesystem::guard_path(raw, volumes, false) else {
+            continue;
+        };
+        let file = |name: &str| fs::symlink_metadata(directory.join(name))
+            .is_ok_and(|meta| meta.is_file() && !filesystem::reparse(&meta));
+        let dir = |name: &str| fs::symlink_metadata(directory.join(name))
+            .is_ok_and(|meta| meta.is_dir() && !filesystem::reparse(&meta));
+        if (named && directory.is_dir())
+            || (cmake && file("CMakeCache.txt") && dir("CMakeFiles"))
+            || (cargo && file("CACHEDIR.TAG") && file(".rustc_info.json"))
+            || (npm_cache && dir("content-v2") && dir("index-v5"))
+        {
+            generated = Some(raw);
+        }
+    }
+    generated
 }
 fn touch_observations(db: &Connection, path: &str) -> Result<(), String> {
     db.execute(
@@ -938,7 +1029,6 @@ fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     fn fixture(label: &str) -> (Index, Vec<Volume>, PathBuf) {
         let base = std::env::temp_dir().join(format!(
             "migration-index-{label}-{}-{}",
@@ -1052,7 +1142,7 @@ mod tests {
         db.execute("INSERT INTO queue VALUES(?1,'pending')", [path(&p)])
             .unwrap();
         assert!(i
-            .start(vec![r"Z:\outside-review-root".into()], v, false)
+            .start(vec![r"Z:\outside-review-root".into()], v, false, false)
             .is_err());
         assert_eq!(
             db.query_row(
@@ -1064,6 +1154,77 @@ mod tests {
             1
         );
         assert!(!i.running.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn npm_cache_requires_its_layout_and_can_be_included_explicitly() {
+        let (index, volumes, source) = fixture("npm-cache-policy");
+        let npm = source.join(".caches").join("npm");
+        let real_cache = npm.join("_cacache");
+        let lookalike = source.join("ordinary").join("_cacache");
+        for directory in [real_cache.join("content-v2").join("sha512"), real_cache.join("index-v5"),
+            lookalike.join("content-v2")] {
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("example"), b"fixture").unwrap();
+        }
+        fs::write(npm.join("notes.txt"), b"user fixture").unwrap();
+        for (include_generated, files, skipped) in [(false, 2, 1), (true, 4, 0)] {
+            index.start(vec![path(&source)], volumes.clone(), false, include_generated).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while index.running.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let status = index.scan_status().unwrap();
+            assert_eq!(status["status"], "complete");
+            assert_eq!(status["files"], files);
+            assert_eq!(status["skippedGenerated"], skipped);
+            assert!(!index.skipped_ancestor(&path(&npm)).unwrap());
+            assert!(!index.skipped_ancestor(&path(&lookalike)).unwrap());
+            assert_eq!(index.skipped_ancestor(&path(&real_cache)).unwrap(), !include_generated);
+        }
+    }
+
+    #[test]
+    fn legacy_inventory_resume_skips_queued_generated_descendants_and_keeps_other_work() {
+        let (index, volumes, source) = fixture("generated-resume");
+        let generated = source.join("NODE_MODULES");
+        let retained = generated.join("already-done");
+        let queued = generated.join("queued");
+        let ordinary = source.join("node_modules-backup");
+        for folder in [&retained, &queued, &ordinary] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("file"), b"fixture").unwrap();
+        }
+        let db = index.connect().unwrap();
+        db.execute("UPDATE meta SET value=?1 WHERE key='scan'", [json!({
+            "status":"paused","roots":[path(&source)],"startedAt":now(),"processed":3,"files":1
+        }).to_string()]).unwrap();
+        for (folder, state) in [(&source, "done"), (&generated, "done"), (&retained, "done"),
+            (&queued, "pending"), (&ordinary, "pending")] {
+            db.execute("INSERT INTO queue VALUES(?1,?2)", params![path(folder),state]).unwrap();
+        }
+        index.start(Vec::new(), volumes, true, false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while index.running.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let state = |folder: &Path| db.query_row("SELECT state FROM queue WHERE path=?1",
+            [path(folder)], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(state(&generated), "skipped");
+        assert_eq!(state(&retained), "done");
+        assert_eq!(state(&queued), "skipped-child");
+        assert_eq!(state(&ordinary), "done");
+        assert!(index.skipped_ancestor(&path(&retained)).unwrap());
+        assert!(!index.skipped_ancestor(&path(&ordinary)).unwrap());
+        let status = index.scan_status().unwrap();
+        assert_eq!(status["status"], "complete");
+        assert_eq!(status["processed"], 4);
+        assert_eq!(status["files"], 2);
+        assert_eq!(status["pending"], 0);
+        assert_eq!(status["skippedGenerated"], 1);
+        assert!(index.gaps().unwrap().as_array().unwrap().iter().any(|gap|
+            gap["path"] == path(&generated) && gap["problem"].as_str().unwrap().contains("Generated folder skipped")));
     }
     #[cfg(windows)]
     #[test]

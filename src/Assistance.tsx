@@ -45,6 +45,7 @@ const LOCAL_MODE: AdaptiveInterview = { mode: 'local', phase: 'local', remaining
 const MAX_EXTERNAL_QUESTIONS = 128;
 
 interface Interview {
+  skippedGenerated: number;
   phase: typeof PHASES[number];
   scope: string | null;
   revision: number;
@@ -108,6 +109,7 @@ function parseInterview(input: unknown): Interview {
   return {
     phase, question, revision: data.revision, scope: typeof data.scope === 'string' ? data.scope : null,
     files: count(data.files), gaps: count(data.gaps), deferred: count(data.deferred), manualPending: count(data.manualPending),
+    skippedGenerated: count(data.skippedGenerated ?? scan.skippedGenerated),
     progress: parseInventoryProgress(scan), scanProblem: typeof scan.error === 'string' ? scan.error : null, adaptive,
   };
 }
@@ -229,10 +231,10 @@ export function AssistanceInterview({ currentPath, revision, readOnly, onEdit, c
       ...(changedExternal ? { overrideConfirmed: true } : {}) });
   }
 
-  function scan(mode: 'current' | 'pause' | 'resume'): void {
+  function scan(mode: 'current' | 'pause' | 'resume', includeGenerated = false): void {
     if (!interview?.scope) return;
     const path = interview.scope;
-    void perform(() => invoke('scan', { mode, path }));
+    void perform(() => invoke('scan', { mode, path, includeGenerated }));
   }
 
   const locked = readOnly || reading || working;
@@ -291,7 +293,7 @@ export function AssistanceInterview({ currentPath, revision, readOnly, onEdit, c
       <progress className="assistance-progress-bar" aria-label="Preparing interview" />
     </div>}
     {(phase === 'idle' || problem) && <p>Choose a folder to review. The interview uses inventoried metadata to ask one question at a time.</p>}
-    {phase === 'needs-scan' && <p>Run the metadata inventory for this folder first. The interview starts when it finishes.</p>}
+    {phase === 'needs-scan' && <p>The interview starts after the folder inventory finishes. The standard scan skips known generated folders.</p>}
     {phase === 'needs-scan' && interview?.scanProblem && <p role="alert" className="assistance-error">{interview.scanProblem}</p>}
     {(phase === 'scanning' || phase === 'paused') && interview && <section className="assistance-progress-panel" aria-label="Inventory progress">
       <div className="assistance-progress-heading"><strong>{phase === 'paused' ? 'Inventory paused' : 'Discovering folders'}</strong>
@@ -300,6 +302,7 @@ export function AssistanceInterview({ currentPath, revision, readOnly, onEdit, c
         aria-valuetext={inventoryProgressLabel(interview.progress)} />}
       <p role="status">{inventoryProgressLabel(interview.progress)}</p>
       <p>{interview.progress.files.toLocaleString()} files found · {readableBytes(interview.progress.bytes)} logical size</p>
+      {interview.skippedGenerated > 0 && <p>{interview.skippedGenerated.toLocaleString()} generated folders skipped</p>}
       {interview.progress.currentPath && <p className="assistance-progress-path" title={interview.progress.currentPath}>
         {interview.progress.currentPath}</p>}
       <small>{elapsed && <>{elapsed} since scan started · </>}
@@ -367,9 +370,12 @@ export function AssistanceInterview({ currentPath, revision, readOnly, onEdit, c
     {interview && (phase === 'question' || phase === 'complete' || external) && <p className="assistance-coverage">
       {interview.files.toLocaleString()} files inventoried across this scope
       {interview.gaps > 0 && <> · {interview.gaps.toLocaleString()} coverage gaps</>}
+      {interview.skippedGenerated > 0 && <> · {interview.skippedGenerated.toLocaleString()} generated folders skipped</>}
       {interview.deferred > 0 && <> · {interview.deferred.toLocaleString()} deferred</>}
       {interview.manualPending > 0 && <> · {interview.manualPending.toLocaleString()} manual backups pending</>}
     </p>}
+    {external && adaptive?.phase === 'unavailable' && Boolean(interview?.skippedGenerated) &&
+      <p>External questions require an inventory that includes generated folders in this scope. Use local questions or choose a smaller folder.</p>}
     <div className="assistance-actions assistance-scope-actions">
       {(phase === 'idle' || problem || canChangeScope) && <button disabled={locked} onClick={() => edit({ type: 'assist', action: 'scope', path: currentPath })}>
         {scope ? 'Use current folder' : 'Review this folder'}
@@ -377,6 +383,8 @@ export function AssistanceInterview({ currentPath, revision, readOnly, onEdit, c
       {scope && (phase === 'needs-scan' || phase === 'complete' || problem) && <button disabled={locked} onClick={() => scan('current')}>
         <ScanSearch size={16} aria-hidden="true"/>{phase === 'needs-scan' ? 'Scan this folder' : 'Scan again'}
       </button>}
+      {scope && (phase === 'needs-scan' || phase === 'complete' || (phase === 'question' && Boolean(interview?.skippedGenerated))) &&
+        <button disabled={locked} onClick={() => scan('current', true)}>Scan including generated folders</button>}
       {phase === 'scanning' && <button disabled={locked} onClick={() => scan('pause')}>Pause scan</button>}
       {phase === 'paused' && <button disabled={locked} onClick={() => scan('resume')}>Resume scan</button>}
       {Boolean(interview?.deferred) && <button disabled={locked} onClick={() => edit({ type: 'assist', action: 'restore' })}>Review deferred items</button>}
