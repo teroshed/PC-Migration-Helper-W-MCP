@@ -668,7 +668,7 @@ impl Index {
         self.run_with_workers(volumes, workers)
     }
     fn run_with_workers(&self, volumes: &[Volume], workers: usize) -> Result<(), String> {
-        let workers = workers.clamp(1, 8);
+        let workers = workers.clamp(1, if cfg!(test) { 24 } else { 8 });
         let db = self.connect()?;
         db.execute(
             "UPDATE meta SET value=json_set(value,'$.workers',?1) WHERE key='scan'",
@@ -1143,6 +1143,65 @@ mod tests {
                 );
                 assert_eq!(i.scan_status().unwrap()["processed"], 161);
                 assert_eq!(i.scan_status().unwrap()["files"], 6400);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "Local worker scaling measurement"]
+    fn inventory_worker_scaling() {
+        let schedule = [
+            [4, 8, 24, 12],
+            [8, 12, 4, 24],
+            [12, 24, 8, 4],
+            [24, 4, 12, 8],
+        ];
+        for (shape, directories, files_per_directory) in [
+            ("file-heavy", 160, 40),
+            ("directory-heavy", 800, 8),
+        ] {
+            let (fixture_index, volumes, source) = fixture(shape);
+            for d in 0..directories {
+                let child = source.join(format!("dir-{d:04}"));
+                fs::create_dir(&child).unwrap();
+                for f in 0..files_per_directory {
+                    fs::write(child.join(format!("file-{f:04}")), b"synthetic").unwrap();
+                }
+            }
+            let expected_files = directories * files_per_directory;
+            for (round, counts) in schedule.iter().enumerate() {
+                for (position, &workers) in counts.iter().enumerate() {
+                    let index = Index::open(fixture_index.path.with_file_name(
+                        format!("worker-study-{round}-{workers}.sqlite"),
+                    )).unwrap();
+                    let db = index.connect().unwrap();
+                    db.execute("INSERT INTO queue VALUES(?1,'pending')", [path(&source)]).unwrap();
+                    db.execute("UPDATE meta SET value=?1 WHERE key='scan'",
+                        [json!({"status":"running","processed":0,"files":0,"bytes":0}).to_string()]).unwrap();
+                    index.running.store(true, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    index.run_with_workers(&volumes, workers).unwrap();
+                    let elapsed_us = started.elapsed().as_micros();
+                    index.running.store(false, Ordering::Relaxed);
+                    let status = index.scan_status().unwrap();
+                    assert_eq!(status["status"], "complete");
+                    assert_eq!(status["workers"], workers);
+                    assert_eq!(status["processed"], directories + 1);
+                    assert_eq!(status["files"], expected_files);
+                    assert_eq!(status["bytes"], expected_files * 9);
+                    for key in ["pending", "active", "gaps"] {
+                        assert_eq!(status[key], 0);
+                    }
+                    let members: i64 = db.query_row("SELECT count(*) FROM observation_members", [],
+                        |row| row.get(0)).unwrap();
+                    assert_eq!(members, (expected_files + directories) as i64);
+                    index.checkpoint().unwrap();
+                    eprintln!("WORKER_STUDY {}", json!({
+                        "shape": shape, "round": round + 1, "position": position + 1,
+                        "workers": workers, "elapsedUs": elapsed_us as u64,
+                        "directories": directories + 1, "files": expected_files,
+                        "coverageGaps": 0, "at": now()
+                    }));
+                }
             }
         }
     }
