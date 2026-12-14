@@ -79,6 +79,11 @@ const uiCommand = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('setSavedRecords'), search: z.string().max(4000).optional(), filter: z.union([status, z.literal('all')]).optional(), page: page.optional() }),
   z.strictObject({ action: z.literal('setNotifications'), mode: z.enum(['closed', 'preview', 'full']), offset: z.number().int().min(0).max(10_000).multipleOf(50).optional() }),
   z.strictObject({ action: z.literal('setAssistanceOverride'), open: z.boolean(), questionId: sha256 }),
+  z.strictObject({ action: z.literal('setAssistanceScanDetails'), open: z.boolean() }),
+  z.strictObject({ action: z.literal('navigateAssistance'),
+    mode: z.enum(['center', 'preview', 'menu', 'return', 'compare', 'close', 'refresh', 'page', 'resize']),
+    path: path.nullable().optional(), depth: z.number().int().min(0).max(47).optional(),
+    value: z.number().int().min(0).max(1_000_000).optional() }),
   z.strictObject({ action: z.literal('setCopyDetails'), open: z.boolean() }),
   z.strictObject({ action: z.literal('setGatewayDetails'), open: z.boolean() }),
   z.strictObject({ action: z.literal('setRowMenu'), path: path.nullable() }),
@@ -263,8 +268,9 @@ register('control_review_view', 'Control the native review window', 'Commit a re
 register('navigate_review', 'Open a folder in the review UI', 'Open a main folder and optionally select a child while retaining the active filter. Reopening the same location retains its previews; changing location closes the incompatible preview branch. Read get_review_view to observe the rendered result.', {
   ...write, path, selectedPath: path.nullable().default(null),
 }, 'mutate', input => reviewMutation(input, { action: 'openMain', path: input.path, selectedPath: input.selectedPath }), false);
-register('inventory_control', 'Control metadata inventory', 'Start a subtree/all-root metadata inventory only when requested; it can take substantial time. Pause/resume the durable queue. Never reads file bodies or changes source permissions.', {
+register('inventory_control', 'Control metadata inventory', 'Start a subtree or all-root inventory when requested. Known generated folders are skipped by default. Set includeGenerated to true only when explicitly requested for a new current or all scan. Pause/resume retains the durable queue and its scan policy.', {
   mode: z.enum(['current', 'all', 'pause', 'resume']), path, expectedInstanceId: write.expectedInstanceId,
+  includeGenerated: z.boolean().optional(),
 }, 'scan', input => input, false);
 
 register('checksum_status', 'Source sizes and checksum progress', 'Read allocated and logical sizes, discovered/counted/hashed file leaves, scan phase and coverage gaps. Discovery has no fixed percentage until enumeration finishes. Source SHA-256 hashes compare against an earlier source baseline; they do not verify F: or a backup.', {}, 'audit_status', () => ({}));

@@ -308,6 +308,9 @@ pub(crate) fn context(s: &AppState) -> Result<Value, String> {
     if proposal(&doc).is_some() { return Err("The current question is waiting for the user's answer.".into()); }
     let (view, mut slate) = assistance::local_slate(s, &doc, SLATE_LIMIT)?;
     let scan_stamp = ready_scan(&view).ok_or("Wait for the selected folder inventory to finish.")?;
+    if view["skippedGenerated"].as_u64().unwrap_or(0) != 0 {
+        return Err("This scope has skipped generated folders. Use local questions, choose a narrower scope, or explicitly include generated folders.".into());
+    }
     let scope = view["scope"].as_str().ok_or("No interview scope is ready")?;
     scope_check(s, scope, scan_stamp)?;
     if slate.is_empty() || slate[0]["manualConfirmation"] == true {
@@ -378,6 +381,7 @@ pub(crate) fn decorate(s: &AppState, doc: &Value, view: &mut Value) -> Result<()
     } else {
         adaptive["phase"] = json!(if remaining(doc)==0 { "limit" }
             else if ready_scan(view).is_none() { "waiting-inventory" }
+            else if view["skippedGenerated"].as_u64().unwrap_or(0) != 0 { "unavailable" }
             else if view["question"].is_null() || view["question"]["manualConfirmation"]==true { "unavailable" }
             else { "waiting-model" });
         view["question"] = Value::Null;
@@ -450,7 +454,7 @@ mod tests {
         crate::run_mutation(&s, revision(&s), "enable-model-fixture".into(),
             json!({"type":"adaptiveControl","action":"external","questionLimit":3})).unwrap();
         assert!(context(&s).unwrap_err().contains("inventory"));
-        crate::scan_service(&s, "current".into(), folder.to_string_lossy().into_owned()).unwrap();
+        crate::scan_service(&s, "current".into(), folder.to_string_lossy().into_owned(), false).unwrap();
         let deadline = Instant::now()+Duration::from_secs(8);
         while s.index.running.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(Instant::now()<deadline,"fixture inventory did not finish");

@@ -18,9 +18,9 @@ import type {
   AppStatus, Boot, Decision, Details, Document, Effective, Entry, Listing,
   GroupTarget, Operation, QueueState, ScanStatus, Status, ViewState, Volume, GatewayStatus, PreviewColumn, ReviewLayout,
 } from './model';
-import { DESCRIPTIONS, EMPTY_EFFECTIVE, ICONS, LABELS, reviewStatusLabel, RollupCoverageDetails, StatusBadge } from './classifications';
+import { DECISION_CHOICES, DESCRIPTIONS, EMPTY_EFFECTIVE, ICONS, LABELS, decisionChoiceLabel, isDecisionChoiceSelected, reviewStatusLabel, RollupCoverageDetails, StatusBadge } from './classifications';
 import { DirectoryColumn, PreviewFolderColumn, RowClassificationMenu } from './FolderColumns';
-import type { RowMenuTarget } from './FolderColumns';
+import type { RowMenuTarget, RowSuggestion } from './FolderColumns';
 import { OverflowIndicators } from './OverflowIndicators';
 import { AuditControls, AuditCoverageDetails, AuditDetails, useAuditStatus } from './Audit';
 import { NotificationBell } from './NotificationBell';
@@ -92,12 +92,13 @@ function parseAppStatus(value: unknown): AppStatus {
   const v = record(value);
   const s = record(v.scan);
   const number = (v: unknown): number => typeof v === 'number' ? v : 0;
-  const scan: ScanStatus = { status: typeof s.status === 'string' ? s.status : undefined, pending: number(s.pending), processed: number(s.processed), files: number(s.files), bytes: number(s.bytes), currentPath: typeof s.currentPath === 'string' ? s.currentPath : undefined, error: typeof s.error === 'string' ? s.error : undefined };
+  const scan: ScanStatus = { status: typeof s.status === 'string' ? s.status : undefined, pending: number(s.pending), processed: number(s.processed), files: number(s.files), bytes: number(s.bytes), skippedGenerated: number(s.skippedGenerated), currentPath: typeof s.currentPath === 'string' ? s.currentPath : undefined, error: typeof s.error === 'string' ? s.error : undefined };
   const gaps = Array.isArray(v.gaps) ? v.gaps.map(value => {
     const g = record(value);
     return { path: String(g.path ?? ''), problem: String(g.problem ?? ''), observedAt: String(g.observedAt ?? '') };
   }) : [];
-  return { scan, gaps, decisionCount: number(v.decisionCount) };
+  return { scan, gaps, decisionCount: number(v.decisionCount),
+    mirrorEvidenceStamp: typeof v.mirrorEvidenceStamp === 'string' ? v.mirrorEvidenceStamp : undefined };
 }
 export default function App() {
   const [boot, setBoot] = useState<Boot | null>(null);
@@ -118,6 +119,7 @@ export default function App() {
   const [pathDraft, setPathDraft] = useState('');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [showGaps, setShowGaps] = useState(false);
+  const [includeGeneratedForIndex, setIncludeGeneratedForIndex] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [showDecisionPicker, setShowDecisionPicker] = useState(false);
   const [showContext, setShowContext] = useState(false);
@@ -127,7 +129,9 @@ export default function App() {
   const [gatewayDetailsOpen, setGatewayDetailsOpen] = useState(false);
   const [showAssistance, setShowAssistance] = useState(false);
   const [showMirror, setShowMirror] = useState(false);
+  const [mirrorReviewPath, setMirrorReviewPath] = useState<string | null>(null);
   const [observedRevision, setObservedRevision] = useState(0);
+  const observedSuggestions = useRef<Pick<Document, 'revision' | 'suggestions'> | null>(null);
   const [showConflict, setShowConflict] = useState(false);
   const [conflictLoading, setConflictLoading] = useState(false);
   const [conflictProblem, setConflictProblem] = useState<string | null>(null);
@@ -235,7 +239,7 @@ export default function App() {
   // Observe watcher/audit changes even while visible-row refresh is deferred during
   // editing. A later navigation must never reuse the superseded snapshot.
   const folderReadScope = JSON.stringify([boot?.dataPath, boot?.volumes, reviewContent,
-    dataTick, auditDataTick, refreshTick, appStatus.scan.status, appStatus.scan.error, audit.problem]);
+    dataTick, auditDataTick, refreshTick, appStatus.scan.status, appStatus.scan.error, audit.problem, appStatus.mirrorEvidenceStamp]);
   // A source event or missed-watcher interval requires fresh immediate metadata,
   // while hashes and decision edits only need the derived listing recomputed.
   const folderSourceScope = JSON.stringify([boot?.dataPath, boot?.volumes,
@@ -246,7 +250,7 @@ export default function App() {
   const folderProgressScope = JSON.stringify([appStatus.scan.processed, appStatus.scan.files,
     appStatus.scan.bytes, appStatus.scan.pending, audit.status ? auditRefreshKey(audit.status) : null]);
   useLayoutEffect(() => { folderReads.expireValues(); }, [folderReads, folderProgressScope]);
-  const folderRefreshToken = JSON.stringify([reviewContent, dataTick, auditDataTick, refreshTick, appStatus.scan.status]);
+  const folderRefreshToken = JSON.stringify([reviewContent, dataTick, auditDataTick, refreshTick, appStatus.scan.status, appStatus.mirrorEvidenceStamp]);
   const reviewActivity = useReviewActivity(Boolean(boot), receiveReviewActivity);
   useReviewSurface(columnStripRef, view && document ? { view, appliedRevision: document.revision, followAi, following: localFollowView.current, knownSearch, loading } : null);
 
@@ -898,7 +902,10 @@ export default function App() {
         const result = parseBoot(await invoke<unknown>('get_boot'));
         if (!active) return;
         failedReads = 0;
-        if (!result.problem) setObservedRevision(result.document.revision);
+        if (!result.problem) {
+          observedSuggestions.current = { revision: result.document.revision, suggestions: result.document.suggestions };
+          setObservedRevision(result.document.revision);
+        }
         setGateway(previous => JSON.stringify(previous) === JSON.stringify(result.gateway) ? previous : result.gateway);
         const writer = queue.current;
         if (!writer || result.problem || result.document.revision <= writer.revision) return;
@@ -1013,7 +1020,7 @@ export default function App() {
       if (active) { loadedDetailsPath.current = selectedPath; setDetails(value); setDetailsLoading(false); }
     }).catch(cause => { if (active) { setDetails(null); setDetailsLoading(false); report(cause); } }).finally(() => { activeAuditReads.current = Math.max(0, activeAuditReads.current - 1); });
     return () => { active = false; };
-  }, [selectedPath, boot, dataTick, auditDataTick, refreshTick, appStatus.scan.status]);
+  }, [selectedPath, boot, dataTick, auditDataTick, refreshTick, appStatus.scan.status, appStatus.mirrorEvidenceStamp]);
 
   useEffect(() => {
     if (!boot) return;
@@ -1103,7 +1110,14 @@ export default function App() {
   }
   async function scan(mode: 'all' | 'current' | 'resume' | 'pause'): Promise<void> {
     if (!view) return;
-    try { await invoke('scan', { mode, path: view.path }); await refreshStatus(); } catch (cause) { report(cause); }
+    const freshScan = mode === 'all' || mode === 'current';
+    try {
+      await invoke('scan', { mode, path: view.path, includeGenerated: freshScan && includeGeneratedForIndex });
+      if (freshScan) setIncludeGeneratedForIndex(false);
+      await refreshStatus();
+    } catch (cause) {
+      report(cause);
+    }
   }
   async function searchKnown(throwFailure = false): Promise<void> {
     if (!view?.search.trim()) { const problem = 'Type a folder name in Search, then search known folders.'; setMessage(problem); if (throwFailure) throw new Error(problem); return; }
@@ -1132,7 +1146,7 @@ export default function App() {
     if (submittingGroup.current || attemptedGroup.current) throw new Error('Reconcile the submitted group before closing its review.');
     closeGroupReview();
     setShowGaps(false); setShowHistory(false); setShowDecisionPicker(false); setShowContext(false);
-    setShowMcp(false); setShowAssistance(false); setShowMirror(false); setShowSaved(false); closeConflictReview(); dismissRowMenu(true);
+    setShowMcp(false); setShowAssistance(false); setShowMirror(false); setMirrorReviewPath(null); setShowSaved(false); closeConflictReview(); dismissRowMenu(true);
     void notificationControl.current?.execute({ action: 'setNotifications', mode: 'closed' }, { command: { action: 'setNotifications' } });
     void copyControl.current?.execute({ action: 'setCopyDetails', open: false }, { command: { action: 'setCopyDetails' } });
   }
@@ -1259,8 +1273,8 @@ export default function App() {
       if (!notificationControl.current) throw new Error('Notifications are not available.');
       await notificationControl.current.execute(command, request); return;
     }
-    if (action === 'setAssistanceOverride') {
-      if (!showAssistance || !assistanceControl.current) throw new Error('Open AI Assistance and read its current question first.');
+    if (action === 'setAssistanceOverride' || action === 'setAssistanceScanDetails' || action === 'navigateAssistance') {
+      if (!showAssistance || !assistanceControl.current) throw new Error('Open AI Assistance first.');
       await assistanceControl.current.execute(command, request); return;
     }
     if (action === 'closePanels') { closePanels(); return; }
@@ -1358,15 +1372,23 @@ export default function App() {
       : effective.mixed > 0 ? `${effective.mixed} child exceptions · mixed decisions`
       : effective.status === 'on-external' ? 'Manual F: assertion · completeness unverified'
       : 'Decisions only · source files stay untouched');
-  const pathSuggestions = Array.isArray(document.suggestions) ? document.suggestions.flatMap(value => {
+  const observed = observedSuggestions.current;
+  const proposalSource = showAssistance && observed && observed.revision > document.revision ? observed : document;
+  const suggestions = Array.isArray(proposalSource.suggestions) ? proposalSource.suggestions.flatMap(value => {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return [];
     const suggestion = record(value);
     if (typeof suggestion.path !== 'string' || !isStatus(suggestion.status) || typeof suggestion.reason !== 'string') return [];
     const location = resolveDecisionPath({ ...suggestion, path: suggestion.path, status: suggestion.status }, boot.volumes);
-    if (!location.path || location.path.toLowerCase() !== selectedPath?.toLowerCase()) return [];
+    if (!location.path || (!showAssistance && location.path.toLowerCase() !== selectedPath?.toLowerCase())) return [];
     const provenance = typeof suggestion.provenance === 'object' && suggestion.provenance !== null && !Array.isArray(suggestion.provenance) ? record(suggestion.provenance) : null;
-    return [{ id: typeof suggestion.id === 'string' ? suggestion.id : suggestion.path, status: suggestion.status, reason: suggestion.reason, createdAt: typeof suggestion.createdAt === 'string' ? suggestion.createdAt : null, actor: typeof provenance?.actor === 'string' ? provenance.actor : 'Unspecified agent' }];
+    return [{ path: location.path, id: typeof suggestion.id === 'string' ? suggestion.id : suggestion.path, status: suggestion.status, reason: suggestion.reason, createdAt: typeof suggestion.createdAt === 'string' ? suggestion.createdAt : null, actor: typeof provenance?.actor === 'string' ? provenance.actor : 'Unspecified agent' }];
   }) : [];
+  const pathSuggestions = suggestions.filter(suggestion => reviewPathKey(suggestion.path) === reviewPathKey(selectedPath ?? ''));
+  const assistanceSuggestions = new Map<string, RowSuggestion>();
+  if (showAssistance) for (const suggestion of suggestions) {
+    assistanceSuggestions.set(reviewPathKey(suggestion.path),
+      { source: 'ai', label: decisionChoiceLabel(suggestion.status), reason: suggestion.reason });
+  }
   const savedDecisions = Object.values(document.decisions).filter(decision => (savedFilter === 'all' || decision.status === savedFilter) && `${decision.path}\n${decision.notes ?? ''}`.toLowerCase().includes(savedSearch.toLowerCase())).sort((a, b) => a.path.localeCompare(b.path));
   const columnActions = {
     selectedPath,
@@ -1528,7 +1550,7 @@ export default function App() {
       <div className="details-controls">
         <div className="selected-title"><div className="selected-icon">{selectedEntry?.kind === 'file' ? <File size={26}/> : selectedEntry?.kind === 'link' ? <Link2 size={26}/> : <Folder size={26}/>}</div><div><h2 title={selectedPath ?? ''}>{selectedPath ? baseName(selectedPath) : 'Select a folder'}</h2><p title={selectedPath ?? ''}>{selectedPath}</p></div></div>
         <div className="review-location-row">{selectedPath === view.path ? <span>Reviewing this folder itself</span> : <button className="text-button" onClick={() => updateView({ selectedPath: null }, true)}><ArrowLeft size={13}/>Review this folder instead</button>}{detailsLoading && <LoaderCircle size={13} className="spin" aria-label="Reading decision"/>}</div>
-        <button className={`decision-picker-trigger status-${effective.status}`} aria-haspopup="dialog" aria-expanded={showDecisionPicker} disabled={classificationUnavailable} onClick={() => setShowDecisionPicker(true)}><ActiveIcon size={20}/><span><strong>{LABELS[effective.status]}{effective.status === 'migrate-now' ? ' · pending' : ''}</strong><small>Change decision · eight color-coded options</small></span><ChevronRight size={17}/></button>
+        <button className={`decision-picker-trigger status-${effective.status}`} aria-haspopup="dialog" aria-expanded={showDecisionPicker} disabled={classificationUnavailable} onClick={() => setShowDecisionPicker(true)}><ActiveIcon size={20}/><span><strong>{effective.manualEvidence === 'mirror-verified' ? reviewStatusLabel(effective) : LABELS[effective.status]}{effective.status === 'migrate-now' ? ' · pending' : ''}</strong><small>Change decision</small></span><ChevronRight size={17}/></button>
         <button className={`context-summary ${details?.exists === false || effective.stale || incompleteRollup ? 'warning' : ''}`} onClick={() => setShowContext(true)} title={contextSummary}><Info size={14}/><span>{contextSummary}</span><ChevronRight size={13}/></button>
         <div className="notes-section"><label className="notes-label" htmlFor="decision-notes">Notes <span>autosaved</span></label><textarea id="decision-notes" disabled={readOnly || !selectedPath || detailsLoading} placeholder="Exclusions, destination, exports needed…" value={noteText} onChange={event => { if (!selectedPath) return; const text = event.target.value; setNotes(current => ({ ...current, [selectedPath]: text })); noteBuffer.current.set(selectedPath, text); scheduleFlush(); }} rows={2}/></div>
         <div className="detail-actions"><button onClick={() => setShowContext(true)} title={pathSuggestions.length ? `${pathSuggestions.length} assistant proposals; separate from your decisions` : 'Review context and child exceptions'}><ListFilter size={14}/><span>Context{effective.mixed ? ` · ${effective.mixed}` : pathSuggestions.length ? ` · ${pathSuggestions.length} proposals` : ''}</span></button><button onClick={() => setShowHistory(true)}><History size={14}/><span>History</span></button></div>
@@ -1542,20 +1564,29 @@ export default function App() {
     </aside>
     </ReviewSidebar>
     {showAssistance && <Modal title="AI Assistance" onClose={() => setShowAssistance(false)}>
-      <AssistanceInterview currentPath={view.path} revision={Math.max(document.revision, observedRevision)}
-        readOnly={Boolean(readOnly)} onEdit={editAssistance} controlRef={assistanceControl}/>
+      <AssistanceInterview currentPath={view.path} revision={Math.max(document.revision, observedRevision)} scanSignal={`${appStatus.scan.status}:${appStatus.mirrorEvidenceStamp}`}
+        readOnly={Boolean(readOnly)} onEdit={editAssistance} controlRef={assistanceControl}
+        folderReads={folderReads} folderRefreshToken={folderRefreshToken} rowSuggestions={assistanceSuggestions}
+        onOpenMirror={path => { setMirrorReviewPath(path); setShowAssistance(false); setShowMirror(true); }}/>
     </Modal>}
     {rowMenu && <RowClassificationMenu key={rowMenu.id} target={rowMenu} disabledReason={rowMenuDisabled} onDismiss={dismissRowMenu} onChoose={status => { const target = rowMenu; setSelectedEntryInfo(target.entry); dismissRowMenu(true); void classifyPath(target.entry.path, status).then(() => { if (target.invoker && !target.invoker.isConnected) window.document.querySelector<HTMLButtonElement>('.decision-picker-trigger')?.focus(); }); }}/ >}
     {message && <div className="toast" role="status"><CheckCircle2 size={16}/><span>{message}</span><button onClick={() => setMessage(null)} aria-label="Dismiss status"><X size={14}/></button></div>}
     {showMcp && <Modal title="Local MCP gateway" compact onClose={() => setShowMcp(false)}><div className={`mcp-state-line mcp-${gateway.state}`}><Link2 size={19}/><strong>{gateway.state === 'running' ? 'MCP ready' : gateway.state === 'error' ? 'Gateway needs attention' : 'Gateway unavailable'}</strong></div><p className="modal-intro">Keep the native app open while using an MCP client. This indicator shows the local gateway’s readiness.</p>{gateway.problem && <div className="context-box warning"><TriangleAlert size={16}/><p>{gateway.problem}</p></div>}{gateway.endpoint && <label className="gateway-endpoint">Local endpoint<input aria-label="Local MCP gateway endpoint" readOnly value={gateway.endpoint}/></label>}<p className="modal-intro gateway-instructions">Register the included local stdio server with your MCP client. The bridge shares the app’s saved decisions and revision checks. Agent proposals remain separate from decisions; accepted edits retain their provenance.</p><details className="gateway-diagnostics" open={gatewayDetailsOpen} onToggle={event => setGatewayDetailsOpen(event.currentTarget.open)}><summary>Session details</summary>{gateway.startedAt && <p>Gateway started: {new Date(gateway.startedAt).toLocaleString()}</p>}{gateway.instanceId && <p>Instance: {gateway.instanceId}</p>}<p>Authentication credentials are never displayed here.</p></details></Modal>}
     {showConflict && <Modal title="Saved-state conflict" onClose={closeConflictReview}><p className="modal-intro">Another reviewer saved a newer version while your edit was pending. The newer file was not overwritten. Your pending requests below remain in this window and will not be replayed automatically. Compare both versions, then explicitly choose whether to apply your pending edits to the displayed revision.</p><div className="context-box warning"><TriangleAlert size={17}/><p>Keep this window open while resolving the conflict. Pending edits are still held in memory. You can select and copy this text to preserve a separate record before any manual recovery.</p></div><p className="conflict-revisions">This window last acknowledged revision {queue.current?.revision ?? document.revision}.{externalDocument ? ` The newer saved version is revision ${externalDocument.revision}.` : ' The latest saved revision will be read on the next status check.'}</p><label className="conflict-draft-label">Retained pending requests<textarea aria-label="Retained pending requests" readOnly value={JSON.stringify(queue.current?.retainedOperations ?? [], null, 2)}/></label>{externalDocument && <div className="conflict-saved-summary"><h3>Newer saved decisions for pending paths</h3>{Array.from(new Set((queue.current?.retainedOperations ?? []).flatMap(operation => 'path' in operation ? [operation.path] : []))).map(path => { const decision = Object.values(externalDocument.decisions).find(decision => resolveDecisionPath(decision, boot.volumes).path?.toLowerCase() === path.toLowerCase()); return <article key={path}><strong>{path}</strong><p>{decision ? LABELS[decision.status] : 'No explicit saved decision'}</p>{decision?.notes && <p>{decision.notes}</p>}</article>; })}</div>}{externalDocument && (queue.current?.retainedOperations ?? []).some(operation => operation.type === 'view') && <div className="conflict-saved-summary"><h3>Saved review position in this revision</h3><p>{externalDocument.view.path}</p><p>Selection: {externalDocument.view.selectedPath ?? 'folder itself'} · filter: {externalDocument.view.filter} · search: {externalDocument.view.search || '(empty)'}</p></div>}{externalDocument && (queue.current?.retainedOperations ?? []).some(operation => operation.type === 'undo') && <ReviewedUndoTarget document={externalDocument}/>}<div className="conflict-recovery-actions"><button disabled={conflictLoading || !queue.current?.state.error} onClick={() => void loadConflictComparison()}><RefreshCw size={14}/>{conflictLoading ? 'Reading saved version…' : 'Refresh comparison'}</button><button className="primary" disabled={conflictLoading || !externalDocument || !queue.current?.state.error || (externalDocument?.revision ?? 0) < (queue.current?.revision ?? 0)} onClick={() => { void applyReviewedPending().catch(() => {}); }}>Apply my pending edits{(queue.current?.retainedOperations ?? []).some(operation => operation.type === 'undo') ? ' + reviewed Undo' : ''} to revision {externalDocument?.revision ?? '…'}</button></div>{conflictProblem && <div className="context-box warning" role="alert"><TriangleAlert size={17}/><p>{conflictProblem}</p></div>}<p className="modal-intro conflict-footnote">Applying uses the displayed revision and the original request identifiers. Unrelated saved fields stay intact. For fields changed in both versions, this action deliberately chooses your pending edit. If the saved file changes again, the revision check stops the edit for another review.</p><p className="modal-intro">No pending request is discarded and no revision fence is bypassed by closing this panel.</p></Modal>}
-    {showDecisionPicker && <Modal title="Choose a migration decision" compact onClose={() => setShowDecisionPicker(false)}><p className="picker-intro">Your choice is autosaved. It never copies or deletes source files.</p><div className="decision-choices" role="group" aria-label="Migration decision">{STATUSES.map(status => { const Icon = ICONS[status]; const isSelected = effective.own && effective.status === status; return <button key={status} className={`classification-button status-${status} ${isSelected ? 'selected' : ''}`} aria-pressed={isSelected} disabled={classificationUnavailable} onClick={() => { setShowDecisionPicker(false); void classify(status); }}><Icon size={18}/><span><strong>{LABELS[status]}</strong><small>{DESCRIPTIONS[status]}</small></span>{isSelected && <Check size={16}/>}</button>; })}</div></Modal>}
+    {showDecisionPicker && <Modal title="Choose a migration decision" compact onClose={() => setShowDecisionPicker(false)}><p className="picker-intro">Your choice is autosaved. It never copies or deletes source files.</p><div className="decision-choices" role="group" aria-label="Migration decision">{DECISION_CHOICES.map(status => { const Icon = ICONS[status]; const isSelected = isDecisionChoiceSelected(effective, status); return <button key={status} className={`classification-button status-${status} ${isSelected ? 'selected' : ''}`} aria-pressed={isSelected} disabled={classificationUnavailable} onClick={() => { setShowDecisionPicker(false); if (!isSelected) void classify(status); }}><Icon size={18}/><span><strong>{decisionChoiceLabel(status)}</strong><small>{DESCRIPTIONS[status]}</small></span>{isSelected && <Check size={16}/>}</button>; })}</div></Modal>}
     {showContext && <Modal title="Review context & exceptions" onClose={() => setShowContext(false)}><p className="context-path">{selectedPath}</p><StatusBadge effective={effective}/><RollupCoverageDetails effective={effective}/><AuditDetails stats={details?.audit ?? selectedEntry?.audit} logicalFallback={selectedEntry?.kind === 'file' ? selectedEntry.size : undefined}/>{agentDecision && <div className="context-box"><Link2 size={16}/><div><p>Saved through MCP by {typeof activeProvenance?.actor === 'string' ? activeProvenance.actor : 'an agent'}{typeof activeProvenance?.at === 'string' ? ` · ${new Date(activeProvenance.at).toLocaleString()}` : ''}.</p>{typeof activeProvenance?.reason === 'string' && <p>{activeProvenance.reason}</p>}</div></div>}{pathSuggestions.length > 0 && <section className="assistant-proposals"><h3>Assistant proposals · not applied</h3><p>Suggestions are separate from saved decisions. No proposal below changes a classification.</p>{pathSuggestions.map(suggestion => <article key={suggestion.id}><StatusBadge effective={{ ...EMPTY_EFFECTIVE, status: suggestion.status }}/><p>{suggestion.reason}</p><small>{suggestion.actor} · MCP suggestion{suggestion.createdAt ? ` · ${new Date(suggestion.createdAt).toLocaleString()}` : ''}</small></article>)}</section>}{effective.inheritedFrom && <div className="context-box"><Info size={16}/>{effective.originalStatus === 'on-external' ? <p>The parent <strong>{effective.inheritedFrom}</strong> has a manual F: assertion. This child needs its own review. Backup assertions are not inherited.</p> : effective.originalStatus === 'manual-confirmed' ? <p>The parent <strong>{effective.inheritedFrom}</strong> has your manual-backup confirmation for that path. Review this child separately.</p> : <p>Inherited from <strong>{effective.inheritedFrom}</strong>. Choosing a decision creates a specific child exception.</p>}</div>}{effective.stale && <div className="context-box warning"><TriangleAlert size={16}/><p>Source metadata changed or new content was discovered after the decision. Review it again. The earlier claim remains in history.</p></div>}{details && !details.exists && <div className="context-box warning"><TriangleAlert size={16}/><p>This path is missing or unavailable. Its saved decision is retained. You can edit notes; classification is unavailable until the path can be read again.</p></div>}{selectedPath !== view.path && !selectedEntry && !loading && <p className="modal-intro">The selected path is outside the current page or filter. Its decision remains open.</p>}{activeDecision?.decidedAt && <p className="decision-date">Decision recorded {new Date(activeDecision.decidedAt).toLocaleString()}</p>}<div className="evidence-note"><ShieldCheck size={18}/><p>Manual marks record your pending copy or your confirmation. Source checksums, destination-copy receipts and restore checks provide separate evidence. The green Already on F: mark retains your manual F: assertion.</p></div>{details && details.overrides.length > 0 ? <div className="overrides"><h3>Specific child decisions · {details.overrides.length} recorded</h3>{details.overrides.map((decision, index) => { const location = resolveDecisionPath(decision, boot.volumes); return <div key={`${decision.path}-${index}`}><button disabled={!location.path} title={decision.path} onClick={() => { if (!location.path) return; setShowContext(false); const parent = parentPath(location.path); navigate(parent ?? location.path, parent ? location.path : null); }}><span className={`decision-dot status-${decision.status}`}/><span>{decision.path}</span><ChevronRight size={13}/></button>{location.explanation && <p className="unavailable-record">{location.explanation}</p>}</div>; })}</div> : <p className="modal-intro context-empty">No specific child exceptions are recorded for this path.</p>}</Modal>}
-    {showGaps && <Modal title="Coverage gaps" onClose={() => setShowGaps(false)}><div className="audit-overview"><h3>Current or latest source audit</h3><p>Phase: {audit.status?.phase ?? 'unavailable'}{audit.status?.workers ? ` · ${audit.status.workers} workers` : ''}{audit.status?.coverageGaps ? ` · ${audit.status.coverageGaps.toLocaleString()} audit coverage gaps` : ''}</p>{audit.status?.currentPath && <p className="context-path">{audit.status.currentPath}</p>}{audit.problem && <p className="audit-detail-problem">{audit.problem}</p>}<AuditDetails stats={audit.status ?? undefined}/><AuditCoverageDetails status={audit.status}/></div><div className="legacy-index-tools"><h3>Directory index only</h3><p>This optional index discovers folder names for navigation. The Count & hash controls run the full allocation and source checksum audit.</p><div>{scanRunning ? <button onClick={() => void scan('pause')}><Pause size={13}/>Pause directory index</button> : appStatus.scan.pending > 0 ? <button onClick={() => void scan('resume')}><Play size={13}/>Resume directory index</button> : <button onClick={() => void scan('all')}><Play size={13}/>Index all roots</button>}{!scanRunning && <button onClick={() => void scan('current')}>Index this subtree</button>}</div></div><p className="inventory-detail-counts">Inventory: {(appStatus.scan.processed ?? 0).toLocaleString()} folders processed · {(appStatus.scan.files ?? 0).toLocaleString()} files · {readableBytes(appStatus.scan.bytes ?? 0)} counted · {appStatus.scan.pending.toLocaleString()} folders queued</p><p className="modal-intro">Protected paths, failed reads and links are recorded here. No ownership or permissions are changed. This shows the latest 200 gaps; the inventory may discover more.</p>{appStatus.scan.error && <div className="context-box warning"><TriangleAlert size={16}/><p>Inventory error: {appStatus.scan.error}</p></div>}{appStatus.scan.currentPath && <p className="context-path">Current or most recent inventory path: {appStatus.scan.currentPath}</p>}{appStatus.gaps.length ? appStatus.gaps.map((gap, index) => <article className="gap-row" key={`${gap.path}-${index}`}><TriangleAlert size={17}/><div><strong>{gap.path}</strong><p>{gap.problem}</p><small>{gap.observedAt ? new Date(gap.observedAt).toLocaleString() : 'Observation time unavailable'}</small></div><button onClick={() => { setShowGaps(false); const parent = parentPath(gap.path); navigate(parent ?? gap.path, parent ? gap.path : null); }}>Review</button></article>) : <div className="empty-state"><ShieldCheck size={28}/><h3>No gaps recorded yet</h3><p>This does not establish complete coverage. Inventory the drives to discover what can and cannot be read.</p></div>}</Modal>}
+    {showGaps && <Modal title="Coverage gaps" onClose={() => setShowGaps(false)}><div className="audit-overview"><h3>Current or latest source audit</h3><p>Phase: {audit.status?.phase ?? 'unavailable'}{audit.status?.workers ? ` · ${audit.status.workers} workers` : ''}{audit.status?.coverageGaps ? ` · ${audit.status.coverageGaps.toLocaleString()} audit coverage gaps` : ''}</p>{audit.status?.currentPath && <p className="context-path">{audit.status.currentPath}</p>}{audit.problem && <p className="audit-detail-problem">{audit.problem}</p>}<AuditDetails stats={audit.status ?? undefined}/><AuditCoverageDetails status={audit.status}/></div><div className="legacy-index-tools"><h3>Directory index only</h3><p>The directory index skips known generated folders by default. Count &amp; hash runs a separate source audit.</p>
+      {!scanRunning && <label className="follow-ai-control">
+        <input type="checkbox" checked={includeGeneratedForIndex} onChange={event => setIncludeGeneratedForIndex(event.target.checked)}/>
+        <span>Include generated folders in the next new index</span>
+      </label>}
+      <div>{scanRunning ? <button onClick={() => void scan('pause')}><Pause size={13}/>Pause directory index</button> : appStatus.scan.pending > 0 ? <button onClick={() => void scan('resume')}><Play size={13}/>Resume directory index</button> : <button onClick={() => void scan('all')}><Play size={13}/>Index all roots</button>}{!scanRunning && <button onClick={() => void scan('current')}>Index this subtree</button>}</div></div><p className="inventory-detail-counts">Inventory: {(appStatus.scan.processed ?? 0).toLocaleString()} folders processed · {(appStatus.scan.files ?? 0).toLocaleString()} files · {readableBytes(appStatus.scan.bytes ?? 0)} counted · {appStatus.scan.pending.toLocaleString()} folders queued
+      {Boolean(appStatus.scan.skippedGenerated) && <> · {appStatus.scan.skippedGenerated?.toLocaleString()} generated folders skipped</>}
+      </p><p className="modal-intro">This list shows up to 200 entries, including a sample of skipped generated folders and the latest filesystem gaps.</p>{appStatus.scan.error && <div className="context-box warning"><TriangleAlert size={16}/><p>Inventory error: {appStatus.scan.error}</p></div>}{appStatus.scan.currentPath && <p className="context-path">Current or most recent inventory path: {appStatus.scan.currentPath}</p>}{appStatus.gaps.length ? appStatus.gaps.map((gap, index) => <article className="gap-row" key={`${gap.path}-${index}`}><TriangleAlert size={17}/><div><strong>{gap.path}</strong><p>{gap.problem}</p><small>{gap.observedAt ? new Date(gap.observedAt).toLocaleString() : 'Observation time unavailable'}</small></div><button onClick={() => { setShowGaps(false); const parent = parentPath(gap.path); navigate(parent ?? gap.path, parent ? gap.path : null); }}>Review</button></article>) : <div className="empty-state"><ShieldCheck size={28}/><h3>No gaps recorded yet</h3><p>This does not establish complete coverage. Inventory the drives to discover what can and cannot be read.</p></div>}</Modal>}
     {showHistory && <Modal title="Decision history" onClose={() => setShowHistory(false)}><p className="modal-intro">Changes for {selectedPath}. Earlier decisions stay in the saved journal, including undo events.</p>{details?.history.length ? details.history.slice(0, 100).map((item, index) => <HistoryEntry key={index} value={item} onGroupUndo={readOnly ? undefined : groupId => { void prepareGroupUndo(groupId, true).catch(report); }}/>) : <div className="empty-state"><History size={28}/><h3>No changes recorded for this path</h3></div>}</Modal>}
     {showSaved && <Modal title="Saved decisions & notes" onClose={() => setShowSaved(false)}><p className="modal-intro">Every saved record remains here, including paths that were moved, removed or belong to a previous volume. Availability is checked when you open a path. A previous disk’s decision is never applied to a different disk using the same drive letter.</p><div className="saved-tools"><input aria-label="Search saved decisions and notes" placeholder="Search saved paths and notes…" value={savedSearch} onChange={event => { setSavedSearch(event.target.value); setSavedPage(0); }}/><select aria-label="Filter saved records" value={savedFilter} onChange={event => { setSavedFilter(event.target.value); setSavedPage(0); }}><option value="all">All saved records</option>{STATUSES.map(status => <option value={status} key={status}>{LABELS[status]}</option>)}</select></div><p className="saved-result-count">{savedDecisions.length.toLocaleString()} matching saved records · current availability not yet checked</p>{savedDecisions.slice(savedPage * 100, (savedPage + 1) * 100).map((decision, index) => { const location = resolveDecisionPath(decision, boot.volumes); return <article className="saved-record" key={`${decision.path}-${index}`}><div><strong>{decision.path}</strong><StatusBadge effective={{ ...EMPTY_EFFECTIVE, status: decision.status, own: true }}/>{decision.noteOnly === true && <small>Note only · classification not set</small>}{decision.notes && <p>{decision.notes}</p>}{decision.decidedAt && <small>Recorded {new Date(decision.decidedAt).toLocaleString()}</small>}</div><div className="saved-review-action"><button disabled={!location.path} onClick={() => { if (!location.path) return; setShowSaved(false); const parent = parentPath(location.path); navigate(parent ?? location.path, parent ? location.path : null); }}>Review path</button>{location.explanation && <p className="unavailable-record">{location.explanation}</p>}{location.path && location.path.toLowerCase() !== decision.path.toLowerCase() && <small>Current location: {location.path}</small>}</div></article>; })}{!savedDecisions.length && <div className="empty-state"><Database size={28}/><h3>No matching saved records</h3><p>New decisions and notes are captured as you review folders.</p></div>}<div className="saved-pagination"><button disabled={savedPage === 0} onClick={() => setSavedPage(page => page - 1)}>Previous 100</button><span>Page {savedPage + 1} / {Math.max(1, Math.ceil(savedDecisions.length / 100))}</span><button disabled={(savedPage + 1) * 100 >= savedDecisions.length} onClick={() => setSavedPage(page => page + 1)}>Next 100</button></div></Modal>}
-    {showMirror && <Modal title="Manual mirror comparison" onClose={() => setShowMirror(false)}>
-      <MirrorReview currentPath={view.path} instanceId={gateway.instanceId} enabled={!readOnly}
+    {showMirror && <Modal title="Manual mirror comparison" onClose={() => { setShowMirror(false); setMirrorReviewPath(null); }}>
+      <MirrorReview currentPath={mirrorReviewPath ?? view.path} instanceId={gateway.instanceId} enabled={!readOnly}
         controlRef={mirrorControl} onNativeWrite={runNativeWrite} onSave={saveMirror}/>
     </Modal>}
     {groupReview && <Modal title={groupReview.mode === 'mark' ? 'Review selected entries' : 'Review group Undo'}

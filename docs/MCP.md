@@ -40,7 +40,9 @@ The bridge defaults to the checkout’s `runtime/mcp-gateway.json`. If you launc
 
 `setLayout` accepts sidebar widths or collapsed state, toolbar mode, `fillDepth` and a column width by depth. A null `fillDepth` restores the preview strip. `get_assisted_review` returns the current scan phase, question ID, pending manual-backup count, deferrals and coverage gaps. Interview answers must reference the current question ID, path, journal revision and app instance.
 
-The decision IDs include `manual-pending` for **Marked for Manual Backup** and `manual-confirmed` for **Confirmed Manual Backup**. Use `save_decision` or an interview answer for a confirmation only when the user explicitly confirms it. `suggest_decision` keeps proposals separate from user decisions. Pending intent can inherit. Confirmation applies to the selected path and retains child review states. A manual confirmation records a user assertion and source snapshot; actual destination checksum and restore verification remain separate evidence. Both manual states are excluded from automated copy batches.
+`inventory_control` skips known generated folders for new `all` and `current` scans by default. Pass `includeGenerated: true` when the user specifically requests those folders. Resume keeps the existing queue and its policy. `inventory_status` reports the number skipped and a bounded sample of coverage gaps. Use the separate checksum controls for source SHA-256.
+
+Use `manual-pending` for the **Manual backup** choice. On a complete SHA-256 mirror match with uninterrupted live monitoring, explicitly marked entries in scope report effective status `manual-confirmed` with `manualEvidence: "mirror-verified"`. Their saved decision stays `manual-pending`, so coverage can return to pending after changes or restart. Existing `manual-confirmed` records represent historical user assertions. `suggest_decision` keeps proposals separate from user decisions. Both manual states stay outside automated copy batches.
 
 The desktop’s **Follow AI’s movement** checkbox controls automatic following. Reads and marks can leave a one-second glow on the exact row. The **Viewed by MCP** age remains visible for up to 60 seconds after a read. Explicit view operations are saved, while automatic following changes the visible review temporarily. An active text edit or dialog can defer adoption.
 
@@ -149,6 +151,13 @@ saved question reopened in a new app session needs a fresh inventory and
 explicit revalidation. `control_adaptive_interview` exposes External model,
 Local questions and revalidation. The app does not measure usage billed by
 an independently configured client.
+
+The Assistance screen shows its live folder columns in `get_ui_state`.
+Use `control_ui` with `setAssistanceScanDetails` to expand or collapse
+the background inventory details. `navigateAssistance` supports previewing
+or centering a displayed folder and returning to the current question.
+Centering a folder changes the displayed view. Use the separate assisted
+review scope action to change which folder the interview covers.
 
 ## Manual mirror evidence
 

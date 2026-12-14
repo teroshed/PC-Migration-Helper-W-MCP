@@ -15,6 +15,7 @@ struct Inventory {
     stamp: String,
     directories: Vec<Directory>,
     gaps: usize,
+    skipped_generated: usize,
 }
 
 struct Directory {
@@ -89,7 +90,8 @@ impl Inventory {
         let mut query = db
             .prepare(
                 "SELECT q.path, coalesce(d.files,0), coalesce(d.bytes,0),
-                    q.state='done' AND d.signature IS NOT NULL AND d.problem IS NULL
+                    q.state='done' AND d.signature IS NOT NULL AND d.problem IS NULL,
+                    q.state='skipped'
              FROM queue q LEFT JOIN directories d ON d.path=q.path
              WHERE rtrim(lower(q.path),char(92))=?1 OR substr(lower(q.path),1,length(?2))=?2
              ORDER BY length(q.path), q.path COLLATE NOCASE",
@@ -99,7 +101,7 @@ impl Inventory {
             .query_map(params![root, prefix], |r| {
                 let path: String = r.get(0)?;
                 let readable: bool = r.get(3)?;
-                Ok(Directory {
+                Ok((Directory {
                     reusable: reusable_name(&path),
                     path,
                     files: crate::index::nonnegative(r.get(1)?, 1)?,
@@ -110,10 +112,25 @@ impl Inventory {
                     protected: false,
                     parent_id: None,
                     children: Vec::new(),
-                })
+                }, r.get::<_, bool>(4)?))
             })
             .map_err(error)?;
-        let mut directories: Vec<_> = rows.collect::<Result<_, _>>().map_err(error)?;
+        // A resumed inventory can have older observations beneath a newly skipped root.
+        // Keep those observations in storage but exclude them from this interview.
+        let mut hidden = HashSet::new();
+        let mut directories = Vec::new();
+        let mut skipped_generated = 0;
+        for row in rows {
+            let (directory, skipped) = row.map_err(error)?;
+            let beneath_skip = parent(&directory.path).is_some_and(|path| hidden.contains(&path));
+            if beneath_skip || skipped {
+                hidden.insert(directory.path.to_lowercase());
+            }
+            if !beneath_skip {
+                directories.push(directory);
+                skipped_generated += usize::from(skipped);
+            }
+        }
         let ids: HashMap<_, _> = directories
             .iter()
             .enumerate()
@@ -186,6 +203,7 @@ impl Inventory {
             stamp: stamp.to_string(),
             directories,
             gaps: gap_paths.len(),
+            skipped_generated,
         })
     }
 }
@@ -517,7 +535,12 @@ fn pending_manual(
                 && decision["volumeId"] == volume.id
                 && decision["relativePath"].as_str().is_some_and(|relative| {
                     let path = std::path::Path::new(&volume.root).join(relative);
-                    filesystem::under(&path.to_string_lossy(), scope)
+                    let path = path.to_string_lossy();
+                    filesystem::under(&path, scope) && !(s.mirrors.verifies_manual_scope(doc, &path, volume, s.fixture)
+                        && filesystem::guard_path(&path, &s.volumes, false).is_ok_and(|(path, _guards)| {
+                            let entry = filesystem::inspect(&path);
+                            matches!(entry.kind.as_str(), "folder" | "file") && entry.problem.is_none()
+                        }))
                 })
         })
         .cloned()
@@ -613,7 +636,7 @@ fn pending_question(
 
 fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usize) -> Result<Value, String> {
     let Some(scope) = doc["assistance"]["scope"].as_str() else {
-        return Ok(json!({"phase":"idle","revision":doc["revision"]}));
+        return Ok(json!({"phase":"idle","revision":doc["revision"],"scan":scan_state(s)?}));
     };
     let (volume, _, _) = filesystem::identify(scope, &s.volumes)?;
     if doc["assistance"]["volumeId"] != volume.id {
@@ -638,6 +661,10 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         return Ok(view);
     }
     if !scoped || scan["status"] != "complete" {
+        return Ok(view);
+    }
+    if scan["skippedGenerated"].as_u64().unwrap_or(0) > 0 && s.index.skipped_ancestor(scope)? {
+        view["scan"]["error"] = json!("This folder was skipped as generated. Scan including generated folders to review it.");
         return Ok(view);
     }
     let stamp = scan["finishedAt"]
@@ -681,6 +708,7 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
     view["question"] = slate.first().cloned().unwrap_or(Value::Null);
     view["files"] = json!(inventory.directories[0].leaves);
     view["gaps"] = json!(inventory.gaps + unavailable);
+    view["skippedGenerated"] = json!(inventory.skipped_generated);
     Ok(view)
 }
 
@@ -934,15 +962,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(current(s)["phase"], "needs-scan");
-        s.index
-            .start(vec![scope], s.volumes.clone(), false)
-            .unwrap();
+        run_inventory(s, scope, true);
+    }
+
+    fn run_inventory(s: &AppState, scope: String, include_generated: bool) {
+        s.index.start(vec![scope], s.volumes.clone(), false, include_generated).unwrap();
         let started = Instant::now();
         while s.index.running.load(Ordering::SeqCst) {
             assert!(started.elapsed() < Duration::from_secs(15));
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(scan_state(s).unwrap()["status"], "complete");
+    }
+
+    #[test]
+    fn default_inventory_keeps_generated_branches_out_of_questions_until_requested() {
+        let s = fixture();
+        for file in [
+            r"Work\node_modules\dependency\package.js",
+            r"Work\build\handwritten.txt",
+            r"Work\app\build\CMakeCache.txt",
+            r"Work\app\build\CMakeFiles\generated.txt",
+            r"Work\app\target\CACHEDIR.TAG",
+            r"Work\app\target\.rustc_info.json",
+            r"Work\app\.next\chunk.js",
+        ] {
+            write(&s, file);
+        }
+        let scope = Path::new(&s.volumes[0].root).join("Work").to_string_lossy().into_owned();
+        edit(&s, "filtered-scope", json!({"type":"assist","action":"scope","path":scope})).unwrap();
+        run_inventory(&s, scope.clone(), false);
+        let filtered = current(&s);
+        assert_eq!(filtered["scan"]["skippedGenerated"], 4);
+        assert_eq!(filtered["skippedGenerated"], 4);
+        assert_eq!(filtered["gaps"], 4);
+        assert_eq!(filtered["files"], 1);
+        let handwritten = Path::new(&scope).join("build").to_string_lossy().into_owned();
+        assert_eq!(filtered["question"]["path"], handwritten);
+
+        let generated = Path::new(&scope).join("node_modules").join("dependency")
+            .to_string_lossy().into_owned();
+        edit(&s, "generated-scope", json!({"type":"assist","action":"scope","path":generated})).unwrap();
+        assert_eq!(current(&s)["phase"], "needs-scan");
+        run_inventory(&s, generated, true);
+        let included = current(&s);
+        assert_eq!(included["scan"]["includeGenerated"], true);
+        assert_eq!(included["skippedGenerated"], 0);
+        assert_eq!(included["files"], 1);
+        assert_eq!(included["phase"], "question");
     }
 
     #[test]

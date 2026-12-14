@@ -53,6 +53,7 @@ confirmation, fencing, retries and asynchronous status.
 | Change the visible saved-record search/filter/page | `control_ui`: `setSavedRecords` | `control_ui` |
 | Show/dismiss notification preview/full list and change its page | `control_ui`: `setNotifications` | `control_ui` |
 | Open/close the assistance override chooser, row menu, copy details or gateway details | `control_ui`: `setAssistanceOverride` / `setRowMenu` / `setCopyDetails` / `setGatewayDetails` | `control_ui` |
+| Expand scan details or navigate the folder previews in AI Assistance | `control_ui`: `setAssistanceScanDetails` / `navigateAssistance` | `control_ui` |
 | Inspect pending saves, buffered notes/view/path drafts and save/conflict state | `get_ui_state`; `control_ui`: `listPending` / `readPendingText` | `get_ui_state` / `control_ui` |
 | Flush pending saves, safely retry a failed save, compare a conflict, apply exact retained edits to a reviewed revision | `control_ui`: `flushPending` / `retryPending` / `compareConflict` / `retryReviewed` | `control_ui` |
 | Dismiss status or error feedback while retaining user work | `control_ui`: `dismissFeedback` | `control_ui` |
