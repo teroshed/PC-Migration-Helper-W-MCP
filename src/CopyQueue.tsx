@@ -6,19 +6,24 @@ import { OverflowIndicators } from './OverflowIndicators';
 import type { UiControlRef, UiRequest } from './UIBridge';
 import { cappedListNote, copyCountsLine, copyIssueKind, copyIssueTotal, copyPassDetailLines, copyPassFinished, copyPassSummary, isRestartNotice, plural, zoneLabelsLine } from './ui-rules';
 
-type CopyMode = 'ordered' | 'all' | 'last-moment';
+type CopyMode = 'ordered' | 'all' | 'auto-new' | 'last-moment' | 'last-moment-batch';
+const LAST_MOMENT_PAGE_SIZE = 50;
 
 interface QueueItem {
   path: string;
   state: string;
+  completedAt: string;
 }
 
 interface QueueStatus {
   jobId: string;
+  destinationId: string;
   phase: string;
   currentPath: string;
   copied: number;
   skipped: number;
+  comparedExisting: number;
+  reusedReceipts: number;
   failed: number;
   problem: string;
   skippedByPolicy: number;
@@ -38,7 +43,8 @@ interface QueueSnapshot {
   lastMoment: QueueItem[];
   migrateNowCount: number;
   lastMomentCount: number;
-  pendingMigrateNow: number;
+  autoEligibleMigrateNow: number;
+  pendingLastMoment: number;
   queueSignature: string;
   latestOperation: { operationId: string; phase: string; error: string } | null;
   copyAuthority: CopyAuthority;
@@ -86,7 +92,7 @@ function items(value: unknown): QueueItem[] {
   if (!Array.isArray(value)) return [];
   return value.map(record).flatMap(item => {
     const path = string(item.path);
-    return path ? [{ path, state: string(item.state) }] : [];
+    return path ? [{ path, state: string(item.state), completedAt: string(item.completedAt) }] : [];
   });
 }
 
@@ -131,16 +137,20 @@ function snapshot(value: unknown): QueueSnapshot {
     lastMoment: items(queue.lastMoment),
     migrateNowCount: count(queue.migrateNowCount),
     lastMomentCount: count(queue.lastMomentCount),
-    pendingMigrateNow: count(queue.pendingMigrateNow),
+    autoEligibleMigrateNow: count(queue.autoEligibleMigrateNow),
+    pendingLastMoment: count(queue.pendingLastMoment),
     queueSignature: string(queue.queueSignature),
     latestOperation: latest ? { operationId: string(latest.operationId), phase: string(latest.phase), error: string(latest.error) } : null,
     copyAuthority: copyAuthority(queue.copyAuthority),
     status: {
       jobId: string(status.jobId),
+      destinationId: string(status.destinationId),
       phase: string(status.phase),
       currentPath: string(status.currentPath),
       copied: count(status.copied),
       skipped: count(status.skipped),
+      comparedExisting: count(status.comparedExisting),
+      reusedReceipts: count(status.reusedReceipts),
       failed: count(status.failed),
       problem: string(status.problem),
       skippedByPolicy: count(status.skippedByPolicy),
@@ -160,7 +170,18 @@ function snapshot(value: unknown): QueueSnapshot {
 function sameCopyReview(first: QueueSnapshot, second: QueueSnapshot): boolean {
   return first.revision === second.revision && first.instanceId === second.instanceId &&
     first.queueSignature === second.queueSignature && first.sourceVolumeSignature === second.sourceVolumeSignature &&
-    first.destination.id === second.destination.id && second.destination.available;
+    first.destination.id === second.destination.id && first.destination.available === second.destination.available;
+}
+
+function queueItemLabel(item: QueueItem): string {
+  switch (item.state) {
+    case 'checked': return 'Checked in last pass';
+    case 'recheck-required': return 'Recheck required';
+    case 'policy-gaps': return 'Skipped data needs review';
+    case 'incomplete': return 'Pass incomplete';
+    case 'checking': return 'Checking';
+    default: return 'Pending';
+  }
 }
 
 function isDifferentFile(problem: string): boolean {
@@ -174,6 +195,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
   const [queue, setQueue] = useState<QueueSnapshot | null>(null);
   const [auto, setAuto] = useState(false);
   const [details, setDetails] = useState(false);
+  const [lastMomentPage, setLastMomentPage] = useState(0);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [separateSource, setSeparateSource] = useState<string | null>(null);
@@ -187,6 +209,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
   const armedSources = useRef('');
   const attempted = useRef('');
   const listRef = useRef<HTMLDivElement>(null);
+  const lastMomentListRef = useRef<HTMLDivElement>(null);
   const countRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -226,17 +249,31 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
         pending = false;
       }
     };
-    read.current = () => { void refresh(); };
-    read.current();
-    const timer = setInterval(read.current, 1500);
+    const poll = () => {
+      // An explicitly armed Auto-copy must see new marks while the window is in the tray.
+      if (!document.hidden || armedDestination.current) void refresh();
+    };
+    read.current = poll;
+    poll();
+    const timer = setInterval(poll, 1500);
+    document.addEventListener('visibilitychange', poll);
     return () => {
       active = false;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
       read.current = () => {};
     };
   }, [enabled]);
 
   useEffect(() => read.current(), [revision]);
+  useEffect(() => {
+    const openQueue = () => {
+      setDetails(true);
+      countRef.current?.focus();
+    };
+    window.addEventListener('migration-open-copy-queue', openQueue);
+    return () => window.removeEventListener('migration-open-copy-queue', openQueue);
+  }, []);
 
   const phase = queue?.status.phase ?? '';
   const copying = phase === 'planning' || phase === 'running' || phase === 'copying' || phase === 'stopping';
@@ -297,6 +334,8 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
   async function control(action: 'start' | 'pause' | 'resume', mode?: CopyMode, scope?: string): Promise<void> {
     if (request.current) throw new Error('Another copy control is pending.');
     if (!enabled) throw new Error('Recover the review data before copying.');
+    if (!queue) throw new Error('Load the copy queue before continuing.');
+    const reviewed = queue;
     request.current = true;
     setBusy(true);
     setIssue('');
@@ -304,14 +343,21 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
       await onNativeWrite(async () => {
         const next = snapshot(await invoke<unknown>('copy_queue_snapshot'));
         if (action !== 'pause' && !next.copyAuthority.ready) throw new Error('Review recorded copy effects before starting another pass.');
-        if (auto && (next.destination.id !== armedDestination.current || next.sourceVolumeSignature !== armedSources.current)) {
+        if (!sameCopyReview(reviewed, next)) {
+          throw new Error('The reviewed copy queue or drives changed. Check the refreshed queue and try again.');
+        }
+        if (action !== 'start' && next.status.jobId !== reviewed.status.jobId) {
+          throw new Error('The reviewed copy job changed. Check its refreshed status and try again.');
+        }
+        if (mode === 'auto-new' && (next.destination.id !== armedDestination.current || next.sourceVolumeSignature !== armedSources.current)) {
           throw new Error('Auto-copy stopped because the reviewed drives changed.');
         }
         const response = record(await invoke('control_copy_queue', { request: {
-          ...fences(next), action, operationId: crypto.randomUUID(),
-          ...(action === 'start' ? { mode, ...(scope ? { scope } : {}) } : { expectedJobId: next.status.jobId }),
+          ...fences(reviewed), action, operationId: crypto.randomUUID(),
+          ...(action === 'start' ? { mode, ...(scope ? { scope } : {}) } : { expectedJobId: reviewed.status.jobId }),
         } }));
-        if (record(response.receipt).phase === 'failed') throw new Error(string(record(response.receipt).error) || 'The copy run could not start. Its receipt was retained.');
+        if (record(response.receipt).phase === 'failed') throw new Error(string(record(response.receipt).error) || 'The copy operation could not start. Its receipt was retained.');
+        if (action === 'pause') void toggleAuto(false);
       });
       read.current();
     } catch (error) {
@@ -327,7 +373,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
   }
 
   const queueSignature = queue?.queueSignature ?? '';
-  const pendingCount = queue?.pendingMigrateNow ?? 0;
+  const pendingCount = queue?.autoEligibleMigrateNow ?? 0;
   const queueRevision = queue?.revision ?? 0;
   useEffect(() => {
     if (!auto || !ready || separateSource || !pendingCount || !queueSignature || destinationId !== armedDestination.current) return;
@@ -336,7 +382,7 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
     const timer = setTimeout(() => {
       if (armedDestination.current !== destinationId || attempted.current === key) return;
       attempted.current = key;
-      void control('start', 'ordered').catch(() => {});
+      void control('start', 'auto-new').catch(() => {});
     }, 1400);
     return () => clearTimeout(timer);
   }, [auto, ready, separateSource, pendingCount, queueSignature, destinationId, queueRevision]);
@@ -348,7 +394,12 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
       await onNativeWrite(async () => {
         next = snapshot(await invoke<unknown>('copy_queue_snapshot'));
         if (!next.copyAuthority.ready) throw new Error('Review recorded copy effects before enabling Auto-copy.');
-        await invoke('validate_auto_copy', { request: reviewed ?? fences(next) });
+        if (!reviewed && (!queue || !sameCopyReview(queue, next))) {
+          throw new Error('The reviewed copy queue or drives changed. Check the refreshed queue before turning on Auto-copy.');
+        }
+        const submitted = reviewed ?? (queue ? fences(queue) : null);
+        if (!submitted) throw new Error('Load the copy queue before turning on Auto-copy.');
+        await invoke('validate_auto_copy', { request: submitted });
         if (!next.destination.available) throw new Error(next.destination.problem || 'The copy destination is unavailable.');
         armedDestination.current = next.destination.id;
         armedSources.current = next.sourceVolumeSignature;
@@ -399,7 +450,19 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
   const issueTotal = status ? copyIssueTotal(status.failed, status.skippedByPolicy) : 0;
   const issuesNote = status ? cappedListNote(status.issues.length, issueTotal, 'issues', status.issueLog) : null;
   const zoneNote = status ? zoneLabelsLine(status.zoneLabelsLeftBehind) : null;
-  const lastMomentNote = queue ? cappedListNote(queue.lastMoment.length, queue.lastMomentCount, 'Last Moment entries') : null;
+  const lastMomentPageCount = Math.ceil((queue?.lastMoment.length ?? 0) / LAST_MOMENT_PAGE_SIZE);
+  const currentLastMomentPage = Math.min(lastMomentPage, Math.max(0, lastMomentPageCount - 1));
+  const lastMomentStart = currentLastMomentPage * LAST_MOMENT_PAGE_SIZE;
+  const lastMomentItems = queue?.lastMoment.slice(lastMomentStart, lastMomentStart + LAST_MOMENT_PAGE_SIZE) ?? [];
+  const controlsUnavailable = !enabled ? 'Recover the review journal before copying.'
+    : !queue ? 'Waiting for the copy queue.'
+    : !queue.destination.available ? queue.destination.problem || 'Reconnect the backup drive to enable copying.'
+    : !queue.copyAuthority.ready ? 'Review recorded copy effects to enable copying.'
+    : copying ? 'Pause this copy or wait for it to finish before starting another.'
+    : busy ? 'Waiting for the current copy request.'
+    : phase === 'paused' && status?.destinationId !== queue.destination.id ? 'Reconnect the original backup drive to resume this paused copy.'
+    : !marked ? 'Mark an entry Migrate now to enable the two Migrate now actions.'
+    : '';
   const copyProblem = issue || status?.problem || firstIssue?.problem;
   const restartNotice = isRestartNotice(copyProblem);
   const summary = status && !copying ? copyPassSummary(status) : null;
@@ -417,14 +480,16 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
         <Copy size={16}/><strong>{marked.toLocaleString()} {plural(marked, 'entry', 'entries')} marked for migration now</strong>
       </button>
       <div className="copy-queue-actions">
-        <button type="button" disabled={!ready || !marked} onClick={() => void control('start', 'ordered').catch(() => {})}><ListOrdered size={15}/>Start Copying In Order</button>
-        <button type="button" disabled={!ready || !marked} onClick={() => void control('start', 'all').catch(() => {})}><Copy size={15}/>Copy everything</button>
+        <button type="button" disabled={!ready || !marked} onClick={() => void control('start', 'ordered').catch(() => {})}><ListOrdered size={15}/>Copy and check Migrate now in order</button>
+        <button type="button" disabled={!ready || !marked} onClick={() => void control('start', 'all').catch(() => {})}><Copy size={15}/>Copy and check all Migrate now</button>
         <label className="copy-queue-auto" title="Copy new Migrate now marks after a short pause. Applies for this window session.">
           <input type="checkbox" checked={auto} disabled={!enabled || !queue?.destination.available || !authority?.ready} onChange={event => { void toggleAuto(event.target.checked).catch(error => setIssue(String(error))); }}/>Auto-copy
         </label>
-        {copying && <button type="button" onClick={() => { void toggleAuto(false); void control('pause').catch(() => {}); }}><Pause size={15}/>Pause</button>}
+        {copying && <button type="button" disabled={busy} onClick={() => void control('pause').catch(() => {})}><Pause size={15}/>Pause</button>}
+        {phase === 'paused' && <button type="button" disabled={!ready || status?.destinationId !== destinationId} onClick={() => void control('resume').catch(() => {})}>Resume paused copy</button>}
       </div>
     </div>
+    {controlsUnavailable && <p className="copy-queue-status" role="status">{controlsUnavailable}</p>}
     {authority && !authority.ready && <div className="copy-authority-notice">
       <TriangleAlert size={15} aria-hidden="true"/>
       <div role="status"><strong>{authority.phase === 'review-required' ? 'Copy history needs review' : 'New copy passes unavailable'}</strong>
@@ -446,8 +511,11 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
       <div className="copy-queue-destination">
         <strong>{queue?.destination.available ? `Destination ${queue.destination.root}` : 'Destination unavailable'}</strong>
         <p>{queue?.destination.problem || 'Copies retain the path below the source drive. Existing files with different contents are left in place.'}</p>
-        <p>A copy run uses the marks saved when it starts. Auto-copy starts off each time the window opens, and Pause turns it off.</p>
+        <p>Manual passes read eligible source and destination file contents and compare SHA-256. A check records what was read during its pass. Restore usability requires its own test.</p>
+        <p>Auto-copy starts off. It copies new Migrate now marks and can reuse matching receipts. Use a manual pass for a fresh comparison.</p>
         {status && phase !== 'idle' && <p>{copyCountsLine(status)}</p>}
+        {status && status.comparedExisting > 0 && <p>{status.comparedExisting.toLocaleString()} existing {plural(status.comparedExisting, 'file', 'files')} read and checked again.</p>}
+        {status && status.reusedReceipts > 0 && <p>{status.reusedReceipts.toLocaleString()} {plural(status.reusedReceipts, 'file used', 'files used')} matching Auto-copy receipts.</p>}
         {status && phase !== 'idle' && zoneNote && <p>{zoneNote}</p>}
         {detailLines?.finishedNote && <p>{detailLines.finishedNote}</p>}
         {detailLines?.pausedNote && <p>{detailLines.pausedNote}</p>}
@@ -458,13 +526,9 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
       <div className="copy-queue-list-frame">
         <div ref={listRef} className="copy-queue-list" tabIndex={0} aria-label="Marked copy entries">
           <h3>Migrate now</h3>
-          {queue?.migrateNow.map(item => <div className="copy-queue-item" key={item.path}><span title={item.path}>{item.path}</span><small>{item.state}</small></div>)}
+          {queue?.migrateNow.map(item => <div className="copy-queue-item" key={item.path}><span title={item.path}>{item.path}</span><small title={item.completedAt || undefined}>{queueItemLabel(item)}</small></div>)}
           {!marked && <p>Mark an entry Migrate now to add it here.</p>}
           {queue && marked > queue.migrateNow.length && <p>Showing {queue.migrateNow.length} of {marked.toLocaleString()} marked entries.</p>}
-          <h3>Migrate Last Moment</h3>
-          {queue?.lastMoment.map(item => <div className="copy-queue-item" key={item.path}><span title={item.path}>{item.path}</span><button type="button" disabled={!ready} onClick={() => void control('start', 'last-moment', item.path).catch(() => {})}>Copy last moment</button></div>)}
-          {!queue?.lastMomentCount && <p>No last-moment entries.</p>}
-          {lastMomentNote && <p>{lastMomentNote}</p>}
           {Boolean(status?.issues.length) && <><h3>Copy issues ({issueTotal.toLocaleString()})</h3>{status?.issues.map((item, index) =>
             <div className="copy-issue" key={`${item.path}:${index}`}><p><span className="copy-issue-kind">{copyIssueKind(item) === 'skipped' ? 'Skipped' : 'Failed'}</span> {item.path} · {item.problem}</p>
               {isDifferentFile(item.problem) && <button type="button" aria-haspopup="dialog" disabled={!ready}
@@ -473,6 +537,40 @@ export function CopyQueue({ revision, enabled, controlRef, onNativeWrite, onPass
         </div>
         <OverflowIndicators targetRef={listRef} axis="vertical" refreshKey={queue}/>
       </div>
+      <section className="copy-last-moment" aria-label="Final copy queue">
+        <div className="copy-last-moment-controls">
+          <div><h3>Migrate Last Moment</h3>
+            <p>{queue?.lastMomentCount ? `${queue.lastMomentCount.toLocaleString()} marked · ${queue.pendingLastMoment.toLocaleString()} need a check` : 'No last-moment entries.'}</p>
+          </div>
+          {Boolean(queue?.lastMomentCount) && <button type="button" disabled={!ready}
+            onClick={() => void control('start', 'last-moment-batch').catch(() => {})}>Copy and check all Last Moment marks</button>}
+        </div>
+        {lastMomentItems.length > 0 && <div className="copy-queue-list-frame">
+          <div ref={lastMomentListRef} className="copy-queue-list copy-last-moment-list" tabIndex={0} aria-label="Last Moment marks">
+            {lastMomentItems.map(item => <div className="copy-queue-item" key={item.path}>
+              <span title={item.path}>{item.path}<small title={item.completedAt || undefined}>{queueItemLabel(item)}</small></span>
+              <button type="button" disabled={!ready} aria-label={`Copy Last Moment mark ${item.path}`}
+                onClick={() => void control('start', 'last-moment', item.path).catch(() => {})}>Copy</button>
+            </div>)}
+          </div>
+          <OverflowIndicators targetRef={lastMomentListRef} axis="vertical" refreshKey={currentLastMomentPage}/>
+        </div>}
+        {lastMomentPageCount > 1 && <nav className="copy-last-moment-pages" aria-label="Last Moment pages">
+          <button type="button" aria-disabled={currentLastMomentPage === 0}
+            onClick={() => {
+              if (currentLastMomentPage === 0) return;
+              setLastMomentPage(currentLastMomentPage - 1);
+              lastMomentListRef.current?.scrollTo(0, 0);
+            }}>Previous</button>
+          <span role="status">Page {currentLastMomentPage + 1} of {lastMomentPageCount}</span>
+          <button type="button" aria-disabled={currentLastMomentPage + 1 >= lastMomentPageCount}
+            onClick={() => {
+              if (currentLastMomentPage + 1 >= lastMomentPageCount) return;
+              setLastMomentPage(currentLastMomentPage + 1);
+              lastMomentListRef.current?.scrollTo(0, 0);
+            }}>Next</button>
+        </nav>}
+      </section>
     </div>}
     {separateSource && <SeparateCopyReview key={separateSource} sourcePath={separateSource} currentQueue={queue}
       enabled={enabled && !copying && authority?.ready === true} onPreview={previewSeparate} onApply={startSeparate} onClose={() => setSeparateSource(null)}/>}

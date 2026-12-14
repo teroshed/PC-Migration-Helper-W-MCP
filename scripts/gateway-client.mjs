@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 export const defaultGatewayFile = fileURLToPath(new URL('../runtime/mcp-gateway.json', import.meta.url));
@@ -20,17 +20,38 @@ export function validateDescriptor(value) {
 }
 
 export class GatewayClient {
-  constructor(descriptorFile = defaultGatewayFile) { this.descriptorFile = descriptorFile; }
+  constructor(descriptorFile = defaultGatewayFile) {
+    this.descriptorFile = descriptorFile;
+    this.cachedDescriptor = null;
+  }
 
-  async call(method, params = {}) {
-    let descriptor;
+  async readDescriptor() {
+    const fingerprint = info => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
     try {
-      const bytes = await readFile(this.descriptorFile);
-      if (bytes.byteLength > 16_384) throw new Error('oversized descriptor');
-      descriptor = validateDescriptor(JSON.parse(bytes.toString('utf8')));
+      // Inspect metadata for every call, but avoid repeatedly reading and parsing an unchanged file.
+      // A changing descriptor is never cached; this is not a network request or a replay.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const before = await stat(this.descriptorFile, { bigint: true });
+        const key = fingerprint(before);
+        if (before.size > 16_384n) throw new Error('oversized descriptor');
+        if (this.cachedDescriptor?.key === key) return this.cachedDescriptor.value;
+        const bytes = await readFile(this.descriptorFile);
+        if (bytes.byteLength > 16_384) throw new Error('oversized descriptor');
+        const after = await stat(this.descriptorFile, { bigint: true });
+        if (key !== fingerprint(after)) continue;
+        const value = validateDescriptor(JSON.parse(bytes.toString('utf8')));
+        this.cachedDescriptor = { key, value };
+        return value;
+      }
+      throw new Error('descriptor changed while reading');
     } catch {
+      this.cachedDescriptor = null;
       throw new Error('PC Migration Helper is not ready. Open the updated native app and check its MCP status.');
     }
+  }
+
+  async call(method, params = {}) {
+    const descriptor = await this.readDescriptor();
     if (['mutate', 'scan', 'audit_control', 'audit_read_notifications', 'control_copy_queue', 'control_ui', 'recover_review'].includes(method)) {
       if (params.expectedInstanceId !== descriptor.instanceId) {
         throw new Error('The app session changed or was not supplied. Read get_review_state again and review the intended edit before using its new gateway.instanceId. No write was sent.');

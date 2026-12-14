@@ -11,8 +11,8 @@ test('an inherited link never reads copy checked or pending', () => {
 });
 
 test('other entries keep the copy-state suffix', () => {
-  assert.equal(migrateNowCopySuffix('checked', { kind: 'link', inheritedFrom: null }).suffix, ' · copy checked');
-  assert.equal(migrateNowCopySuffix('checked', { kind: 'folder', inheritedFrom: 'E:\Mixed' }).suffix, ' · copy checked');
+  assert.equal(migrateNowCopySuffix('checked', { kind: 'link', inheritedFrom: null }).suffix, ' · checked in last pass');
+  assert.equal(migrateNowCopySuffix('checked', { kind: 'folder', inheritedFrom: 'E:\Mixed' }).suffix, ' · checked in last pass');
   assert.equal(migrateNowCopySuffix('pending', { kind: 'file', inheritedFrom: 'E:\Mixed' }).suffix, ' · pending');
   assert.equal(migrateNowCopySuffix('pending', {}).suffix, ' · pending');
   assert.deepEqual(migrateNowCopySuffix(undefined, { kind: 'file', inheritedFrom: null }), { suffix: '', tooltip: null });

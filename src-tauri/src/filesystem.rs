@@ -225,15 +225,12 @@ pub fn inspect(path: &Path) -> Entry {
             } else {
                 "file"
             };
-            let raw_time = m
-                .modified()
-                .ok()
+            let modified_time = m.modified().ok();
+            let raw_time = modified_time
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos().to_string())
                 .unwrap_or_default();
-            let modified = m
-                .modified()
-                .ok()
+            let modified = modified_time
                 .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
                 .unwrap_or_default();
             let size = if m.is_file() { m.len() } else { 0 };

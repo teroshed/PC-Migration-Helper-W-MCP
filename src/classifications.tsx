@@ -11,7 +11,7 @@ export const LABELS: Record<Status, string> = {
 export const DESCRIPTIONS: Record<Status, string> = {
   attention: 'No migration decision yet', 'migrate-now': 'Pending · ready for an early copy',
   'last-moment': 'Capture again before the final shutdown', redownload: 'Keep the decision to download it again',
-  erase: 'Saved decision only · never deletes anything', 'on-external': 'Your manual assertion · not a verified backup',
+  erase: 'Saved decision only · never deletes anything', 'on-external': 'Records your assertion. Unmonitored contents or a gap can require a source recheck. Verify destination bytes and restore separately.',
   'manual-pending': 'Plan a manual backup. A current matching mirror comparison can verify it.',
   'manual-confirmed': 'Your confirmation for this path · review children separately · checksum verification is separate',
 };

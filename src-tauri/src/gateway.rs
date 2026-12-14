@@ -11,14 +11,15 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TrySendError},
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -34,10 +35,13 @@ const QUEUED: usize = 4;
 
 pub struct GatewayHandle {
     stop: Arc<AtomicBool>,
+    address: SocketAddr,
 }
 impl Drop for GatewayHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept so the listener and its workers can exit.
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(100));
     }
 }
 struct Accepted {
@@ -85,7 +89,6 @@ pub fn start(state: &Shared, runtime: &Path) -> Result<(GatewayHandle, Value), S
             .ok_or("This instance does not own the data file")?;
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(error)?;
-    listener.set_nonblocking(true).map_err(error)?;
     let address = listener.local_addr().map_err(error)?;
     let token = random_hex::<32>()?;
     let instance_id = random_hex::<16>()?;
@@ -97,7 +100,7 @@ pub fn start(state: &Shared, runtime: &Path) -> Result<(GatewayHandle, Value), S
         authority: address.to_string(),
     });
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = GatewayHandle { stop: stop.clone() };
+    let handle = GatewayHandle { stop: stop.clone(), address };
     let (sender, receiver) = mpsc::sync_channel::<Accepted>(QUEUED);
     let receiver = Arc::new(Mutex::new(receiver));
     for number in 0..WORKERS {
@@ -113,10 +116,11 @@ pub fn start(state: &Shared, runtime: &Path) -> Result<(GatewayHandle, Value), S
                         let Ok(input) = input.lock() else {
                             break;
                         };
-                        input.recv_timeout(Duration::from_millis(200))
+                        input.recv()
                     };
                     match accepted {
                         Ok(accepted) => {
+                            if stop.load(Ordering::Relaxed) { break; }
                             let Some(state) = state.upgrade() else {
                                 break;
                             };
@@ -124,8 +128,7 @@ pub fn start(state: &Shared, runtime: &Path) -> Result<(GatewayHandle, Value), S
                                 handle_connection(accepted, &auth, &state)
                             }));
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(_) => break,
                     }
                 }
             })
@@ -139,13 +142,8 @@ pub fn start(state: &Shared, runtime: &Path) -> Result<(GatewayHandle, Value), S
             while !accept_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, address)) => {
+                        if accept_stop.load(Ordering::Relaxed) { break; }
                         if !address.ip().is_loopback() {
-                            continue;
-                        }
-                        // Windows accepted sockets can inherit the listener's nonblocking mode.
-                        // Workers use blocking I/O with absolute deadlines, including requests
-                        // whose headers and JSON body arrive in separate network packets.
-                        if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
                         // No unbounded task/thread creation. Overload drops the new connection.
@@ -157,9 +155,6 @@ pub fn start(state: &Shared, runtime: &Path) -> Result<(GatewayHandle, Value), S
                             Err(TrySendError::Full(_)) => {}
                             Err(TrySendError::Disconnected(_)) => break,
                         }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20))
                     }
                     Err(_) => {
                         set_listener_problem(&weak);
@@ -746,7 +741,7 @@ fn read_review_text(state:&AppState,params:&Value)->Result<Value,String> {
     };
     let item=match collection.as_str() {
         "decisions"=>if let Some(digest)=record_id.strip_prefix("sha256:") {
-            doc["decisions"].as_object().and_then(|items|items.iter().find(|(key,_)|crate::store::hash(key.as_bytes())==digest).map(|(_,item)|item))
+            decision_by_digest(state, doc, revision, digest)
         }else{doc["decisions"].get(&record_id)},
         "suggestions"=>doc["suggestions"].as_array().and_then(|items|items.iter().rev().find(|item|item["id"].as_str().or_else(||item["path"].as_str())==Some(record_id.as_str()))),
         "history" if group_item.is_some() => group_item.as_ref(),
@@ -770,6 +765,23 @@ fn read_review_text(state:&AppState,params:&Value)->Result<Value,String> {
     let next=offset+chunk.len();
     Ok(json!({"revision":revision,"collection":collection,"recordId":record_id,"field":field,"text":chunk,
         "offset":offset,"nextOffset":if cut{Some(next)}else{None},"totalBytes":full.len(),"textSha256":digest,"complete":!cut}))
+}
+
+// At most one journal revision is retained. A hit is checked against the live
+// document; a miss rebuilds once so a restored journal with a reused revision
+// cannot make a newly added record invisible.
+fn decision_by_digest<'a>(state: &AppState, doc: &'a Value, revision: u64, digest: &str) -> Option<&'a Value> {
+    struct Lookup { path: std::path::PathBuf, revision: u64, keys: HashMap<String, String> }
+    static CACHE: OnceLock<Mutex<Option<Lookup>>> = OnceLock::new();
+    let items = doc["decisions"].as_object()?;
+    let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    if let Some(existing) = cache.as_ref().filter(|entry| entry.path == state.data_path && entry.revision == revision) {
+        if let Some(item) = existing.keys.get(digest).and_then(|key| items.get(key)) { return Some(item); }
+    }
+    let keys = items.keys().map(|key| (crate::store::hash(key.as_bytes()), key.clone())).collect::<HashMap<_, _>>();
+    let result = keys.get(digest).and_then(|key| items.get(key));
+    *cache = Some(Lookup { path: state.data_path.clone(), revision, keys });
+    result
 }
 
 fn review_group(state: &AppState, params: &Value) -> Result<Value, String> {

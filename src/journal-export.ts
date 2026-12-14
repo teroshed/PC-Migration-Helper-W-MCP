@@ -7,6 +7,25 @@ export interface JournalExport {
   verifiedByReadback: boolean; exportedAt: string;
 }
 
+export interface LastExport { exportedAt: string; revision: number }
+function exportStorageKey(path: string): string {
+  return `pcmh.last-export:${path.replace(/\//g, '\\').toLowerCase()}`;
+}
+export function readLastExport(storage: Storage, path: string): LastExport | null {
+  try {
+    const value: unknown = JSON.parse(storage.getItem(exportStorageKey(path)) ?? 'null');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const saved = value as Record<string, unknown>;
+    if (typeof saved.exportedAt !== 'string' || !Number.isFinite(Date.parse(saved.exportedAt)) ||
+        typeof saved.revision !== 'number' || !Number.isSafeInteger(saved.revision) || saved.revision < 0) return null;
+    return { exportedAt: saved.exportedAt, revision: saved.revision };
+  } catch { return null; }
+}
+export function rememberLastExport(storage: Storage, path: string, value: LastExport): boolean {
+  try { storage.setItem(exportStorageKey(path), JSON.stringify(value)); return true; }
+  catch { return false; }
+}
+
 function text(value: unknown, name: string): string {
   if (typeof value !== 'string' || !value) throw new Error(`The export reply is missing ${name}, so it is not treated as a finished export.`);
   return value;
@@ -39,8 +58,12 @@ export function exportTimeLabel(exportedAt: string): string {
 // "Last exported 14:02, revision 1280", plus how far the journal has moved on since. Null before any export.
 export function exportStatusLine(last: { exportedAt: string; revision: number } | null, currentRevision: number): string | null {
   if (!last) return null;
-  const line = `Last exported ${exportTimeLabel(last.exportedAt)}, revision ${last.revision}`;
-  return currentRevision > last.revision ? `${line} · the journal has changed since (now revision ${currentRevision})` : line;
+  const date = new Date(last.exportedAt);
+  const when = Number.isNaN(date.getTime()) ? last.exportedAt : date.toLocaleString();
+  const line = `Last recorded export for this journal location ${when}, revision ${last.revision} · backup and journal identity not rechecked`;
+  if (currentRevision > last.revision) return `${line} · the journal has changed since (now revision ${currentRevision})`;
+  if (currentRevision < last.revision) return `${line} · current revision is older; compare the journal before relying on this record`;
+  return line;
 }
 
 export function exportKeepNote(exportedAt: string): string {

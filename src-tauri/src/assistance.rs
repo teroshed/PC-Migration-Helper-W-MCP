@@ -36,14 +36,14 @@ struct Inventory {
     stamp: String,
     observed_after: String,
     directories: Vec<Directory>,
+    // The same visible question is polled repeatedly. Retain only the most recent short slate.
+    ready: Mutex<Option<CachedSlate>>,
     gaps: usize,
     skipped_generated: usize,
     /// `index::change_version` of the scope when this snapshot was read.
     version: i64,
     loaded: Instant,
-    /// Inventory time when this snapshot began reading; a folder whose own listing
-    /// changed later is newer than what the snapshot shows for it.
-    loaded_at: String,
+
 }
 
 /// A snapshot whose scope has since changed somewhere deeper is reused for this long:
@@ -113,7 +113,6 @@ fn prefixes<'a>(paths: impl Iterator<Item = &'a String>) -> HashSet<String> {
 
 impl Inventory {
     fn load(s: &AppState, scope: &str, scan: &Value, stamp: &str) -> Result<Self, String> {
-        let loaded_at = crate::store::now();
         let db = s.index.connect()?;
         let db = db.unchecked_transaction().map_err(error)?;
         let current: String = db
@@ -250,11 +249,11 @@ impl Inventory {
             stamp: stamp.to_string(),
             observed_after,
             directories,
+            ready: Mutex::new(None),
             gaps: gap_paths.len(),
             skipped_generated,
             version,
             loaded: Instant::now(),
-            loaded_at,
         })
     }
 }
@@ -278,12 +277,57 @@ fn inventory_for(s: &AppState, scope: &str, scan: &Value, stamp: &str, force: bo
     cache.as_ref().cloned().ok_or("Inventory snapshot unavailable".into())
 }
 
+struct CachedSlate {
+    revision: u64,
+    prefer: Option<String>,
+    limit: usize,
+    questions: Vec<Question>,
+}
+
 /// Questions whose branch has nothing waiting to be read, and how many were passed
 /// over because a re-read is still due there.
 fn pick_ready(s: &AppState, doc: &Value, inventory: &Inventory, limit: usize, prefer: Option<&str>)
     -> Result<(Vec<Question>, usize, usize), String> {
     let db = s.index.connect()?;
-    pick_question_skipping(s, doc, inventory, limit, prefer, &mut |folder| s.index.branch_busy(&db, folder))
+    // Manual assertions depend on live evidence even without a journal edit.
+    let cacheable = doc["revision"].is_u64() && !doc["decisions"].as_object().into_iter().flat_map(|d| d.values())
+        .any(|d| matches!(d["status"].as_str(), Some("on-external" | "manual-confirmed")))
+        && !s.index.branch_busy(&db, &inventory.scope)?;
+    let revision = doc["revision"].as_u64().unwrap_or(0);
+    if cacheable {
+        if let Some(hit) = inventory.ready.lock().map_err(error)?.as_ref() {
+            if hit.revision == revision && hit.limit == limit && hit.prefer.as_deref() == prefer {
+                return Ok((hit.questions.clone(), 0, 0));
+            }
+        }
+    }
+    let result = pick_question_skipping(s, doc, inventory, limit, prefer, &mut |folder| s.index.branch_busy(&db, folder))?;
+    if cacheable && result.1 == 0 && result.2 == 0 && !result.0.is_empty() {
+        *inventory.ready.lock().map_err(error)? = Some(CachedSlate {
+            revision, prefer: prefer.map(str::to_owned), limit, questions: result.0.clone(),
+        });
+    }
+    Ok(result)
+}
+
+/// Check waiting work and subtree versions against one database snapshot. Changes to
+/// siblings leave the question stable. A change anywhere it covers invalidates it.
+fn current_versions(s: &AppState, inventory: &Inventory, questions: &[Question]) -> Result<Option<Vec<i64>>, String> {
+    let db = s.index.connect()?;
+    let snapshot = db.unchecked_transaction().map_err(error)?;
+    if questions.is_empty() && crate::index::change_version(&snapshot, &inventory.scope)? > inventory.version {
+        return Ok(None);
+    }
+    let mut versions = Vec::with_capacity(questions.len());
+    for question in questions {
+        let folder = anchor(&question.path, question.kind);
+        let version = crate::index::change_version(&snapshot, folder)?;
+        if version > inventory.version || s.index.branch_busy(&snapshot, folder)? {
+            return Ok(None);
+        }
+        versions.push(version);
+    }
+    Ok(Some(versions))
 }
 
 const EARLY_DIRECTORY_LIMIT: usize = 256;
@@ -503,11 +547,12 @@ fn offer_early_branch(s: &AppState, doc: &Value, scope: &str, path: &str, scan: 
     if exact && !prefer.is_some_and(|prefer| questions[0].path.eq_ignore_ascii_case(prefer)) {
         return Ok(false);
     }
-    slate.extend(questions.into_iter().map(|question| {
-        let mut displayed = question.display(s, doc, scope, &basis.stamp, &inventory.observed_after);
+    let Some(versions) = current_versions(s, &inventory, &questions)? else { return Ok(false) };
+    for (question, version) in questions.into_iter().zip(versions) {
+        let mut displayed = question.display(s, doc, scope, &basis.stamp, &inventory.observed_after, version);
         displayed["earlyBranch"] = json!(path);
-        displayed
-    }));
+        slate.push(displayed);
+    }
     view["phase"] = json!("question");
     view["question"] = slate[0].clone();
     view["earlyBranch"] = json!(path);
@@ -640,6 +685,7 @@ fn resolved(
     false
 }
 
+#[derive(Clone)]
 struct Question {
     path: String,
     kind: &'static str,
@@ -665,7 +711,7 @@ impl Question {
         }
     }
 
-    fn display(self, s: &AppState, doc: &Value, scope: &str, stamp: &str, observed_after: &str) -> Value {
+    fn display(self, s: &AppState, doc: &Value, scope: &str, stamp: &str, observed_after: &str, branch_version: i64) -> Value {
         let name = basename(&self.path);
         let (prompt, reason) = if self.manual_confirmation {
             (format!("Have you completed the manual backup of {name}?"),
@@ -731,13 +777,9 @@ impl Question {
         let source_fingerprint = filesystem::guard_path(&self.path, &s.volumes, false)
             .ok()
             .map(|(path, _guards)| filesystem::inspect(&path).fingerprint);
-        // A re-read that changed this folder's own listing replaces the question. Changes
-        // deeper inside alter its counts, not what it asks, so a large, busy folder keeps
-        // its question; its counts follow at the next snapshot.
-        let own_listing = s.index.signature(anchor(&self.path, self.kind));
         let id = crate::store::hash(
             format!(
-                "{stamp}|{own_listing:?}|{scope}|{}|{}|{proposed}|{agent_status:?}|{evidence}|{}|{}|{}|{:?}|{source_fingerprint:?}",
+                "{stamp}|{branch_version}|{scope}|{}|{}|{proposed}|{agent_status:?}|{evidence}|{}|{}|{}|{:?}|{source_fingerprint:?}",
                 self.path.to_lowercase(),
                 self.kind,
                 self.files,
@@ -1083,6 +1125,12 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
     // of the scan root covering it, with nothing at or below it waiting to be read.
     // Another folder's inventory, running or paused, does not undo it.
     s.index.set_verify_focus(Some(scope));
+    if !s.monitoring.covers(scope) || s.index.verifying_soon() || s.watcher_fault.lock().map_err(error)?.is_some() {
+        view["phase"] = json!("scanning");
+        view["verifying"] = json!(true);
+        view["scan"]["error"] = json!("Waiting for monitoring and source verification before offering another decision.");
+        return Ok(view);
+    }
     let basis = s.index.scope_basis(&s.index.connect()?, scope)?;
     let Some(basis) = basis else {
         let scoped = scoped || s.index.pending_below(&s.index.connect()?, scope)?;
@@ -1095,23 +1143,6 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         }
         return Ok(view);
     };
-    let skipped_generated = scan["skippedGenerated"].as_u64().unwrap_or(0) > 0;
-    if skipped_generated && s.index.skipped_within(scope, &basis.root)? {
-        view["scan"]["error"] = json!("This folder was skipped as generated. Scan including generated folders to review it.");
-        return Ok(view);
-    }
-    // A question offered from a finished branch while the inventory ran stays offered after
-    // the inventory finishes, until it is answered, skipped, split or its branch changes.
-    let pinned = offered(s, scope)?;
-    if let Some(Offered { branch: Some(branch), path, .. }) = &pinned {
-        let confirmations = crate::manual_backup::ConfirmationCache::default();
-        let (split, deferred) = (saved_paths(doc, "split"), saved_paths(doc, "deferred"));
-        if filesystem::under(branch, scope) && branch_eligible(s, doc, branch, &confirmations, &split, &deferred)
-            && offer_early_branch(s, doc, scope, branch, &scan, slate, limit, &mut view, Some(path), true)? {
-            return Ok(view);
-        }
-    }
-    let prefer = pinned.as_ref().filter(|offered| offered.branch.is_none()).map(|offered| offered.path.as_str());
     let stamp = basis.finished.as_str();
     let monitoring_failed = s
         .watcher_fault
@@ -1131,6 +1162,7 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         return Ok(view);
     }
     let stale = monitoring_failed || unobserved;
+    let skipped_generated = scan["skippedGenerated"].as_u64().unwrap_or(0) > 0;
     if crate::adaptive_review::active(doc) && !monitoring_failed && (skipped_generated || stale) {
         early_questions(s, doc, scope, &scan, slate, limit, &mut view)?;
         if slate.is_empty() {
@@ -1142,23 +1174,42 @@ fn snapshot_inner(s: &AppState, doc: &Value, slate: &mut Vec<Value>, limit: usiz
         view["scan"]["error"] = json!("Source observations changed or monitoring was interrupted after this inventory. Scan this folder again before continuing the interview.");
         return Ok(view);
     }
+    if skipped_generated && s.index.skipped_within(scope, &basis.root)? {
+        view["scan"]["error"] = json!("This folder was skipped as generated. Scan including generated folders to review it.");
+        return Ok(view);
+    }
+    // A question offered from a finished branch while the inventory ran stays offered after
+    // the inventory finishes, until it is answered, skipped, split or its branch changes.
+    let pinned = offered(s, scope)?;
+    if let Some(Offered { branch: Some(branch), path, .. }) = &pinned {
+        let confirmations = crate::manual_backup::ConfirmationCache::default();
+        let (split, deferred) = (saved_paths(doc, "split"), saved_paths(doc, "deferred"));
+        if filesystem::under(branch, scope) && branch_eligible(s, doc, branch, &confirmations, &split, &deferred)
+            && offer_early_branch(s, doc, scope, branch, &scan, slate, limit, &mut view, Some(path), true)? {
+            return Ok(view);
+        }
+    }
+    let prefer = pinned.as_ref().filter(|offered| offered.branch.is_none()).map(|offered| offered.path.as_str());
     let mut inventory = inventory_for(s, scope, &scan, stamp, false)?;
     let (mut questions, mut unavailable, mut busy) = pick_ready(s, doc, &inventory, limit, prefer)?;
-    // Never offer a question from a snapshot older than a change to its own folder.
-    let outdated = |inventory: &Inventory, questions: &[Question]| -> Result<bool, String> {
-        let Some(first) = questions.first() else { return Ok(false) };
-        let changed: Option<String> = s.index.connect()?.query_row("SELECT changed_at FROM directories WHERE path=?1",
-            [anchor(&first.path, first.kind)], |r| r.get(0)).optional().map_err(error)?.flatten();
-        Ok(changed.is_some_and(|changed| changed > inventory.loaded_at))
-    };
-    if outdated(&inventory, &questions)? {
-        inventory = inventory_for(s, scope, &scan, stamp, true)?;
-        (questions, unavailable, busy) = pick_ready(s, doc, &inventory, limit, prefer)?;
-    }
     if questions.is_empty() && busy == 0 {
         questions.extend(pending_question(s, doc, &inventory, &pending));
     }
-    slate.extend(questions.into_iter().map(|question| question.display(s, doc, scope, stamp, stamp)));
+    let mut versions = current_versions(s, &inventory, &questions)?;
+    if versions.is_none() {
+        inventory = inventory_for(s, scope, &scan, stamp, true)?;
+        (questions, unavailable, busy) = pick_ready(s, doc, &inventory, limit, prefer)?;
+        if questions.is_empty() && busy == 0 {
+            questions.extend(pending_question(s, doc, &inventory, &pending));
+        }
+        versions = current_versions(s, &inventory, &questions)?;
+    }
+    if let Some(versions) = versions {
+        slate.extend(questions.into_iter().zip(versions).map(|(question, version)|
+            question.display(s, doc, scope, stamp, stamp, version)));
+    } else {
+        busy += 1;
+    }
     view["phase"] = json!(if !slate.is_empty() {
         "question"
     } else if busy > 0 {
@@ -1344,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_deep_inside_a_large_folder_keeps_its_question() {
+    fn a_deep_change_requires_a_new_folder_question() {
         let s = fixture();
         let deep = write(&s, "Work\\Child\\Deeper\\data.txt");
         scope_and_inventory(&s, "Work");
@@ -1353,10 +1404,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&deep, "changed far below").unwrap();
         watched(&s, &deep, "modified");
-        assert_eq!(current(&s)["question"]["id"], question["id"], "a re-read due two levels down does not hold it");
+        assert_ne!(current(&s)["question"]["id"], question["id"]);
+        assert!(edit(&s, "answer-before-reread", answer(&question, "erase")).is_err());
         assert_eq!(reread_due(&s), 1);
-        assert_eq!(current(&s)["question"]["id"], question["id"], "the folder's own listing is unchanged");
-        edit(&s, "answer-work", answer(&question, "last-moment")).unwrap();
+        let fresh = current(&s)["question"].clone();
+        assert_ne!(fresh["id"], question["id"]);
+        assert_eq!(edit(&s, "answer-stale", answer(&question, "last-moment")).unwrap_err(), QUESTION_CHANGED);
+        edit(&s, "answer-work", answer(&fresh, "last-moment")).unwrap();
     }
 
     #[test]

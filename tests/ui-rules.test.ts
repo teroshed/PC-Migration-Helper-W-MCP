@@ -195,8 +195,10 @@ test('entries with an unsupported name cannot be marked, group-selected, preview
 test('Migrate now suffix states only the copy state the backend reported', () => {
   assert.deepEqual(migrateNowCopySuffix('pending'), { suffix: ' · pending', tooltip: null });
   const checked = migrateNowCopySuffix('checked');
-  assert.equal(checked.suffix, ' · copy checked');
-  assert.equal(checked.tooltip, 'A copy pass over this mark finished with no failures. Entries skipped on purpose (links, cloud-only files, app files) are listed in that pass\'s log.');
+  assert.equal(checked.suffix, ' · checked in last pass');
+  assert.match(checked.tooltip ?? '', /Later edits at the destination need a fresh comparison/);
+  assert.match(migrateNowCopySuffix('incomplete').suffix, /incomplete/);
+  assert.match(migrateNowCopySuffix('policy-gaps').suffix, /skipped items/);
   assert.deepEqual(migrateNowCopySuffix(undefined), { suffix: '', tooltip: null });
 });
 

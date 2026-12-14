@@ -1,3 +1,4 @@
+import { startVisiblePolling } from './visible-polling';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronLeft, ChevronRight, Folder, ShieldCheck, TriangleAlert } from 'lucide-react';
@@ -102,9 +103,8 @@ export function MirrorReview({ currentPath, instanceId, enabled, controlRef, onN
       running = true;
       void readStatus().catch(() => {}).finally(() => { running = false; });
     }
-    poll();
-    const interval = setInterval(poll, 1300);
-    return () => { live.current = false; newestStatus.current++; clearInterval(interval); };
+    const stopPolling = startVisiblePolling(poll, 1300);
+    return () => { live.current = false; newestStatus.current++; stopPolling(); };
   }, [instanceId]);
 
   useEffect(() => {

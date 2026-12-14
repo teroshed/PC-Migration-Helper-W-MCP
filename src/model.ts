@@ -67,7 +67,7 @@ interface RollupCoverage {
 }
 type Rollup = { childCount: number; coverage?: RollupCoverage } &
   ({ kind: 'unanimous'; status: Status } | { kind: 'mixed' } | { kind: 'unknown' });
-export type CopyState = 'checked' | 'pending';
+export type CopyState = 'checked' | 'pending' | 'incomplete' | 'recheck-required' | 'checking' | 'policy-gaps';
 export interface Effective {
   status: Status;
   own: boolean;
@@ -240,7 +240,7 @@ export function parseEffective(value: unknown): Effective {
   const rollup = parseRollup(v.rollup);
   return { status: v.status, own: v.own, stale: v.stale, mixed: v.mixed, inheritedFrom: typeof v.inheritedFrom === 'string' ? v.inheritedFrom : null, originalStatus: typeof v.originalStatus === 'string' ? v.originalStatus : null, rollup,
     ...(v.manualEvidence === 'mirror-verified' ? { manualEvidence: v.manualEvidence } : {}),
-    ...(v.copyState === 'checked' || v.copyState === 'pending' ? { copyState: v.copyState } : {}) };
+    ...(v.copyState === 'checked' || v.copyState === 'pending' || v.copyState === 'incomplete' || v.copyState === 'recheck-required' || v.copyState === 'checking' || v.copyState === 'policy-gaps' ? { copyState: v.copyState } : {}) };
 }
 export function parseListing(value: unknown): Listing {
   const v = record(value);

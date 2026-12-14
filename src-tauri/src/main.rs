@@ -22,6 +22,7 @@ mod review;
 mod rollup;
 mod store;
 mod ui_control;
+mod wal_maintenance;
 mod watcher;
 
 use filesystem::{Entry, Volume};
@@ -112,28 +113,33 @@ fn ensure_watcher(state: &AppState) {
     let index = state.index.clone();
     let fault = state.watcher_fault.clone();
     let monitoring = state.monitoring.clone();
-    let callback = Arc::new(move |event: watcher::WatchEvent| {
-        let result = match event {
-            // The folder is marked for re-reading before the change is recorded, so
-            // no reader sees the change without the pending re-read.
-            watcher::WatchEvent::Changed {
-                root: _,
-                path,
-                kind,
-            } => index.note_change(&path).and_then(|()| audit.record_watch_change(&path, kind.as_str())),
-            // Monitoring continues after an overflow: check the folders again in the
-            // background instead of requiring a new inventory.
-            watcher::WatchEvent::RescanRequired { root, reason } => {
-                audit.record_watch_gap(&root, &reason).map(|()| index.mark_unverified_in_background(root))
+    let callback = Arc::new(move |events: Vec<watcher::WatchEvent>| {
+        let mut changes = Vec::new();
+        let mut failures = Vec::new();
+        for event in events {
+            match event {
+                watcher::WatchEvent::Changed { path, kind, .. } => changes.push((path, kind.as_str().to_owned())),
+                watcher::WatchEvent::RescanRequired { root, reason } => {
+                    match audit.record_watch_gap(&root, &reason) {
+                        Ok(()) => if let Err(problem) = index.mark_unverified_in_background(root) { failures.push(problem); },
+                        Err(problem) => failures.push(problem),
+                    }
+                }
+                watcher::WatchEvent::Unavailable { root, reason } => {
+                    monitoring.stopped(&root);
+                    if let Err(problem) = audit.record_watch_gap(&root, &reason) { failures.push(problem); }
+                }
             }
-            watcher::WatchEvent::Unavailable { root, reason } => {
-                monitoring.stopped(&root);
-                audit.record_watch_gap(&root, &reason)
-            }
-        };
-        if let Err(problem) = result {
+        }
+        if !changes.is_empty() {
+            let paths = changes.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+            // Both writes are attempted independently; a failure in either retains a gap.
+            if let Err(problem) = index.note_changes(&paths) { failures.push(problem); }
+            if let Err(problem) = audit.record_watch_changes(&changes) { failures.push(problem); }
+        }
+        if !failures.is_empty() {
             if let Ok(mut retained) = fault.lock() {
-                *retained = Some(format!("Some directory-change observations could not be recorded: {problem}. A fresh checksum pass is required."));
+                *retained = Some(format!("Some directory-change observations could not be recorded: {}. A fresh checksum pass is required.", failures.join("; ")));
             }
         }
     });
@@ -157,7 +163,7 @@ fn ensure_watcher(state: &AppState) {
     state.monitoring.starting();
     // Throwaway folders are filtered at the source too; their events are never recorded.
     let unwatched = state.exclusions.iter().cloned().chain(state.audit.change_log_exclusions()).collect();
-    match watcher::start(roots.clone(), unwatched, callback) {
+    match watcher::start_batched(roots.clone(), unwatched, callback) {
         Ok(handle) => {
             *running = Some(handle);
             if prior_observations {
@@ -165,8 +171,8 @@ fn ensure_watcher(state: &AppState) {
                     // Recorded first, so the check queued next always postdates it.
                     let verify_root = root.clone();
                     let recorded = state.audit.record_watch_gap(&root, "The app was closed or directory monitoring was reconnected. Changes during that interval were not observed. The app re-reads the folders of \"Already on F:\" and manual-confirmed marks below this root in the background; a mark returns once everything the app reads in its folder is unchanged since the app re-read that folder after you confirmed it, or after a checksum comparison finds no change. A mark confirmed so shortly before this interval that the app had not finished re-reading its folder stays in Needs attention until you confirm it again. Generated folders the app does not read (node_modules, caches, build output) are not part of this check; only their presence and their own entry in the parent folder are compared. A changed or unreadable folder stays in Needs attention. The inventory's folders below this root are read again in the background and compared; the interview uses each branch once its folders are checked.");
-                    match recorded {
-                        Ok(()) => state.index.mark_unverified_in_background(verify_root),
+                    match recorded.and_then(|()| state.index.mark_unverified_in_background(verify_root)) {
+                        Ok(()) => {},
                         Err(problem) => if let Ok(mut fault) = state.watcher_fault.lock() { *fault = Some(problem); },
                     }
                 }
@@ -183,6 +189,12 @@ fn ensure_watcher(state: &AppState) {
             }
         }
     }
+}
+
+fn read_document<T>(s: &AppState, read: impl FnOnce(&Value) -> T) -> Result<T, String> {
+    let store = s.store.lock().map_err(error)?;
+    store.as_ref().map(|store| read(&store.doc))
+        .ok_or_else(|| s.startup_problem.clone().unwrap_or_else(|| "Data unavailable".into()))
 }
 
 fn document(s: &AppState) -> Result<Value, String> {
@@ -258,7 +270,7 @@ fn recorded_effective_cached(
                         })
                 })
                 || decision["decidedAt"].as_str().is_some_and(|date| {
-                    !manual_backup::unchanged_since(s, &e.path, e.kind == "folder", date)
+                    !manual_backup::unchanged_since(s, &e.path, e.kind == "folder", date, decision["snapshot"]["ntfsChangeTime"].as_str().and_then(|t| t.parse().ok()))
                 });
             if stale {
                 status = "attention";
@@ -326,9 +338,9 @@ fn effective_cached(
     if decision["status"] == "migrate-now" {
         let checked = governing
             .and_then(|path| filesystem::locate(&path, &s.volumes).ok())
-            .and_then(|(_, _, key)| confirmations.copy_checked(s, doc, &key));
+            .and_then(|(_, _, key)| confirmations.copy_state(s, doc, &key));
         if let Some(checked) = checked {
-            decision["copyState"] = json!(if checked { "checked" } else { "pending" });
+            decision["copyState"] = json!(checked);
         }
     }
     decision
@@ -352,9 +364,13 @@ fn matches_review_filter(decision: &Value, filter: &str) -> bool {
     }
 }
 
-fn boot(s: &AppState) -> Value {
+fn boot(s: &AppState) -> Value { boot_since(s, None) }
+
+fn boot_since(s: &AppState, known_revision: Option<u64>) -> Value {
     let mut result = match s.store.lock() {
         Ok(lock) => match lock.as_ref() {
+            Some(store) if known_revision.is_some() && store.problem.is_none()
+                && store.doc["revision"].as_u64() == known_revision => json!({"unchanged":true}),
             Some(store) => {
                 json!({"document":store.doc,"volumes":s.volumes,"dataPath":s.data_path,"fixture":s.fixture,"problem":store.problem,"recoveryAvailable":store.can_recover()})
             }
@@ -373,8 +389,8 @@ fn boot(s: &AppState) -> Value {
     result
 }
 #[tauri::command]
-fn get_boot(state: State<'_, Shared>) -> Value {
-    boot(state.inner())
+fn get_boot(state: State<'_, Shared>, known_revision: Option<u64>) -> Value {
+    boot_since(state.inner(), known_revision)
 }
 
 #[tauri::command]
@@ -771,6 +787,11 @@ fn update_decision_snapshot(
     decision["snapshot"] = json!({"fingerprint":entry.fingerprint,
         "directorySignature":s.index.signature(path),"observedAt":now(),
         "scope":"metadata only; no content/hash verification; descendants not exhaustively checked"});
+    if entry.kind == "file" && matches!(status, "manual-confirmed" | "on-external") {
+        if let Some(time) = manual_backup::file_change_time(std::path::Path::new(path)) {
+            decision["snapshot"]["ntfsChangeTime"] = json!(time.to_string());
+        }
+    }
     decision["verification"] = match status {
         "manual-confirmed" => json!({"kind":"manual-backup-assertion","assertedAt":now(),
             "sourcePath":path,"destination":null,
@@ -1269,8 +1290,9 @@ async fn recover(state: State<'_, Shared>) -> Result<Value, String> {
 }
 
 fn status_service(s: &AppState) -> Result<Value, String> {
+    let (scan, gaps) = s.index.status_with_gaps()?;
     Ok(
-        json!({"scan":s.index.scan_status()?,"gaps":s.index.gaps()?,"decisionCount":document(s)?["decisions"].as_object().map(|m|m.len()).unwrap_or(0),
+        json!({"scan":scan,"gaps":gaps,"decisionCount":read_document(s, |d| d["decisions"].as_object().map_or(0, |marks| marks.len()))?,
             "mirrorEvidenceStamp":s.mirrors.matching_stamp()}),
     )
 }
@@ -1320,7 +1342,9 @@ fn audit_status_service(s: &AppState) -> Result<Value, String> {
     let mut fault = s.watcher_fault.lock().map_err(error)?;
     if let Some(problem) = fault.as_ref() {
         if observation.is_some() && s.audit.record_watch_gap("", problem).is_ok() {
-            *fault = None;
+            let queued = s.volumes.iter().filter(|volume| volume.available)
+                .try_for_each(|root| s.index.mark_unverified_in_background(root.root.clone()));
+            if queued.is_ok() { *fault = None; }
         }
     }
     let mut status = s.audit.status()?;
@@ -1609,6 +1633,12 @@ async fn next_attention(
         .map_err(error)?
 }
 
+#[tauri::command]
+fn show_initialized_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    instance::set_close_listener_ready(true);
+    window.show().map_err(store::error)
+}
+
 fn runtime_path_arg(args: &[String], name: &str) -> Option<PathBuf> {
     let index = args.iter().position(|arg| arg == name)?;
     let path = args
@@ -1651,32 +1681,12 @@ fn main() {
         .map(|path| path.join("runtime"))
         .or(data_directory)
         .unwrap_or_else(|| base.join("runtime"));
-    // One copy per data folder; a second launch brings the first window forward.
-    // Leaked: the lock must outlive the setup closure that uses it.
-    let instance: &'static instance::Instance = match instance::claim(&runtime) {
-        Ok(instance::Claim::Owner(instance)) => Box::leak(Box::new(instance)),
-        Ok(instance::Claim::Taken) => {
-            if !instance::signal_owner(&runtime) {
-                instance::already_open_notice(&runtime);
-            }
-            std::process::exit(0);
-        }
-        Err(problem) => {
-            eprintln!("{problem}");
-            std::process::exit(2);
-        }
-    };
     let data_path = fixture
         .as_ref()
         .map(|path| path.join("data.json"))
         .or(journal)
         .unwrap_or_else(|| runtime.join("migration_master_data.json"));
     let roots = filesystem::volumes(fixture.as_ref().map(|p| p.join("source")).as_deref());
-    let opened = Store::open(data_path.clone(), &roots[0].root);
-    let (store, problem) = match opened {
-        Ok(s) => (Some(s), None),
-        Err(e) => (None, Some(e)),
-    };
     let namespace = store::hash(
         roots
             .iter()
@@ -1685,30 +1695,47 @@ fn main() {
             .join("|")
             .as_bytes(),
     );
-    let cache_runtime = if store.is_some() {
-        runtime.clone()
-    } else {
-        runtime.join(format!("blocked-instance-{}", std::process::id()))
-    };
-    let index = Index::open(cache_runtime.join(format!("inventory-{}.sqlite", &namespace[..12])))
-        .expect("Cannot open inventory cache");
-    if let Some(journal) = &store {
-        index.update_priority(&journal.doc, &roots);
-    }
+    let cache_runtime = runtime.clone();
+    let inventory_path = runtime.join(format!("inventory-{}.sqlite", &namespace[..12]));
+    let audit_path = runtime.join(format!("audit-{}.sqlite", &namespace[..12]));
     let exclusions = vec![
         cache_runtime.to_string_lossy().to_string(),
         data_path.with_extension("*").to_string_lossy().to_string(),
         executable.to_string_lossy().to_string(),
     ];
-    let audit = audit::Audit::open(
-        cache_runtime.join(format!("audit-{}.sqlite", &namespace[..12])),
-        namespace,
-        exclusions.clone(),
-    )
-    .expect("Cannot open checksum index");
-    audit
-        .set_volumes(roots.clone())
-        .expect("Cannot configure source volume identities");
+    let (instance, store, index, audit) = loop {
+        let instance = match instance::claim(&runtime) {
+            Ok(instance::Claim::Owner(instance)) => instance,
+            Ok(instance::Claim::Taken) => {
+                if !instance::signal_owner(&runtime) {
+                    instance::already_open_notice(&runtime);
+                }
+                std::process::exit(0);
+            }
+            Err(problem) => {
+                instance::startup_notice(&problem);
+                return;
+            }
+        };
+        let open = || -> Result<_, String> {
+            let store = Store::open(data_path.clone(), &roots[0].root)
+                .map_err(|e| format!("Could not open the decision journal at {}.\n{e}", data_path.display()))?;
+            let index = Index::open(inventory_path.clone())
+                .map_err(|e| format!("Could not open the inventory database at {}.\n{e}", inventory_path.display()))?;
+            index.update_priority(&store.doc, &roots);
+            let audit = audit::Audit::open(audit_path.clone(), namespace.clone(), exclusions.clone())
+                .map_err(|e| format!("Could not open the checksum database at {}.\n{e}", audit_path.display()))?;
+            audit.set_volumes(roots.clone())?;
+            Ok((store, index, audit))
+        };
+        match open() {
+            Ok((store, index, audit)) => break (instance, store, index, audit),
+            Err(problem) => {
+                drop(instance);
+                if !instance::retry_startup(&problem) { return; }
+            }
+        }
+    };
     let (change_log, change_log_problem) =
         audit::change_log_exclusions(&cache_runtime.join(audit::CHANGE_LOG_SETTINGS), &roots);
     audit.set_change_log_exclusions(change_log, change_log_problem);
@@ -1717,13 +1744,14 @@ fn main() {
         exclusions.clone(),
         fixture.is_some(),
     );
+    copy_queue.attach_audit(audit.clone());
     let state = Arc::new(AppState {
         // Closing the window hides it to the tray; Exit is in the tray menu.
         // `--no-tray` restores close-means-exit. `--background` and
         // `--fixture-tray` are accepted for older shortcuts and scripts.
         background: background::Control::new(!args.iter().any(|arg| arg == "--no-tray")),
-        store: Mutex::new(store),
-        startup_problem: problem,
+        store: Mutex::new(Some(store)),
+        startup_problem: None,
         volumes: roots,
         index,
         audit,
@@ -1763,6 +1791,7 @@ fn main() {
             ensure_watcher(&state);
             if healthy_owner(&state).is_ok() {
                 state.index.start_change_refresher(state.volumes.clone());
+                wal_maintenance::start(&state);
             }
             manual_backup::start_recheck(&state);
             let title = if fixture.is_some() {
@@ -1775,20 +1804,31 @@ fn main() {
                 &app.config().app.windows[0],
             )?
             .title(title)
+            .visible(false)
             .data_directory(cache_runtime.join("webview"));
             let builder = if compact_window {
                 builder.inner_size(940.0, 640.0)
             } else {
                 builder
             };
-            builder.build()?;
+            let creation_guard = instance::WindowCreationGuard::install()?;
+            let window = builder.on_page_load(|_, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    instance::set_close_listener_ready(false);
+                }
+            }).build()?;
+            instance::guard_starting_window(&window)?;
+            drop(creation_guard);
             background::setup(app.handle(), &state);
             let handle = app.handle().clone();
             instance.listen(move || {
+                // The startup page shows itself once it can handle a close safely.
+                if !instance::close_listener_ready() { return; }
                 if let Err(problem) = background::show(&handle) {
                     eprintln!("Could not show the window for a second launch: {problem}");
                 }
             });
+            tauri::Manager::manage(app, instance);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1800,11 +1840,13 @@ fn main() {
             background::background_confirm_exit,
             ui_control::report_ui_state,
             ui_control::poll_ui_commands,
+            ui_control::ui_pulse,
             ui_control::validate_auto_copy,
             ui_control::begin_ui_session,
             agent_approval::list_agent_approvals,
             agent_approval::resolve_agent_approval,
             get_boot,
+            show_initialized_window,
             assistance::get_assisted_review,
             adaptive_review::get_adaptive_question_packet,
             ez_tdsh::ez_tdsh_status,
@@ -2383,13 +2425,13 @@ mod tests {
             s.index.refresh(&work.to_string_lossy(), &s.volumes, None, false).unwrap();
             assert_eq!(effective_status(&s, &work), "attention",
                 "{status}: a subfolder not re-observed after the gap leaves it unproven");
-            observe_tree(&s, &work);
+            manual_backup::recheck_now(&s);
             assert_eq!(effective_status(&s, &work), status,
                 "{status}: an unchanged re-observation of the whole folder restores the mark");
 
             restart_gap(&s);
             assert_eq!(effective_status(&s, &work), "attention", "{status}: a second gap needs a second check");
-            observe_tree(&s, &work);
+            manual_backup::recheck_now(&s);
             assert_eq!(effective_status(&s, &work), status, "{status}");
         }
     }
@@ -2450,6 +2492,21 @@ mod tests {
     }
 
     #[test]
+    fn restoring_last_write_time_after_an_offline_edit_requires_review() {
+        for status in ASSERTIONS {
+            let (s, directory) = asserted_work(status);
+            let path = directory.join("Child").join("kept.txt");
+            restart_gap(&s);
+            let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::write(&path, b"DIFF").unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+            manual_backup::recheck_now(&s);
+            assert_eq!(effective_status(&s, &directory), "attention", "{status}");
+        }
+    }
+
+    #[test]
     fn backup_confirmations_need_live_monitoring_of_their_root() {
         for status in ASSERTIONS {
             let (s, work) = asserted_work(status);
@@ -2459,6 +2516,7 @@ mod tests {
             assert_eq!(effective_status(&s, &work), "attention",
                 "{status}: while monitoring is down the unobserved interval is still open");
             s.monitoring.starting();
+            manual_backup::recheck_now(&s);
             assert_eq!(effective_status(&s, &work), status, "{status}");
         }
     }
@@ -2516,14 +2574,14 @@ mod tests {
 
         // A child exception changes the parent mark's pass signature.
         apply(&s, "erase-child", json!({"type":"classify","path":child.to_string_lossy(),"status":"erase"}));
-        assert_eq!(copy_state(&s, &work), "pending");
+        assert_eq!(copy_state(&s, &work), "recheck-required");
         assert!(copy_state(&s, &child).is_null(), "only Migrate now entries carry a copy state");
         assert!(details_service(&s, child.to_string_lossy().into_owned()).unwrap()["effective"]
             .get("copyState").is_none());
     }
 
     #[test]
-    fn a_copy_pass_with_a_real_failure_leaves_the_mark_pending() {
+    fn a_copy_pass_with_a_real_failure_leaves_the_mark_incomplete() {
         let s = fixture();
         let work = PathBuf::from(&s.volumes[0].root).join("Work");
         std::fs::write(work.join("keep.txt"), b"source").unwrap();
@@ -2533,7 +2591,7 @@ mod tests {
         apply(&s, "copy-work", json!({"type":"classify","path":work.to_string_lossy(),"status":"migrate-now"}));
         let pass = run_copy_pass(&s);
         assert_eq!(pass["failed"], 1, "{pass}");
-        assert_eq!(copy_state(&s, &work), "pending");
+        assert_eq!(copy_state(&s, &work), "incomplete");
     }
 
     #[test]
@@ -2650,9 +2708,9 @@ mod tests {
             assert_eq!(effective_status(&s, &scratch), "attention",
                 "{status}: a folder whose changes are not logged is never treated as monitored");
             assert_eq!(document(&s).unwrap()["decisions"][filesystem::identify(&scratch.to_string_lossy(), &s.volumes).unwrap().2]["status"], status);
-            // The accepted consequence: a change inside the excluded folder does not flag its parent.
+            // The assertion covers an unmonitored descendant. Its saved decision remains available.
             s.audit.record_watch_change(&scratch.join("kept.txt").to_string_lossy(), "modified").unwrap();
-            assert_eq!(effective_status(&s, &work), status, "{status}");
+            assert_eq!(effective_status(&s, &work), "attention", "{status}");
         }
     }
 
@@ -2739,7 +2797,7 @@ mod tests {
             wait_recheck(&s);
             assert_eq!(effective_status(&s, &work), "attention", "{status}: change while closed, re-check");
 
-            // While closed, same size and time: only a checksum pass can see it.
+            // Restoring size and last-write time still leaves an NTFS change-time difference.
             let (s, work) = edited_and_reconfirmed(status);
             audit_control_service(&s, "start", "all", None).unwrap();
             wait_audit(&s);
@@ -2756,7 +2814,7 @@ mod tests {
                 .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
             manual_backup::start_recheck(&s);
             wait_recheck(&s);
-            assert_eq!(effective_status(&s, &work), status, "{status}: metadata alone cannot see it");
+            assert_eq!(effective_status(&s, &work), "attention", "{status}: NTFS detected the offline edit");
             audit_control_service(&s, "start", "all", None).unwrap();
             wait_audit(&s);
             assert_eq!(effective_status(&s, &work), "attention", "{status}: the digest changed after the gap");
@@ -3197,6 +3255,8 @@ mod tests {
         )
         .unwrap();
         audit.set_volumes(volumes.clone()).unwrap();
+        let copy_queue = copy_queue::CopyQueue::new(root.join("copy-receipts.sqlite"), Vec::new(), true);
+        copy_queue.attach_audit(audit.clone());
         AppState {
             background: background::Control::new(false),
             store: Mutex::new(Some(
@@ -3222,11 +3282,7 @@ mod tests {
             adaptive: adaptive_review::Runtime::default(),
             mirrors: mirror_service::Runtime::default(),
             approvals: agent_approval::Approvals::default(),
-            copy_queue: copy_queue::CopyQueue::new(
-                root.join("copy-receipts.sqlite"),
-                Vec::new(),
-                true,
-            ),
+            copy_queue,
             copy_control: Mutex::new(()),
             copy_inspection_only: false,
         }

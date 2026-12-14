@@ -209,7 +209,11 @@ export function describeOperation(operation: Operation, statusLabel: (status: st
 export const LINK_NOT_COPIED_TOOLTIP = 'Links and junctions are not followed or copied. This one is listed in the copy pass log as skipped.';
 export function migrateNowCopySuffix(copyState: CopyState | undefined, context?: { kind?: string; inheritedFrom?: string | null }): { suffix: string; tooltip: string | null } {
   if (context?.kind === 'link' && context.inheritedFrom) return { suffix: ' · link, not copied', tooltip: LINK_NOT_COPIED_TOOLTIP };
-  if (copyState === 'checked') return { suffix: ' · copy checked', tooltip: 'A copy pass over this mark finished with no failures. Entries skipped on purpose (links, cloud-only files, app files) are listed in that pass\'s log.' };
+  if (copyState === 'checked') return { suffix: ' · checked in last pass', tooltip: 'The last pass checked this mark. Later edits at the destination need a fresh comparison. Use a manual copy pass before retiring the source.' };
+  if (copyState === 'policy-gaps') return { suffix: ' · skipped items', tooltip: 'Some items were excluded by copy policy. Review the skipped paths before relying on this copy.' };
+  if (copyState === 'checking') return { suffix: ' · checking', tooltip: 'A copy or comparison is in progress. The result is pending.' };
+  if (copyState === 'incomplete') return { suffix: ' · incomplete copy', tooltip: 'The latest copy attempt left work unresolved. Review the copy issues and retry.' };
+  if (copyState === 'recheck-required') return { suffix: ' · recheck needed', tooltip: 'The previous pass cannot establish current coverage. Run a fresh copy check.' };
   if (copyState === 'pending') return { suffix: ' · pending', tooltip: null };
   return { suffix: '', tooltip: null };
 }

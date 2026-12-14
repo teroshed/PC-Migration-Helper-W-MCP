@@ -177,7 +177,7 @@ a finished branch while inventory continues. After the inventory completes,
 it can refresh a small branch in place if observations are stale. Source
 changes while the app runs are re-read folder by folder in the background; a
 question whose own folder changed is replaced, and a packet prepared before a
-change to the scope's own listing is refused as stale. After a restart the
+change to the folder or a descendant it covers is refused as stale. After a restart the
 app checks every folder again in the background instead of asking for a new
 inventory; packets are prepared once the scope is checked. See
 [PERFORMANCE.md](PERFORMANCE.md#one-shared-inventory-change-only-re-reads).

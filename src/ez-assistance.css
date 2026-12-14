@@ -1,14 +1,14 @@
 .modal.ez-modal {
-  width: min(900px, calc(100vw - 28px));
-  height: min(720px, calc(100vh - 28px));
-  max-height: calc(100vh - 28px);
+  width: min(900px, calc((100vw - 28px) / var(--ez-root-zoom, 1)));
+  height: min(720px, calc((100vh - 28px) / var(--ez-root-zoom, 1)));
+  max-height: calc((100vh - 28px) / var(--ez-root-zoom, 1));
 }
 
 .ez-modal .modal-header { padding: 10px 16px; }
 .ez-modal .modal-body { display: flex; flex: 1; min-height: 0; padding: 0; overflow: auto; }
 .ez-review {
   display: grid;
-  grid-template-rows: auto minmax(100px, 1fr) auto auto auto;
+  grid-template-rows: auto minmax(210px, 1fr) auto auto auto;
   grid-auto-rows: auto;
   align-content: start;
   gap: 9px;
@@ -28,8 +28,8 @@
 .ez-feedback button { margin-left: 8px; }
 .ez-subject, .ez-wait { grid-row: 2; min-height: 100px; }
 .ez-feedback + .ez-subject, .ez-feedback + .ez-wait { grid-row: auto; }
-.ez-review:has(.ez-feedback) { grid-template-rows: auto auto minmax(100px, 1fr) auto auto auto; }
-.ez-subject { display: flex; min-width: 0; gap: 10px; }
+.ez-review:has(.ez-feedback) { grid-template-rows: auto auto minmax(210px, 1fr) auto auto auto; }
+.ez-subject { display: flex; min-width: 0; min-height: 210px; gap: 10px; }
 .ez-identity {
   display: flex;
   flex: 0 0 clamp(132px, 21%, 190px);
@@ -111,7 +111,7 @@
 .ez-choice:has(input:checked) { border-color: currentColor; }
 .ez-choice:has(input:focus-visible) { outline: 2px solid #aecaef; outline-offset: 2px; }
 .ez-choice:has(input:disabled) { cursor: default; opacity: .74; }
-.ez-choice input { margin: 0; accent-color: #aecaef; }
+.ez-choice input { margin: 0; accent-color: #aecaef; scroll-margin-block-end: 90px; }
 .ez-choice small { color: #d3e3fa; font-size: 10px; }
 .ez-wait { display: grid; place-content: center; justify-items: center; gap: 6px; text-align: center; color: #b0c3df; }
 .ez-wait h3 { max-width: 100%; overflow-wrap: anywhere; }
@@ -130,7 +130,7 @@
   .ez-modal .modal-header, .ez-review { padding-inline: 9px; }
   .ez-identity { flex-basis: 115px; }
   .ez-identity svg { width: 34px; height: 34px; }
-  .ez-choice small { display: none; }
+
 }
 
 @media (max-height: 560px) {
@@ -145,3 +145,14 @@
 .ez-question-changed { color: #f0d29f; background: #362e22; border-color: #6c5a3a; }
 .ez-inside-note { color: #f0d29f; font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
 .ez-saved-note { color: #b8e0c8; overflow-wrap: anywhere; }
+
+/* Keep the question identity readable and keyboard reachable, including long paths. */
+.ez-full-path { flex: 0 0 auto; width: 100%; max-height: 5.5em; overflow: auto; overflow-wrap: anywhere;
+  font: 11px/1.3 Consolas, monospace; color: #c3d2e7; user-select: text; }
+.ez-choice-description { display: block; color: #c3d2e7; font-size: 10px; line-height: 1.25; }
+.ez-choice { align-items: flex-start; }
+.ez-choice > small { display: inline; }
+.ez-next-steps { max-width: 100%; display: grid; gap: 5px; overflow-wrap: anywhere; }
+.ez-actions { position: sticky; bottom: 0; z-index: 2; padding: 6px;
+  background: #101d30; border-radius: 7px; flex-wrap: wrap; }
+.ez-actions > span { min-width: 0; }

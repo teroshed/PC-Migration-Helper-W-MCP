@@ -282,6 +282,7 @@ fn describe(s: &AppState, method: &str, params: &Value) -> (String, Vec<String>)
         "control_copy_queue" => (match (params["action"].as_str(), params["mode"].as_str()) {
             (Some("start"), Some("ordered")) => "Start copying in order (all \"Migrate now\" marks)".into(),
             (Some("start"), Some("all")) => "Copy everything (all \"Migrate now\" marks)".into(),
+            (Some("start"), Some("last-moment-batch")) => "Copy all Last Moment marks".into(),
             (Some("start"), Some("last-moment")) =>
                 format!("Start a Last Moment copy of {}", described_path(s, &text(&params["scope"]))),
             (Some("resume"), _) => "Resume the paused copy pass".into(),

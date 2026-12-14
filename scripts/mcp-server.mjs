@@ -55,10 +55,10 @@ register('read_copy_effect_history', 'Read unresolved copy receipts after rollba
   offset:z.number().int().min(0).max(100_000_000).default(0),limit:z.number().int().min(1).max(32).default(20),
   expectedLedgerDigest:sha256,
 }, 'read_copy_effect_history', input=>input);
-register('control_copy_queue', 'Start, pause or resume a guarded copy pass', 'Only on explicit user instruction. Review get_copy_queue and send its exact fences with confirmed:true. all/ordered copy Migrate now only; last-moment requires an explicit scope. Pause requests cancellation, which may still be pending. Resume restarts a paused current-session pass using current guarded marks and receipts. Exact operation-ID retries never relaunch copying. A prior-session job is interrupted/uncertain and needs a fresh confirmed start. Existing different destination content is preserved; no source deletion is available. Start and resume need the user’s approval in the app window. If the result has approvalRequired, nothing ran: ask the user to click Allow once in the PC Migration Helper window, then repeat the identical call with that approvalId.', {
+register('control_copy_queue', 'Start, pause or resume a guarded copy pass', 'Only on explicit user instruction. Review get_copy_queue and send its exact fences with confirmed:true. all/ordered copy Migrate now only. last-moment requires one explicit scope; last-moment-batch copies all Last Moment marks. Manual passes re-read and SHA-256 compare existing eligible files. Pause requests cancellation, which may still be pending. Resume restarts a paused current-session pass using current guarded marks and receipts. Exact operation-ID retries never relaunch copying. A prior-session job is interrupted/uncertain and needs a fresh confirmed start. Existing different destination content is preserved; no source deletion is available. Start and resume need the user’s approval in the app window. If the result has approvalRequired, nothing ran: ask the user to click Allow once in the PC Migration Helper window, then repeat the identical call with that approvalId.', {
   ...write, ...copyFences, approvalId,
   command: z.discriminatedUnion('action', [
-    z.strictObject({ action: z.literal('start'), mode: z.enum(['ordered', 'all', 'last-moment']), scope: path.nullable().default(null) }),
+    z.strictObject({ action: z.literal('start'), mode: z.enum(['ordered', 'all', 'last-moment', 'last-moment-batch']), scope: path.nullable().default(null) }),
     z.strictObject({ action: z.literal('startSeparate'), sourcePath: path, alternateName: z.string().min(1).max(255), expectedConflictFingerprint: sha256 }),
     z.strictObject({ action: z.literal('pause'), expectedJobId: z.string().min(1).max(200) }),
     z.strictObject({ action: z.literal('resume'), expectedJobId: z.string().min(1).max(200) }),
@@ -89,7 +89,8 @@ const uiCommand = z.discriminatedUnion('action', [
     value: z.number().int().min(0).max(1_000_000).optional() }),
   z.strictObject({ action: z.literal('ezReview'),
     mode: z.enum(['close', 'back', 'retry', 'scope', 'tdsh', 'manual', 'cancelTdsh', 'local', 'revalidate',
-      'current', 'pause', 'resume', 'next', 'skip', 'choose', 'scanDetails', 'preview', 'closePreview', 'refreshPreview', 'page']),
+      'current', 'pause', 'resume', 'next', 'skip', 'choose', 'scanDetails', 'preview', 'closePreview', 'refreshPreview', 'page',
+      'correct', 'openCopy', 'restoreDeferred']),
     questionId: sha256.optional(),
     choice: z.enum(['migrate-now', 'last-moment', 'redownload', 'erase', 'on-external', 'manual-pending', 'children', 'compare', 'history']).optional(),
     open: z.boolean().optional(), path: path.optional(),

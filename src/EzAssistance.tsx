@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, ArrowRight, ChevronDown, File, Folder, LoaderCircle, Sparkles } from 'lucide-react';
 import { phaseText, reviewStage, useAssistedInterview, useQuestionChangeGuard } from './Assistance';
-import { scanActionLabel } from './interview-phase';
+import { ezInventoryLabel, scanActionLabel } from './interview-phase';
 import type { Question } from './Assistance';
 import { inventoryProgressLabel } from './assistance-progress';
-import { decisionChoiceLabel } from './classifications';
+import { DESCRIPTIONS, decisionChoiceLabel } from './classifications';
 import { childDecisionNote, choicesFor, staleAnswerNote } from './ez-choices';
 import type { Choice } from './ez-choices';
 import type { FolderReadCache, FolderReadContext } from './folder-read-cache';
@@ -26,13 +26,14 @@ function choiceLabel(choice: Choice): string {
 }
 
 export function EzAssistance({
-  currentPath, revision, scanSignal, readOnly, onEdit, onOpenMirror, onWorking, control,
+  currentPath, revision, scanSignal, readOnly, onEdit, onOpenMirror, onWorking, onCorrect, onOpenCopy, control,
   cache, cacheContext,
 }: {
   currentPath: string; revision: number; scanSignal: string; readOnly: boolean;
   onEdit: (operation: Operation, reviewedRevision: number, bridgeOperationId?: string) => Promise<void>;
   onOpenMirror: (path: string) => void;
   onWorking: (working: boolean) => void;
+  onCorrect?: (path: string) => void; onOpenCopy?: () => void;
   control: UiControlRef; cache: FolderReadCache; cacheContext: FolderReadContext;
 }) {
   const { interview, reading, problem, refresh } = useAssistedInterview(revision, scanSignal);
@@ -53,6 +54,7 @@ export function EzAssistance({
   const [generating, setGenerating] = useState(false);
   const inFlight = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const reviewRoot = useRef<HTMLDivElement>(null);
   const preview = useRef<UiControlRef['current']>(null);
   const past = position === null ? null : history[position];
   const live = interview?.question;
@@ -94,6 +96,18 @@ export function EzAssistance({
   }, []);
 
   useEffect(() => { if (questionId) heading.current?.focus({ preventScroll: true }); }, [questionId]);
+  useEffect(() => {
+    const dialog = reviewRoot.current?.closest<HTMLDialogElement>('dialog');
+    if (!dialog) return;
+    const updateZoom = () => {
+      const zoom = Number.parseFloat(getComputedStyle(document.documentElement).zoom);
+      dialog.style.setProperty('--ez-root-zoom', String(Number.isFinite(zoom) && zoom > 0 ? zoom : 1));
+    };
+    updateZoom();
+    const observer = new MutationObserver(updateZoom);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
+    return () => { observer.disconnect(); dialog.style.removeProperty('--ez-root-zoom'); };
+  }, []);
   useEffect(() => () => { control.current = null; }, [control]);
 
   async function perform(work: () => Promise<void>): Promise<void> {
@@ -230,6 +244,11 @@ export function EzAssistance({
     const mode = command.mode;
     const bridge = typeof request?.operationId === 'string' ? request.operationId : undefined;
     if (mode === 'back') return stepBack();
+    if (mode === 'correct' && past && onCorrect && !working) return onCorrect(past.question.path);
+    if (mode === 'openCopy' && onOpenCopy && !working) return onOpenCopy();
+    if (mode === 'restoreDeferred' && !past && (interview?.deferred ?? 0) > 0) {
+      return perform(() => edit({ type: 'assist', action: 'restore' }, bridge));
+    }
     if ((mode === 'next' || mode === 'skip') && typeof command.questionId === 'string') {
       return advance(mode, command.questionId, command.choice, bridge);
     }
@@ -276,7 +295,7 @@ export function EzAssistance({
   const failAction = (cause: unknown) => setActionError(cause instanceof Error ? cause.message : String(cause));
   const Spotlight = question?.kind === 'folder' ? Folder : File;
 
-  return <div className="ez-review">
+  return <div className="ez-review" ref={reviewRoot}>
     <div className="ez-status" role="status"><strong>{phaseLabel}</strong>
       {savedNote && <span className="ez-saved-note">{savedNote}</span>}
       <span>{ezHandledLabel(handled)}
@@ -291,7 +310,8 @@ export function EzAssistance({
         <div className="ez-identity">
           <span className="ez-kicker" title={scope ?? undefined}>{scope ?? 'Current review'}</span>
           <Spotlight size={48} aria-hidden="true"/>
-          <h3 ref={heading} tabIndex={-1} title={question.path}>{baseName(question.path)}</h3>
+          <h3 ref={heading} tabIndex={-1}>{baseName(question.path)}</h3>
+          <div className="ez-full-path" role="region" aria-label="Full question path" tabIndex={0}>{question.path}</div>
           <span>{question.kind === 'folder' ? question.files.toLocaleString() + ' inventoried files' : readableBytes(question.bytes)}</span>
         </div>
         {question.kind === 'folder' && <EzPreview key={question.id} path={question.path} cache={cache}
@@ -303,7 +323,7 @@ export function EzAssistance({
           {question.providerModel && <span>· tdsh · {question.providerModel}</span>}</strong>
         <p className="ez-prompt">{question.prompt}</p>
         <p className="ez-reason">{question.reason}</p>
-        {past ? <p className="ez-outcome">{past.outcome}</p>
+        {past ? <><p className="ez-outcome">{past.outcome}</p>{onCorrect && <button disabled={working} onClick={() => act('correct')}>Change decision for this path</button>}</>
           : choices.length > 0 && <fieldset className="ez-choices" disabled={locked}>
             <legend className="ez-visually-hidden">Choose what to do</legend>
             {choices.map(choice => <label key={choice}
@@ -311,7 +331,7 @@ export function EzAssistance({
               data-recommended={suggested === choice && question.recommendation !== 'defer'}>
               <input type="radio" name="ez-decision" checked={selected === choice}
                 onChange={() => choose(choice, true)}/>
-              <span>{choiceLabel(choice)}</span>
+              <span>{choiceLabel(choice)}<small className="ez-choice-description">{choice === 'children' ? 'Review entries inside separately' : DESCRIPTIONS[choice]}</small></span>
               {suggested === choice && question.recommendation !== 'defer' &&
                 <small>{question.source === 'codex' ? 'AI suggestion' : 'Suggested'}</small>}
             </label>)}
@@ -328,6 +348,11 @@ export function EzAssistance({
       {scanAction && <button className="primary" disabled={locked}
         onClick={() => { void scan('current', scanAction === 'scan-generated').catch(failAction); }}>{scanActionLabel(scanAction)}</button>}
       {!scope && !reading && <button disabled={locked} onClick={() => act('scope')}>Review this folder</button>}
+      {scope && interview?.phase === 'complete' && <div className="ez-next-steps">
+        <p>{interview.deferred.toLocaleString()} skipped · {interview.manualPending.toLocaleString()} manual backups pending · {interview.gaps.toLocaleString()} coverage gaps</p>
+        {interview.deferred > 0 && <button disabled={locked} onClick={() => act('restoreDeferred')}>Review skipped items</button>}
+        {onOpenCopy && <button disabled={locked} onClick={() => act('openCopy')}>Open copy queue</button>}
+      </div>}
       {adaptive?.phase === 'revalidate' && <button disabled={locked} onClick={() => act('revalidate')}>Revalidate question</button>}
     </div>}
     {providerOptions && <div className="ez-connection" aria-label="Question source">
@@ -342,8 +367,7 @@ export function EzAssistance({
     </div>}
     <section className="ez-scan" aria-label="Background inventory">
       <div className="ez-scan-row">
-        <div><strong>{scanPhase === 'running' ? 'Discovering folders' : scanPhase === 'paused' ? 'Inventory paused'
-          : scanPhase === 'complete' ? 'Inventory finished' : scanPhase === 'error' ? 'Inventory needs attention' : 'Inventory idle'}</strong>
+        <div><strong>{ezInventoryLabel(scanPhase ?? null, interview?.phase, interview?.verifying === true)}</strong>
           {progress && scanPhase && <span>{progress.processed.toLocaleString()} folders{scanPhase === 'running' && ' · ' + progress.workers + ' workers'}</span>}</div>
         <button aria-expanded={scanDetails} aria-controls="ez-scan-details" onClick={() => changeScanDetails(!scanDetails)}>
           Details <ChevronDown size={14} aria-hidden="true"/>

@@ -1,3 +1,4 @@
+import { startVisiblePolling } from './visible-polling';
 import { useEffect, useRef, useState } from 'react';
 import type { FocusEvent as ReactFocusEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -36,13 +37,12 @@ export function NotificationBell({ enabled, unread: nativeUnread, volumes, onNav
   const mounted = useRef(true);
   const pageRequest = useRef(0);
   const focusPreview = useRef(false);
-  const suppressFocusPreview = useRef(false);
   const previewInFlight = useRef(false);
   useEffect(() => { setUnread(nativeUnread); }, [nativeUnread]);
   function clearLeave(): void { if (leaveTimer.current) clearTimeout(leaveTimer.current); leaveTimer.current = null; }
   function hidePreview(restoreFocus = false): void {
     clearLeave(); previewOpen.current = false; setPreview(false); focusPreview.current = false;
-    if (restoreFocus) { suppressFocusPreview.current = true; triggerRef.current?.focus(); }
+    if (restoreFocus) triggerRef.current?.focus();
   }
   function leave(): void {
     clearLeave();
@@ -79,7 +79,7 @@ export function NotificationBell({ enabled, unread: nativeUnread, volumes, onNav
   function openFull(): void {
     hidePreview(); fullOpen.current = true; setOffset(0); setNewAvailable(false); setFull(true);
   }
-  function closeFull(): void { fullOpen.current = false; suppressFocusPreview.current = true; setFull(false); requestAnimationFrame(() => triggerRef.current?.focus()); }
+  function closeFull(): void { fullOpen.current = false; setFull(false); requestAnimationFrame(() => triggerRef.current?.focus()); }
   async function loadPage(pageOffset: number): Promise<void> {
     const request = ++pageRequest.current;
     setLoading(true);
@@ -121,9 +121,8 @@ export function NotificationBell({ enabled, unread: nativeUnread, volumes, onNav
   useEffect(() => {
     mounted.current = true;
     if (!enabled) return;
-    void refreshLatest();
-    const timer = setInterval(() => { void refreshLatest(); }, 2000);
-    return () => { mounted.current = false; clearInterval(timer); clearLeave(); };
+    const stopPolling = startVisiblePolling(() => { void refreshLatest(); }, 2000);
+    return () => { mounted.current = false; stopPolling(); clearLeave(); };
   }, [enabled]);
   useEffect(() => {
     if (!full) return;
@@ -166,7 +165,7 @@ export function NotificationBell({ enabled, unread: nativeUnread, volumes, onNav
   };
   useEffect(() => () => { controlRef.current = null; }, [controlRef]);
   return <>
-    <button ref={triggerRef} className="notification-bell" aria-label={`Notifications, ${unread.toLocaleString()} unread`} aria-haspopup="dialog" aria-expanded={preview || full} aria-controls={full ? 'notifications-dialog' : preview ? 'notifications-preview' : undefined} onPointerEnter={event => { if (event.pointerType !== 'touch') showPreview(); }} onPointerLeave={leave} onFocus={() => { if (suppressFocusPreview.current) { suppressFocusPreview.current = false; return; } showPreview(); }} onBlur={event => { suppressFocusPreview.current = false; blur(event); }} onClick={openFull} onKeyDown={event => { if (event.key === 'ArrowDown') { event.preventDefault(); showPreview(true); } }}><Bell size={18}/>{unread > 0 && <span className="notification-count" aria-hidden="true">{unread > 99 ? '99+' : unread}</span>}</button>
+    <button ref={triggerRef} className="notification-bell" aria-label={`Notifications, ${unread.toLocaleString()} unread`} title="Open notifications; press Down Arrow to preview" aria-haspopup="dialog" aria-expanded={preview || full} aria-controls={full ? 'notifications-dialog' : preview ? 'notifications-preview' : undefined} onPointerEnter={event => { if (event.pointerType !== 'touch') showPreview(); }} onPointerLeave={leave} onBlur={blur} onClick={openFull} onKeyDown={event => { if (event.key === 'ArrowDown') { event.preventDefault(); showPreview(true); } }}><Bell size={18}/>{unread > 0 && <span className="notification-count" aria-hidden="true">{unread > 99 ? '99+' : unread}</span>}</button>
     {preview && !full && createPortal(<div id="notifications-preview" ref={previewRef} role="dialog" aria-label="Recent notifications preview" data-notifications-preview="true" className="notifications-preview" style={position} onPointerEnter={clearLeave} onPointerLeave={leave} onFocus={clearLeave} onBlur={blur}><div className="notifications-preview-heading"><strong>Recent notifications</strong><span>{unread.toLocaleString()} unread</span></div><div className="notifications-list-frame"><div ref={previewListRef} className="notifications-preview-list">{previewFeed?.items.length ? notificationItems(previewFeed.items, true) : <p className="notifications-empty">{problem ?? (previewFeed ? 'No notifications recorded yet.' : 'Reading notifications…')}</p>}</div><OverflowIndicators targetRef={previewListRef} axis="vertical" refreshKey={previewFeed}/></div><div className="notifications-preview-footer"><button onClick={() => void refreshPreview()} title="Refresh the frozen preview list"><RefreshCw size={13}/>{newAvailable ? 'New updates' : 'Refresh'}</button><button onClick={openFull}>View all<ChevronRight size={14}/></button></div></div>, window.document.body)}
     {full && createPortal(<dialog id="notifications-dialog" ref={dialogRef} className="notifications-dialog" aria-label="Notifications" onCancel={event => { event.preventDefault(); closeFull(); }}><div className="notifications-dialog-heading"><div><Bell size={20}/><h2>Notifications</h2><span>{unread.toLocaleString()} unread</span></div><button className="icon-button" aria-label="Close notifications" onClick={closeFull}><X size={19}/></button></div><div className="notifications-dialog-tools"><button disabled={marking || !unread} onClick={() => void markRead(undefined, true)}><CheckCheck size={14}/>{marking ? 'Saving read state…' : 'Mark all read'}</button><button disabled={loading} onClick={() => void loadPage(offset)}><RefreshCw size={14}/>{newAvailable ? 'Refresh · new updates' : 'Refresh'}</button><span>{fullFeed ? `${fullFeed.total.toLocaleString()} recorded` : 'Reading…'}</span></div>{problem && <p className="notifications-problem" role="alert"><TriangleAlert size={15}/>{problem}</p>}<div className="notifications-list-frame notifications-full-frame"><div ref={fullListRef} className="notifications-full-list" aria-busy={loading}>{fullFeed?.items.length ? notificationItems(fullFeed.items) : <p className="notifications-empty">{loading ? 'Reading notifications…' : problem ?? 'No notifications recorded yet. Source audit changes will appear here.'}</p>}</div><OverflowIndicators targetRef={fullListRef} axis="vertical" refreshKey={fullFeed}/></div><div className="notifications-dialog-footer"><span>Read state is saved in the native app.</span><div><button disabled={offset === 0 || loading} onClick={() => setOffset(Math.max(0, offset - 50))}><ChevronLeft size={14}/>Newer</button><span>{Math.floor(offset / 50) + 1} / {Math.max(1, Math.ceil((fullFeed?.total ?? 0) / 50))}</span><button disabled={offset + 50 >= (fullFeed?.total ?? 0) || loading} onClick={() => setOffset(offset + 50)}>Older<ChevronRight size={14}/></button></div></div></dialog>, window.document.body)}
   </>;

@@ -158,12 +158,15 @@ export function useAssistedInterview(revision: number, scanSignal?: string, enab
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let external = false;
+    let inFlight = false;
     setReading(true);
     async function read(): Promise<void> {
+      if (!active || document.hidden || inFlight) return;
+      inFlight = true;
       try {
         const result = parseInterview(await retryBusyRead(() => invoke<unknown>('get_assisted_review'), BUSY_REVIEW_READ));
         if (!active) return;
-        setInterview(result);
+        setInterview(previous => previous && JSON.stringify(previous) === JSON.stringify(result) ? previous : result);
         setProblem(null);
         external = result.adaptive.mode === 'external';
         if (external || result.scanPhase === 'running' || result.phase === 'scanning' || result.phase === 'other-scan') {
@@ -173,11 +176,17 @@ export function useAssistedInterview(revision: number, scanSignal?: string, enab
         if (active) setProblem(error instanceof Error ? error.message : String(error));
         if (active && external) timer = setTimeout(read, 2200);
       } finally {
+        inFlight = false;
         if (active) setReading(false);
       }
     }
+    const visibility = () => {
+      clearTimeout(timer);
+      if (!document.hidden) void read();
+    };
+    document.addEventListener('visibilitychange', visibility);
     void read();
-    return () => { active = false; clearTimeout(timer); };
+    return () => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', visibility); };
   }, [revision, reload, scanSignal, enabled]);
 
   function refresh(): void {

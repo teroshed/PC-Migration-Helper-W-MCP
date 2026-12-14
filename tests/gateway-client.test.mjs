@@ -43,3 +43,31 @@ test('bridge authenticates and fences identity, rereads descriptor, and never re
     await writeFile(file,'invalid descriptor');await assert.rejects(client.call('get_state'),/not ready/);assert.equal(calls,2);
   }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
+
+test('descriptor cache notices rotation and refuses a stale write without replay', async () => {
+  let calls = 0;
+  const server = createServer((req, res) => {
+    calls++;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true, result: { instance: req.headers['x-migration-instance'] } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const dir = await mkdtemp(join(tmpdir(), 'migration-mcp-rotation-'));
+    const file = join(dir, 'gateway.json');
+    const base = { schemaVersion: 1, endpoint: `http://127.0.0.1:${server.address().port}/rpc`, token, instanceId, pid: process.pid };
+    await writeFile(file, JSON.stringify(base));
+    const client = new GatewayClient(file);
+    assert.equal((await client.call('get_state')).instance, instanceId);
+    const replacement = 'next-instance-1234567890';
+    await writeFile(file, JSON.stringify({ ...base, instanceId: replacement, token: 'b'.repeat(64) }));
+    await assert.rejects(client.call('mutate', { expectedInstanceId: instanceId }), /session changed/);
+    assert.equal(calls, 1);
+    assert.equal((await client.call('get_state')).instance, replacement);
+    assert.equal(calls, 2);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

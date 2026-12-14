@@ -310,7 +310,7 @@ fn validate_command_structure(command: &Value) -> Result<(), String> {
         let decision = matches!(choice, Some("migrate-now" | "last-moment" | "redownload" | "erase"
             | "on-external" | "manual-pending" | "children"));
         let valid = match mode {
-            "close" | "back" | "retry" | "scope" | "tdsh" | "manual" | "cancelTdsh" | "local"
+            "close" | "back" | "retry" | "scope" | "tdsh" | "manual" | "cancelTdsh" | "local" | "restoreDeferred" | "openCopy" | "correct"
             | "revalidate" | "current" | "pause" | "resume" => fields.len() == 2,
             "skip" => fields.len() == 3 && question,
             "next" => fields.len() == 4 && question && (decision || matches!(choice, Some("compare" | "history"))),
@@ -793,13 +793,20 @@ fn report_state(state: &AppState, report: Value) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
+pub(crate) fn ui_pulse(state: State<'_, Shared>, report: Value) -> Result<Value, String> {
+    let instance = report["expectedInstanceId"].as_str().ok_or("Missing UI instance")?.to_owned();
+    let session = report["uiSessionId"].as_str().ok_or("Missing UI session")?.to_owned();
+    report_ui_state(state.clone(), report)?;
+    poll_ui_commands(state, instance, session)
+}
+#[tauri::command]
 pub(crate) fn poll_ui_commands(
     state: State<'_, Shared>,
     expected_instance_id: String,
     ui_session_id: String,
 ) -> Result<Value, String> {
     check_instance(&state, &expected_instance_id)?;
-    let revision = crate::document(&state)?["revision"].clone();
+    let revision = crate::read_document(&state, |doc| doc["revision"].clone())?;
     let mut session = state.review.ui.inner.lock().map_err(error)?;
     if session.id != ui_session_id || now() - session.reported_at > FRESH_MS {
         return Err("The UI session is no longer current".into());

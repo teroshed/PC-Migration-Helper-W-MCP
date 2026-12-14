@@ -58,3 +58,10 @@ test('with no further question the review says so', () => {
   assert.equal(interviewPhaseText({ ...base, phase: 'paused', scanPhase: 'paused' }).stage, 'Scan paused');
   assert.equal(interviewPhaseText({ ...base, phase: 'idle', scanPhase: null }).stage, 'Choose a folder');
 });
+
+test('EZ labels completed inventory separately from background review work', async () => {
+  const { ezInventoryLabel } = await import('../src/interview-phase.ts');
+  assert.equal(ezInventoryLabel('complete', 'scanning', true), 'Inventory finished · checking folders after restart');
+  assert.equal(ezInventoryLabel('complete', 'scanning', false), 'Last inventory finished · review still preparing');
+  assert.equal(ezInventoryLabel('complete', 'complete', false), 'Inventory finished');
+});

@@ -13,15 +13,15 @@ use std::{
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo, FileStreamInfo,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationW,
+    GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, SetFileInformationByHandle, DELETE, FILE_BASIC_INFO,
     FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -50,7 +50,7 @@ const SAVE_GAP_WAIT: Duration = Duration::from_secs(5);
 const SAVE_GAP_WAIT: Duration = Duration::from_millis(1000);
 const PAUSED: &str = "Copy paused";
 const CHANGED_SCOPE_PAUSE: &str = "A decision inside this copy changed. Start another pass to use the current marks.";
-const SCOPE: &str = "Copies eligible regular files and empty folders. Each new file's unnamed data stream is checked with SHA-256. A downloaded file's Zone.Identifier (\"from the internet\") label stream is not copied; each file copied without it is counted in zoneLabelsLeftBehind. Files with any other additional stream, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
+const SCOPE: &str = "Copies eligible regular files and empty folders. Manual passes read and compare SHA-256 for the unnamed data stream of each eligible source and destination file. Auto-copy can reuse a matching receipt. A downloaded file's Zone.Identifier (\"from the internet\") label stream is not copied; each file copied without it is counted in zoneLabelsLeftBehind. Files with any other additional stream, links, offline data, and app artifacts are reported as gaps. ACLs, application consistency, and restore usability are outside this copy check.";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +60,8 @@ struct Decision {
     path: String,
     status: String,
     decided_at: Option<String>,
+    #[serde(skip)]
+    relative: String,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -70,9 +72,12 @@ struct Progress {
     mode: Option<String>,
     scope: Option<String>,
     source_revision: Option<u64>,
+    destination_id: Option<String>,
     planned: u64,
     copied: u64,
     skipped: u64,
+    compared_existing: u64,
+    reused_receipts: u64,
     failed: u64,
     skipped_by_policy: u64,
     // Files published in this pass whose source carried only the extra
@@ -101,8 +106,39 @@ pub struct CopyQueue {
     cancel: AtomicBool,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     issue_log: Mutex<Option<File>>,
+    audit: OnceLock<Arc<crate::audit::Audit>>,
+    session: String,
+    source_checks: Mutex<SourceChecks>,
+    reserved_destination_bytes: AtomicU64,
     #[cfg(test)]
     worker_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    destination_capacity_limit: AtomicU64,
+}
+
+#[derive(Default)]
+struct SourceChecks {
+    sequence: i64,
+    changed: std::collections::HashMap<(String, String), bool>,
+}
+
+struct SpaceReservation<'a> {
+    total: &'a AtomicU64,
+    remaining: u64,
+}
+
+impl SpaceReservation<'_> {
+    fn wrote(&mut self, bytes: u64) {
+        let written = self.remaining.min(bytes);
+        self.total.fetch_sub(written, Ordering::SeqCst);
+        self.remaining -= written;
+    }
+}
+
+impl Drop for SpaceReservation<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.remaining, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,31 +158,42 @@ struct ReviewedConflict {
 }
 
 enum WorkPlan {
-    Ordinary { mode: Mode, scope: Option<String> },
+    Ordinary { mode: Mode, scope: Option<String>, resume_from: Option<String> },
     Separate(ConflictPlan),
 }
 
 #[derive(Clone, Copy)]
 enum Mode {
     Ordered,
+    AutoNew,
     All,
     LastMoment,
+    LastMomentBatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingFilePolicy {
+    CompareBytes,
+    ReuseMatchingReceipt,
+    Refuse,
 }
 
 impl Mode {
     fn parse(mode: &str) -> Result<Self, String> {
         match mode {
             "ordered" => Ok(Self::Ordered),
+            "auto-new" => Ok(Self::AutoNew),
             "all" => Ok(Self::All),
             "last-moment" => Ok(Self::LastMoment),
+            "last-moment-batch" => Ok(Self::LastMomentBatch),
             _ => Err("Unknown copy mode".into()),
         }
     }
 
     fn status(self) -> &'static str {
         match self {
-            Self::Ordered | Self::All => "migrate-now",
-            Self::LastMoment => "last-moment",
+            Self::Ordered | Self::All | Self::AutoNew => "migrate-now",
+            Self::LastMoment | Self::LastMomentBatch => "last-moment",
         }
     }
 }
@@ -165,14 +212,25 @@ impl CopyQueue {
             cancel: AtomicBool::new(false),
             worker_handle: Mutex::new(None),
             issue_log: Mutex::new(None),
+            audit: OnceLock::new(),
+            session: hash(format!("{}|{}", std::process::id(), now()).as_bytes()),
+            source_checks: Mutex::new(SourceChecks::default()),
+            reserved_destination_bytes: AtomicU64::new(0),
             #[cfg(test)]
             worker_barrier: Mutex::new(None),
+            #[cfg(test)]
+            destination_capacity_limit: AtomicU64::new(u64::MAX),
         })
+    }
+
+    pub(crate) fn attach_audit(&self, audit: Arc<crate::audit::Audit>) {
+        let _ = self.audit.set(audit);
     }
 
     fn connect(&self) -> Result<Connection, String> {
         let db = Connection::open(&self.database).map_err(error)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+        db.execute_batch("PRAGMA synchronous=NORMAL;").map_err(error)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS receipts(
                 destination TEXT, source TEXT, target TEXT, source_stamp TEXT,
@@ -180,9 +238,20 @@ impl CopyQueue {
                 PRIMARY KEY(destination,source,target));
              CREATE TABLE IF NOT EXISTS passes(
                 destination TEXT, decision TEXT, decided_at TEXT, completed_at TEXT,
-                PRIMARY KEY(destination,decision,decided_at));",
+                PRIMARY KEY(destination,decision,decided_at));
+             CREATE TABLE IF NOT EXISTS copy_attempts(
+                destination TEXT NOT NULL, decision TEXT NOT NULL, signature TEXT NOT NULL,
+                session TEXT NOT NULL, job TEXT NOT NULL, started_at TEXT NOT NULL,
+                state TEXT NOT NULL, completed_at TEXT,
+                PRIMARY KEY(destination,decision,signature));",
         )
         .map_err(error)?;
+        Ok(db)
+    }
+
+    fn connect_writer(&self) -> Result<Connection, String> {
+        let db = self.connect()?;
+        db.pragma_update(None, "journal_mode", "WAL").map_err(error)?;
         Ok(db)
     }
 
@@ -203,30 +272,29 @@ impl CopyQueue {
         let mut migrate_now_count = 0usize;
         let mut last_moment_count = 0usize;
         let mut pending_migrate_now = 0usize;
+        let mut auto_eligible = 0usize;
+        let mut pending_last_moment = 0usize;
         let mut signature = Sha256::new();
+        let source_sequence = self.source_sequence();
         for mark in marks
             .iter()
             .filter(|m| matches!(m.status.as_str(), "migrate-now" | "last-moment"))
         {
-            let completed = completed_at(db.as_ref(), destination, mark, &marks)?;
+            let (state, completed) = self.mark_state(db.as_ref(), document, destination, mark, &marks, source_sequence)?;
             let mut item = serde_json::to_value(mark).map_err(error)?;
-            item["state"] = json!(if completed.is_some() {
-                "previously-checked"
-            } else {
-                "pending"
-            });
+            item["state"] = json!(state);
             item["completedAt"] = json!(completed);
             if mark.status == "migrate-now" {
                 migrate_now_count += 1;
-                pending_migrate_now += usize::from(completed.is_none());
+                pending_migrate_now += usize::from(state != "checked");
+                auto_eligible += usize::from(state == "pending");
                 if migrate_now.len() < PAGE {
                     migrate_now.push(item);
                 }
             } else {
                 last_moment_count += 1;
-                if last_moment.len() < PAGE {
-                    last_moment.push(item);
-                }
+                pending_last_moment += usize::from(state != "checked");
+                last_moment.push(item);
             }
         }
         // Child overrides also change the scope of an existing parent mark.
@@ -238,32 +306,117 @@ impl CopyQueue {
             "destination": destination, "migrateNow": migrate_now, "lastMoment": last_moment,
             "migrateNowCount": migrate_now_count, "lastMomentCount": last_moment_count,
             "pendingMigrateNow": pending_migrate_now, "hasPendingMigrateNow": pending_migrate_now > 0,
+            "autoEligibleMigrateNow": auto_eligible, "pendingLastMoment": pending_last_moment,
             "queueSignature": format!("{:x}", signature.finalize()),
             "status": self.status()?,
         }))
     }
 
-    /// For each Migrate now mark, keyed by decision key: whether it has a recorded
-    /// complete pass for `destination` under its current pass signature, the condition
-    /// `snapshot` reports as "previously-checked". Read-only.
-    pub(crate) fn migrate_now_checked(
+    /// Current presentation for each mark. A check describes a completed pass at a
+    /// point in time; it does not witness the current destination or a usable restore.
+    pub(crate) fn migrate_now_states(
         &self,
         document: &Value,
         volumes: &[Volume],
         destination: &Volume,
-    ) -> Result<std::collections::HashMap<String, bool>, String> {
+    ) -> Result<std::collections::HashMap<String, &'static str>, String> {
         let marks = decisions(document, volumes);
-        let db = if self.database.is_file() {
-            Some(self.connect()?)
-        } else {
-            None
-        };
-        let mut checked = std::collections::HashMap::new();
-        for mark in marks.iter().filter(|m| m.status == "migrate-now") {
-            let completed = completed_at(db.as_ref(), destination, mark, &marks)?;
-            checked.insert(mark.key.clone(), completed.is_some());
+        let db = if self.database.is_file() { Some(self.connect()?) } else { None };
+        let source_sequence = self.source_sequence();
+        marks.iter().filter(|m| m.status == "migrate-now").map(|mark| {
+            let (state, _) = self.mark_state(db.as_ref(), document, destination, mark, &marks, source_sequence)?;
+            Ok((mark.key.clone(), state))
+        }).collect()
+    }
+
+    fn source_sequence(&self) -> Option<i64> {
+        match self.audit.get() {
+            Some(audit) => audit.evidence_sequences().ok().map(|(_, watcher)| watcher),
+            None => Some(0),
         }
-        Ok(checked)
+    }
+
+    fn source_changed_since(&self, path: &str, since: &str, sequence: Option<i64>) -> bool {
+        let Some(audit) = self.audit.get() else { return false; };
+        let Some(sequence) = sequence else { return true; };
+        if audit.change_log_exclusions().iter().any(|excluded| {
+            filesystem::under(path, excluded) || filesystem::under(excluded, path)
+        }) {
+            return true;
+        }
+        let Ok(mut checks) = self.source_checks.lock() else { return true; };
+        if checks.sequence != sequence {
+            checks.changed.clear();
+            checks.sequence = sequence;
+        }
+        *checks.changed.entry((path.into(), since.into()))
+            .or_insert_with(|| audit.watch_changed(path, since).unwrap_or(true))
+    }
+
+    fn mark_state(
+        &self,
+        db: Option<&Connection>,
+        document: &Value,
+        destination: &Volume,
+        mark: &Decision,
+        marks: &[Decision],
+        source_sequence: Option<i64>,
+    ) -> Result<(&'static str, Option<String>), String> {
+        let admission = latest_copy_admission(document, destination, mark);
+        let Some(db) = db else {
+            return Ok((if admission.is_some() { "recheck-required" } else { "pending" }, None));
+        };
+        let signature = pass_signature(mark, marks)?;
+        let mut latest = db.prepare_cached(
+            "SELECT session,job,started_at,state,completed_at FROM copy_attempts
+             WHERE destination=?1 AND decision=?2 AND signature=?3",
+        ).map_err(error)?;
+        let attempt: Option<(String, String, String, String, Option<String>)> = latest.query_row(
+            params![destination.id, mark.key, signature],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).optional().map_err(error)?;
+        if let Some((session, job, started, state, completed)) = attempt {
+            if admission.is_some_and(|(id, requested, auto)| !auto && id != job && requested >= started.as_str()) {
+                return Ok(("recheck-required", completed));
+            }
+            match state.as_str() {
+                "checked" if session == self.session && destination.available => {
+                    // Only indexed source-change evidence is needed for polling. An offline
+                    // interval or read error cannot preserve a fresh-check presentation.
+                    if self.source_changed_since(&mark.path, &started, source_sequence)
+                        || !target_root_is_present(destination, mark)
+                    {
+                        return Ok(("recheck-required", completed));
+                    }
+                    return Ok(("checked", completed));
+                }
+                "checked" => return Ok(("recheck-required", completed)),
+                "checking" if session == self.session => {
+                    let progress = self.progress.lock().map_err(error)?;
+                    if active(&progress.phase) && progress.job_id.as_deref() == Some(job.as_str()) {
+                        return Ok(("checking", completed));
+                    }
+                }
+                "policy-gaps" => return Ok(("policy-gaps", completed)),
+                _ => {}
+            }
+            return Ok(("incomplete", completed));
+        }
+        // A legacy pass only recorded successes (including policy skips). It has
+        // neither a newest-attempt fence nor a basis for current coverage.
+        let legacy = completed_at(Some(db), destination, mark, marks)?;
+        if legacy.is_some() || admission.is_some() {
+            return Ok(("recheck-required", legacy));
+        }
+        // A changed child override creates a different plan signature. Do not
+        // automatically replay an older decision with unresolved effects.
+        let mut earlier = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM copy_attempts WHERE destination=?1 AND decision=?2
+             UNION ALL SELECT 1 FROM passes WHERE destination=?1 AND decision=?2)",
+        ).map_err(error)?;
+        let prior_attempt = earlier.query_row(params![destination.id, mark.key], |row| row.get::<_, bool>(0))
+            .map_err(error)?;
+        Ok((if prior_attempt { "recheck-required" } else { "pending" }, None))
     }
 
     pub fn status(&self) -> Result<Value, String> {
@@ -351,7 +504,7 @@ impl CopyQueue {
                 Some(path)
             }
             (Mode::LastMoment, None) => return Err("Choose a Last Moment path explicitly".into()),
-            (_, Some(_)) => return Err("This copy action uses the full Migrate now queue".into()),
+            (_, Some(_)) => return Err("This copy action uses its full marked queue".into()),
             (_, None) => None,
         };
         if self.status()?["running"] == true {
@@ -369,7 +522,7 @@ impl CopyQueue {
         scope: Option<&str>,
     ) -> Result<Value, String> {
         let job_id = hash(format!("{}|{}|{mode}", std::process::id(), now()).as_bytes());
-        self.start_with_job(document, volumes, destination, mode, scope, &job_id, None)
+        self.start_with_job(document, volumes, destination, mode, scope, &job_id, None, None)
     }
 
     pub fn start_with_job(
@@ -381,11 +534,12 @@ impl CopyQueue {
         scope: Option<&str>,
         job_id: &str,
         launch: Option<mpsc::Receiver<()>>,
+        resume_from: Option<&str>,
     ) -> Result<Value, String> {
         let parsed_mode = Mode::parse(mode)?;
         let scope = self.validate_start_request(&volumes, &destination, mode, scope)?;
         self.start_work(document, volumes, destination, mode, scope.clone(), job_id, launch,
-            WorkPlan::Ordinary { mode: parsed_mode, scope })
+            WorkPlan::Ordinary { mode: parsed_mode, scope, resume_from: resume_from.map(str::to_owned) })
     }
 
     pub(crate) fn preview_conflict(&self, document: &Value, volumes: &[Volume], destination: &Volume,
@@ -423,6 +577,7 @@ impl CopyQueue {
                 mode: Some(mode.into()),
                 scope: scope.clone(),
                 source_revision: document["revision"].as_u64(),
+                destination_id: Some(destination.id.clone()),
                 ..Progress::default()
             };
             let (file, path, problem) = self.begin_issue_log(job_id);
@@ -451,8 +606,8 @@ impl CopyQueue {
                     }
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         match plan {
-                            WorkPlan::Ordinary { mode, scope } =>
-                                queue.run(&document, &volumes, &destination, mode, scope.as_deref()),
+                            WorkPlan::Ordinary { mode, scope, resume_from } =>
+                                queue.run(&document, &volumes, &destination, mode, scope.as_deref(), resume_from.as_deref()),
                             WorkPlan::Separate(plan) =>
                                 queue.run_conflict(&document, &volumes, &destination, &plan),
                         }
@@ -536,10 +691,10 @@ impl CopyQueue {
             progress.planned = 1;
             progress.current_path = Some(expected.source.clone());
         }
-        let db = self.connect()?;
+        let db = self.connect_writer()?;
         let job = Job { rank:0, source:expected.source.clone(), relative:expected.separate_relative.clone(),
             target:expected.separate_relative.to_uppercase(), directory:false };
-        match self.copy_one_with_policy(&db, &job, volumes, destination, true)? {
+        match self.copy_one(&db, &job, volumes, destination, ExistingFilePolicy::Refuse)? {
             Outcome::Published(bytes) => {
                 let mut progress = self.progress.lock().map_err(error)?;
                 progress.copied = 1;
@@ -638,7 +793,67 @@ impl CopyQueue {
         destination: &Volume,
         mode: Mode,
         scope: Option<&str>,
+        resume_from: Option<&str>,
     ) -> Result<(), String> {
+        let marks = decisions(document, volumes);
+        let by_key: std::collections::HashMap<&str, usize> = marks
+            .iter()
+            .enumerate()
+            .map(|(index, mark)| (mark.key.as_str(), index))
+            .collect();
+        let mut db = self.connect_writer()?;
+        let mut auto_new = std::collections::HashSet::new();
+        if matches!(mode, Mode::AutoNew) {
+            let source_sequence = self.source_sequence();
+            let mut was_in_paused_job = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM copy_attempts
+                 WHERE destination=?1 AND decision=?2 AND signature=?3 AND job=?4 AND session=?5 AND state='checking')"
+            ).map_err(error)?;
+            for mark in marks.iter().filter(|mark| mark.status == mode.status()) {
+                let included = if let Some(previous_job) = resume_from {
+                    let signature = pass_signature(mark, &marks)?;
+                    was_in_paused_job.query_row(
+                        params![destination.id, mark.key, signature, previous_job, self.session],
+                        |row| row.get::<_, bool>(0),
+                    ).map_err(error)?
+                } else {
+                    self.mark_state(Some(&db), document, destination, mark, &marks, source_sequence)?.0 == "pending"
+                };
+                if included {
+                    auto_new.insert(mark.key.as_str());
+                }
+            }
+            drop(was_in_paused_job);
+        }
+        let allowed = |mark: &Decision| {
+            mark.status == mode.status() &&
+                (!matches!(mode, Mode::AutoNew) || auto_new.contains(mark.key.as_str()))
+        };
+        let eligible = marks.iter().filter(|m| {
+            allowed(m) && scope.is_none_or(|path| filesystem::under(&m.path, path))
+        });
+        let impacted = marks.iter().filter(|mark| {
+            allowed(mark) && scope.is_none_or(|path| {
+                filesystem::under(&mark.path, path) || filesystem::under(path, &mark.path)
+            })
+        });
+        db.pragma_update(None, "synchronous", "FULL").map_err(error)?;
+        let started = now();
+        let job = self.progress.lock().map_err(error)?.job_id.clone().ok_or("Missing copy job ID")?;
+        let tx = db.transaction().map_err(error)?;
+        for mark in impacted.clone() {
+            let signature = pass_signature(mark, &marks)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO copy_attempts VALUES(?1,?2,?3,?4,?5,?6,'checking',NULL)",
+                params![destination.id, mark.key, signature, self.session, job, started],
+            ).map_err(error)?;
+            tx.execute(
+                "DELETE FROM passes WHERE destination=?1 AND decision=?2 AND decided_at=?3",
+                params![destination.id, mark.key, signature],
+            ).map_err(error)?;
+        }
+        tx.commit().map_err(error)?;
+        db.pragma_update(None, "synchronous", "NORMAL").map_err(error)?;
         let _fixture_guards = if self.fixture {
             let (_, mut guards) = destination_directory(destination, "", true)?;
             for source in volumes {
@@ -648,15 +863,6 @@ impl CopyQueue {
         } else {
             Vec::new()
         };
-        let marks = decisions(document, volumes);
-        let by_key: std::collections::HashMap<&str, usize> = marks
-            .iter()
-            .enumerate()
-            .map(|(index, mark)| (mark.key.as_str(), index))
-            .collect();
-        let eligible = marks.iter().filter(|m| {
-            m.status == mode.status() && scope.is_none_or(|path| filesystem::under(&m.path, path))
-        });
         let mut roots = Vec::<String>::new();
         for mark in eligible.clone() {
             if roots.iter().any(|root| filesystem::under(&mark.path, root)) {
@@ -667,7 +873,7 @@ impl CopyQueue {
         }
         if let Some(path) = scope {
             if nearest(path, volumes, &by_key)
-                .is_some_and(|rank| marks[rank].status == mode.status())
+                .is_some_and(|rank| allowed(&marks[rank]))
             {
                 roots.clear();
                 roots.push(path.into());
@@ -684,7 +890,6 @@ impl CopyQueue {
             .map(|mark| mark.path.to_lowercase())
             .chain(roots.iter().map(|root| root.to_lowercase()))
             .collect();
-        let mut db = self.connect()?;
         db.execute_batch(
             "CREATE TEMP TABLE pending(source TEXT PRIMARY KEY, done INTEGER DEFAULT 0);
              CREATE INDEX temp.pending_open ON pending(done,source);
@@ -711,7 +916,7 @@ impl CopyQueue {
             let tx = db.transaction().map_err(error)?;
             tx.execute("UPDATE pending SET done=1 WHERE source=?1", [&path])
                 .map_err(error)?;
-            if let Err(problem) = self.plan_path(&tx, &path, volumes, &marks, &by_key, mode) {
+            if let Err(problem) = self.plan_path(&tx, &path, volumes, &marks, &by_key, &allowed) {
                 if problem == PAUSED {
                     return Err(problem);
                 }
@@ -733,22 +938,53 @@ impl CopyQueue {
         if matches!(mode, Mode::All) {
             self.copy_parallel(&db, volumes, destination)?;
         } else {
+            let policy = if matches!(mode, Mode::AutoNew) {
+                ExistingFilePolicy::ReuseMatchingReceipt
+            } else {
+                ExistingFilePolicy::CompareBytes
+            };
             self.each_job(&db, |job| {
-                self.copy_job(&db, &job, volumes, destination);
+                self.copy_job(&db, &job, volumes, destination, policy);
                 Ok(())
             })?;
         }
         self.check_cancel()?;
-        if self.progress.lock().map_err(error)?.failed == 0 {
-            let at = now();
-            for mark in eligible {
-                db.execute(
-                    "INSERT OR REPLACE INTO passes VALUES(?1,?2,?3,?4)",
-                    params![destination.id, mark.key, pass_signature(mark, &marks)?, at],
-                )
-                .map_err(error)?;
+        let (failed, skips) = {
+            let progress = self.progress.lock().map_err(error)?;
+            (progress.failed > 0, progress.skipped_by_policy > 0)
+        };
+        let at = now();
+        db.pragma_update(None, "synchronous", "FULL").map_err(error)?;
+        let tx = db.transaction().map_err(error)?;
+        for mark in impacted {
+            let covers_mark = scope.is_none_or(|path| filesystem::under(&mark.path, path));
+            let state = if failed || !covers_mark {
+                "incomplete"
+            } else if skips {
+                "policy-gaps"
+            } else {
+                "checked"
+            };
+            let signature = pass_signature(mark, &marks)?;
+            tx.execute(
+                "UPDATE copy_attempts SET state=?5,completed_at=?6
+                 WHERE destination=?1 AND decision=?2 AND signature=?3 AND job=?4",
+                params![destination.id, mark.key, signature, job, state, at],
+            ).map_err(error)?;
+            // Keep old readers able to see exact completed passes without allowing a
+            // rollback to resurrect a formerly checked scope after an incomplete run.
+            tx.execute(
+                "DELETE FROM passes WHERE destination=?1 AND decision=?2 AND decided_at=?3",
+                params![destination.id, mark.key, signature],
+            ).map_err(error)?;
+            if state == "checked" {
+                tx.execute(
+                    "INSERT INTO passes VALUES(?1,?2,?3,?4)",
+                    params![destination.id, mark.key, signature, at],
+                ).map_err(error)?;
             }
         }
+        tx.commit().map_err(error)?;
         Ok(())
     }
 
@@ -797,7 +1033,7 @@ impl CopyQueue {
                         receive.recv()
                     };
                     let Ok(job) = next else { return };
-                    self.copy_job(&connection, &job, volumes, destination);
+                    self.copy_job(&connection, &job, volumes, destination, ExistingFilePolicy::CompareBytes);
                 });
             }
             drop(receive);
@@ -818,10 +1054,10 @@ impl CopyQueue {
         volumes: &[Volume],
         marks: &[Decision],
         by_key: &std::collections::HashMap<&str, usize>,
-        mode: Mode,
+        allowed: &impl Fn(&Decision) -> bool,
     ) -> Result<(), String> {
         let rank = nearest(path, volumes, by_key)
-            .filter(|&rank| marks[rank].status == mode.status())
+            .filter(|&rank| allowed(&marks[rank]))
             .ok_or("This path no longer has an eligible decision in the captured scope")?;
         if excluded(path, &self.exclusions) {
             return Err(APP_SKIP_PLAN.into());
@@ -855,7 +1091,7 @@ impl CopyQueue {
                 };
                 let child = guarded.join(name).to_string_lossy().into_owned();
                 if nearest(&child, volumes, by_key)
-                    .is_some_and(|rank| marks[rank].status == mode.status())
+                    .is_some_and(|rank| allowed(&marks[rank]))
                 {
                     db.execute("INSERT OR IGNORE INTO pending(source) VALUES(?1)", [&child])
                         .map_err(error)?;
@@ -863,8 +1099,7 @@ impl CopyQueue {
                     // Reach explicit eligible roots beyond an intervening override
                     // without enumerating or copying the excluded branch.
                     for mark in marks.iter().filter(|m| {
-                        m.status == mode.status()
-                            && m.path != child
+                        allowed(m) && m.path != child
                             && filesystem::under(&m.path, &child)
                             && filesystem::under(&m.path, &volume.root)
                     }) {
@@ -918,18 +1153,27 @@ impl CopyQueue {
         }
     }
 
-    fn copy_job(&self, db: &Connection, job: &Job, volumes: &[Volume], destination: &Volume) {
+    fn copy_job(
+        &self, db: &Connection, job: &Job, volumes: &[Volume], destination: &Volume, policy: ExistingFilePolicy,
+    ) {
         if let Ok(mut state) = self.progress.lock() {
             state.current_path = Some(job.source.clone());
         }
         self.leave_gap_for_waiting_save();
-        let result = self.copy_one(db, job, volumes, destination);
+        let result = self.copy_one(db, job, volumes, destination, policy);
         match result {
             Ok(outcome) => {
                 if let Ok(mut state) = self.progress.lock() {
                     match outcome {
                         Outcome::Directory => {}
-                        Outcome::Existing => state.skipped += 1,
+                        Outcome::ExistingCompared => {
+                            state.skipped += 1;
+                            state.compared_existing += 1;
+                        }
+                        Outcome::ExistingReceipt => {
+                            state.skipped += 1;
+                            state.reused_receipts += 1;
+                        }
                         Outcome::Published(bytes) => {
                             state.copied += 1;
                             state.bytes_copied += bytes;
@@ -948,18 +1192,9 @@ impl CopyQueue {
         job: &Job,
         volumes: &[Volume],
         destination: &Volume,
+        policy: ExistingFilePolicy,
     ) -> Result<Outcome, String> {
-        self.copy_one_with_policy(db, job, volumes, destination, false)
-    }
-
-    fn copy_one_with_policy(
-        &self,
-        db: &Connection,
-        job: &Job,
-        volumes: &[Volume],
-        destination: &Volume,
-        require_empty: bool,
-    ) -> Result<Outcome, String> {
+        let require_empty = policy == ExistingFilePolicy::Refuse;
         self.check_cancel()?;
         if excluded(&job.source, &self.exclusions) {
             return Err(APP_SKIP_COPY.into());
@@ -1009,15 +1244,19 @@ impl CopyQueue {
                     return Err("Source and destination resolve to the same file".into());
                 }
                 let target_stamp = stamp(&existing, &existing_before);
-                if let (Some(source_stamp), Some(target_stamp)) = (&source_stamp, &target_stamp) {
-                    let cached = db.query_row(
+                if let (ExistingFilePolicy::ReuseMatchingReceipt, Some(source_stamp), Some(target_stamp)) =
+                    (policy, &source_stamp, &target_stamp)
+                {
+                    let mut lookup = db.prepare_cached(
                         "SELECT 1 FROM receipts WHERE destination=?1 AND source=?2 AND target=?3
-                         AND source_stamp=?4 AND target_stamp=?5",
+                         AND source_stamp=?4 AND target_stamp=?5"
+                    ).map_err(error)?;
+                    let cached = lookup.query_row(
                         params![destination.id, job.source, job.target, source_stamp, target_stamp],
                         |_| Ok(()),
                     ).optional().map_err(error)?;
                     if cached.is_some() {
-                        return Ok(Outcome::Existing);
+                        return Ok(Outcome::ExistingReceipt);
                     }
                 }
                 if before.len() != existing_before.len() {
@@ -1040,7 +1279,7 @@ impl CopyQueue {
                     .map_err(|problem| format!(
                         "Existing file verified, but its receipt could not be saved: {problem}"
                     ))?;
-                return Ok(Outcome::Existing);
+                return Ok(Outcome::ExistingCompared);
             }
             Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
             Err(problem) => {
@@ -1049,10 +1288,30 @@ impl CopyQueue {
                 ))
             }
         }
+        // The gate serializes claims by our copy workers. Other processes may
+        // still consume space, so short writes remain ordinary copy failures.
+        let reserved = self.reserved_destination_bytes.load(Ordering::SeqCst);
+        let available = destination_space(destination)?;
+        #[cfg(test)]
+        let available = available.min(self.destination_capacity_limit.load(Ordering::SeqCst));
+        let remaining = available.saturating_sub(reserved);
+        if before.len() > remaining {
+            return Err(format!(
+                "Insufficient destination space for this file: {} bytes needed, {remaining} bytes available after active copies.",
+                before.len()
+            ));
+        }
+        self.reserved_destination_bytes.fetch_add(before.len(), Ordering::SeqCst);
+        let mut reservation = SpaceReservation {
+            total: &self.reserved_destination_bytes,
+            remaining: before.len(),
+        };
         let mut staged = StagedFile::create(&target_parent)?;
         drop(strict_parent);
         drop(gate);
-        let (source_digest, bytes) = self.transfer(&mut source, Some(&mut staged.file))?;
+        let (source_digest, bytes) = self.transfer(
+            &mut source, Some((&mut staged.file, &mut reservation))
+        )?;
         check_stable(&source, &before, &source_stamp, bytes)?;
         staged.file.seek(SeekFrom::Start(0)).map_err(error)?;
         let (target_digest, target_bytes) = self.transfer(&mut staged.file, None)?;
@@ -1102,7 +1361,7 @@ impl CopyQueue {
     fn transfer(
         &self,
         input: &mut File,
-        mut output: Option<&mut File>,
+        mut output: Option<(&mut File, &mut SpaceReservation<'_>)>,
     ) -> Result<(String, u64), String> {
         let mut hasher = Sha256::new();
         let mut bytes = 0u64;
@@ -1113,8 +1372,9 @@ impl CopyQueue {
             if count == 0 {
                 return Ok((format!("{:x}", hasher.finalize()), bytes));
             }
-            if let Some(file) = output.as_mut() {
+            if let Some((file, reservation)) = output.as_mut() {
                 file.write_all(&buffer[..count]).map_err(error)?;
+                reservation.wrote(count as u64);
             }
             hasher.update(&buffer[..count]);
             bytes += count as u64;
@@ -1158,11 +1418,13 @@ fn decisions(document: &Value, volumes: &[Volume]) -> Vec<Decision> {
             } else {
                 (fallback, "attention")
             };
+            let (_, relative, _) = filesystem::locate(&path, volumes).ok()?;
             Some(Decision {
                 key: key.clone(),
                 path,
                 status: status.into(),
                 decided_at: decision["decidedAt"].as_str().map(String::from),
+                relative,
             })
         })
         .collect();
@@ -1196,6 +1458,65 @@ fn nearest(
 }
 
 /// When `mark` last completed a pass to `destination` under its current pass signature.
+/// If the SQLite copy database was lost or rolled back, the durable effect
+/// journal still prevents an automatic replay. Admission alone never proves bytes
+/// were copied, so an unrepresented authorization is shown as needing recheck.
+fn latest_copy_admission<'a>(
+    document: &'a Value,
+    destination: &Volume,
+    mark: &Decision,
+) -> Option<(&'a str, &'a str, bool)> {
+    ["copyOperations", "reconciledCopyOperations"].into_iter().flat_map(|field| {
+        document[field].as_object().into_iter().flat_map(|items| items.values())
+    }).filter_map(|receipt| {
+        let mode = Mode::parse(receipt["mode"].as_str()?).ok()?;
+        let requested = receipt["requestedAt"].as_str()?;
+        let scope_time = receipt["autoScopeAt"].as_str().unwrap_or(requested);
+        if !matches!(receipt["action"].as_str(), Some("start" | "resume"))
+            || receipt["destinationId"] != destination.id
+            || mode.status() != mark.status
+            || mark.decided_at.as_deref().is_some_and(|decided| decided > scope_time)
+            || receipt["scope"].as_str().is_some_and(|scope| {
+                !filesystem::under(&mark.path, scope) && !filesystem::under(scope, &mark.path)
+            })
+        {
+            return None;
+        }
+        Some((
+            receipt["intentRevision"].as_u64().unwrap_or(0),
+            receipt["jobId"].as_str()?,
+            requested,
+            matches!(mode, Mode::AutoNew),
+        ))
+    }).max_by_key(|(revision, _, _, _)| *revision).map(|(_, id, requested, auto)| (id, requested, auto))
+}
+
+fn destination_space(destination: &Volume) -> Result<u64, String> {
+    let mut available = 0;
+    if unsafe { GetDiskFreeSpaceExW(
+        wide(Path::new(&destination.root)).as_ptr(),
+        &mut available,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    ) } == 0 {
+        return Err(format!("Could not check destination space: {}", std::io::Error::last_os_error()));
+    }
+    Ok(available)
+}
+
+fn target_root_is_present(destination: &Volume, mark: &Decision) -> bool {
+    if validate_relative(&mark.relative).is_err() {
+        return false;
+    }
+    let target = Path::new(&destination.root).join(&mark.relative);
+    let Ok(source) = fs::symlink_metadata(&mark.path) else { return false; };
+    fs::symlink_metadata(target).is_ok_and(|metadata| {
+        eligible_metadata(&source).is_ok() && eligible_metadata(&metadata).is_ok() &&
+            source.is_dir() == metadata.is_dir() &&
+            (source.is_dir() || source.len() == metadata.len())
+    })
+}
+
 fn completed_at(
     db: Option<&Connection>,
     destination: &Volume,
@@ -1760,7 +2081,8 @@ fn next_jobs(
 
 enum Outcome {
     Directory,
-    Existing,
+    ExistingCompared,
+    ExistingReceipt,
     Published(u64),
 }
 
@@ -1805,9 +2127,8 @@ fn remember(
     digest: &str,
 ) -> Result<(), String> {
     if let (Some(source), Some(target)) = (source, target) {
-        db.execute(
-            "INSERT OR REPLACE INTO receipts VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
+        db.prepare_cached("INSERT OR REPLACE INTO receipts VALUES(?1,?2,?3,?4,?5,?6)")
+            .map_err(error)?.execute(params![
                 destination.id,
                 job.source,
                 job.target,
@@ -1945,6 +2266,222 @@ mod tests {
             assert!(Instant::now() < deadline, "{status}");
             thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    #[test]
+    fn explicit_passes_rehash_existing_bytes_and_auto_can_use_matching_receipts() {
+        let (root, volumes, destination, queue) = fixture();
+        let ordinary = root.join(r"source\Ordinary");
+        let current = ordinary.join("keep.txt");
+        let later = root.join(r"source\late.txt");
+        fs::create_dir(&ordinary).unwrap();
+        fs::write(&current, b"ordinary bytes").unwrap();
+        fs::write(&later, b"last moment bytes").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        let marked_at = "2026-11-10T00:00:00Z";
+        mark(&mut doc, &volumes, &ordinary, "migrate-now", marked_at, false);
+        mark(&mut doc, &volumes, &later, "last-moment", marked_at, false);
+        let run = |doc: &Value, mode| {
+            queue.start(doc.clone(), volumes.clone(), destination.clone(), mode, None).unwrap();
+            let result = wait(&queue);
+            assert_eq!(result["phase"], "complete", "{result}");
+            result
+        };
+        run(&doc, "all");
+        run(&doc, "last-moment-batch");
+        let db = queue.connect().unwrap();
+        let digest = |source: &Path| db.query_row(
+            "SELECT digest FROM receipts WHERE source=?1", [source.to_str().unwrap()], |row| row.get::<_, String>(0)
+        ).unwrap();
+        db.execute("UPDATE receipts SET digest='poisoned' WHERE source IN (?1,?2)",
+            params![current.to_str().unwrap(), later.to_str().unwrap()]).unwrap();
+
+        mark(&mut doc, &volumes, &current, "migrate-now", marked_at, false);
+        let automatic = run(&doc, "auto-new");
+        assert_eq!(automatic["reusedReceipts"], 1);
+        assert_eq!(automatic["comparedExisting"], 0);
+        assert_eq!(digest(&current), "poisoned");
+
+        let manual = run(&doc, "all");
+        assert_eq!(manual["comparedExisting"], 1);
+        assert_eq!(manual["reusedReceipts"], 0);
+        assert_eq!(digest(&current), hash(b"ordinary bytes"));
+
+        let final_pass = run(&doc, "last-moment-batch");
+        assert_eq!(final_pass["comparedExisting"], 1);
+        assert_eq!(final_pass["reusedReceipts"], 0);
+        assert_eq!(digest(&later), hash(b"last moment bytes"));
+    }
+
+    #[test]
+    fn latest_attempt_and_source_changes_supersede_past_copy_checks() {
+        let (root, volumes, destination, queue) = fixture();
+        let source_dir = root.join(r"source\Checked");
+        let source = source_dir.join("a.txt");
+        let target = root.join(r"destination\Checked\a.txt");
+        fs::create_dir(&source_dir).unwrap();
+        fs::write(&source, b"old").unwrap();
+        let audit = crate::audit::Audit::open(root.join("copy-audit.sqlite"), "copy-test".into(), Vec::new()).unwrap();
+        audit.set_volumes(volumes.clone()).unwrap();
+        queue.attach_audit(audit.clone());
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source_dir, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "ordered", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "checked");
+        assert_eq!(queue.connect().unwrap().pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)).unwrap(), "wal");
+
+        fs::write(&source, b"new bytes").unwrap();
+        audit.record_watch_change(source.to_str().unwrap(), "modified").unwrap();
+        let changed = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(changed["migrateNow"][0]["state"], "recheck-required", "{changed}");
+        assert_eq!(changed["pendingMigrateNow"], 1);
+        assert_eq!(changed["autoEligibleMigrateNow"], 0);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "ordered", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "partial");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let failed = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(failed["migrateNow"][0]["state"], "incomplete", "{failed}");
+
+        let new = root.join(r"source\new.txt");
+        fs::write(&new, b"new").unwrap();
+        mark(&mut doc, &volumes, &new, "migrate-now", "2026-11-10T00:00:00Z", false);
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["autoEligibleMigrateNow"], 1);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "auto-new", None).unwrap();
+        let job = wait(&queue);
+        assert_eq!(job["phase"], "complete", "{job}");
+        assert_eq!(job["copied"], 1);
+        assert_eq!(fs::read(root.join(r"destination\new.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let final_view = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(final_view["migrateNow"][0]["state"], "incomplete", "{final_view}");
+        assert_eq!(final_view["autoEligibleMigrateNow"], 0);
+    }
+
+    #[test]
+    fn legacy_passes_and_deleted_destinations_require_rechecking() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\a.txt");
+        let target = root.join(r"destination\a.txt");
+        fs::write(&source, b"old").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        let marks = decisions(&doc, &volumes);
+        let db = queue.connect().unwrap();
+        db.execute("INSERT INTO passes VALUES(?1,?2,?3,?4)",
+            params![destination.id, marks[0].key, pass_signature(&marks[0], &marks).unwrap(), now()]).unwrap();
+        drop(db);
+        let legacy = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(legacy["migrateNow"][0]["state"], "recheck-required", "{legacy}");
+        assert_eq!(legacy["autoEligibleMigrateNow"], 0);
+
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "ordered", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "checked");
+        let reopened = CopyQueue::new(root.join("receipts.sqlite"), Vec::new(), true);
+        assert_eq!(reopened.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "recheck-required");
+        fs::remove_file(target).unwrap();
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "recheck-required");
+    }
+
+    #[test]
+    fn durable_copy_admission_prevents_auto_replay_without_the_derived_database() {
+        let (root, volumes, destination, queue) = fixture();
+        let attempted = root.join(r"source\attempted.txt");
+        let fresh = root.join(r"source\fresh.txt");
+        let mut doc = json!({"revision":3,"decisions":{},"copyOperations":{
+            "prior": {"action":"start","mode":"ordered","destinationId":destination.id,
+                      "jobId":"recorded-job","requestedAt":"2026-11-10T01:00:00Z","intentRevision":2}
+        }});
+        mark(&mut doc, &volumes, &attempted, "migrate-now", "2026-11-10T00:00:00Z", false);
+        mark(&mut doc, &volumes, &fresh, "migrate-now", "2026-11-10T02:00:00Z", false);
+        assert!(!queue.database.exists());
+        let view = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(view["migrateNow"][0]["state"], "recheck-required", "{view}");
+        assert_eq!(view["migrateNow"][1]["state"], "pending", "{view}");
+        assert_eq!(view["autoEligibleMigrateNow"], 1);
+        fs::write(&attempted, b"attempted").unwrap();
+        fs::write(&fresh, b"fresh").unwrap();
+        queue.start(doc, volumes, destination, "auto-new", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        assert!(!root.join(r"destination\attempted.txt").exists());
+        assert_eq!(fs::read(root.join(r"destination\fresh.txt")).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn insufficient_space_reports_a_gap_without_leaving_a_staged_file() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\copy.txt");
+        fs::write(&source, b"eight!!!").unwrap();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+        queue.destination_capacity_limit.store(7, Ordering::SeqCst);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "ordered", None).unwrap();
+        let phase = wait(&queue);
+        assert_eq!(phase["phase"], "partial", "{phase}");
+        assert!(phase["issues"][0]["message"].as_str().unwrap().contains("Insufficient destination space"));
+        assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 0);
+        assert_eq!(queue.reserved_destination_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "incomplete");
+
+        queue.destination_capacity_limit.store(u64::MAX, Ordering::SeqCst);
+        queue.start(doc, volumes, destination, "ordered", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        assert_eq!(fs::read(root.join(r"destination\copy.txt")).unwrap(), b"eight!!!");
+    }
+
+    #[test]
+    fn a_watcher_gap_or_excluded_descendant_keeps_the_copy_unresolved() {
+        let (root, volumes, destination, queue) = fixture();
+        let source = root.join(r"source\Project");
+        let excluded = source.join("Unwatched");
+        fs::create_dir_all(&excluded).unwrap();
+        fs::write(excluded.join("data.txt"), b"content").unwrap();
+        let audit = crate::audit::Audit::open(root.join("copy-audit.sqlite"), "copy-test".into(), Vec::new()).unwrap();
+        audit.set_volumes(volumes.clone()).unwrap();
+        queue.attach_audit(audit.clone());
+        let mut doc = json!({"revision":1,"decisions":{}});
+        mark(&mut doc, &volumes, &source, "migrate-now", "2026-11-10T00:00:00Z", false);
+
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "ordered", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "checked");
+        audit.record_watch_gap(&volumes[0].root, "Synthetic missed changes").unwrap();
+        assert_eq!(queue.snapshot(&doc, &volumes, &destination).unwrap()["migrateNow"][0]["state"], "recheck-required");
+        audit.set_change_log_exclusions(vec![excluded.to_str().unwrap().to_owned()], None);
+        queue.start(doc.clone(), volumes.clone(), destination.clone(), "ordered", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        let coverage_limited = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(coverage_limited["migrateNow"][0]["state"], "recheck-required", "{coverage_limited}");
+        assert_eq!(coverage_limited["autoEligibleMigrateNow"], 0);
+    }
+
+    #[test]
+    fn last_moment_list_keeps_the_201st_mark_and_batch_excludes_migrate_now() {
+        let (root, volumes, destination, queue) = fixture();
+        let mut doc = json!({"revision":1,"decisions":{}});
+        for i in 0..205 {
+            let source = root.join("source").join(format!("late-{i:03}.txt"));
+            mark(&mut doc, &volumes, &source, "last-moment", "2026-11-10T00:00:00Z", false);
+        }
+        let full_view = queue.snapshot(&doc, &volumes, &destination).unwrap();
+        assert_eq!(full_view["lastMoment"].as_array().unwrap().len(), 205);
+        assert!(full_view["lastMoment"][200]["path"].as_str().unwrap().ends_with("late-200.txt"));
+        let mut batch = json!({"revision":2,"decisions":{}});
+        for filename in ["late-000.txt", "late-200.txt", "now.txt"] {
+            let source = root.join("source").join(filename);
+            fs::write(&source, b"copy").unwrap();
+            mark(&mut batch, &volumes, &source, if filename == "now.txt" { "migrate-now" } else { "last-moment" },
+                "2026-11-10T00:00:00Z", false);
+        }
+        queue.start(batch.clone(), volumes.clone(), destination.clone(), "last-moment-batch", None).unwrap();
+        assert_eq!(wait(&queue)["phase"], "complete");
+        assert!(root.join(r"destination\late-000.txt").is_file());
+        assert!(root.join(r"destination\late-200.txt").is_file());
+        assert!(!root.join(r"destination\now.txt").exists());
+        let done = queue.snapshot(&batch, &volumes, &destination).unwrap();
+        assert_eq!(done["pendingLastMoment"], 0);
+        assert_eq!(done["pendingMigrateNow"], 1);
     }
 
     #[test]
@@ -2139,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn only_policy_skips_complete_the_pass_and_a_failure_still_leaves_it_pending() {
+    fn policy_skips_finish_the_pass_with_gaps_and_a_failure_leaves_it_incomplete() {
         let (root, volumes, destination, queue) = fixture();
         let source = root.join(r"source\Project");
         fs::create_dir_all(source.join("real")).unwrap();
@@ -2153,8 +2690,9 @@ mod tests {
         assert_eq!(status["phase"], "complete", "{status}");
         assert_eq!(status["skippedByPolicy"], 1, "{status}");
         let snapshot = queue.snapshot(&doc, &volumes, &destination).unwrap();
-        assert_eq!(snapshot["pendingMigrateNow"], 0, "{snapshot}");
-        assert_eq!(snapshot["migrateNow"][0]["state"], "previously-checked");
+        assert_eq!(snapshot["pendingMigrateNow"], 1, "{snapshot}");
+        assert_eq!(snapshot["autoEligibleMigrateNow"], 0, "{snapshot}");
+        assert_eq!(snapshot["migrateNow"][0]["state"], "policy-gaps");
         // A real failure in the same folder still keeps the mark pending.
         fs::write(source.join("b.txt"), b"source").unwrap();
         fs::write(root.join(r"destination\Project\b.txt"), b"different").unwrap();
@@ -2164,7 +2702,7 @@ mod tests {
         assert_eq!(status["phase"], "partial", "{status}");
         assert_eq!(status["failed"], 1, "{status}");
         let snapshot = queue.snapshot(&doc, &volumes, &destination).unwrap();
-        assert_eq!(snapshot["migrateNow"][0]["state"], "pending", "{snapshot}");
+        assert_eq!(snapshot["migrateNow"][0]["state"], "incomplete", "{snapshot}");
     }
 
     #[test]
@@ -2229,7 +2767,7 @@ mod tests {
         assert!(status["failed"].as_u64().unwrap() >= 1, "{status}");
         assert_eq!(status["skippedByPolicy"], 0, "{status}");
         assert_ne!(status["phase"], "complete", "{status}");
-        assert_eq!(*state, "pending", "{status}");
+        assert_eq!(*state, "incomplete", "{status}");
     }
 
     #[test]

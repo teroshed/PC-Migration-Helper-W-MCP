@@ -40,14 +40,12 @@ above it).
 
 The interview judges readiness per folder. A scope is reviewable when a
 finished pass of its scan root covers it and no inventory work waits at or
-below it. A question is held back while inventory work or an after-restart
-check waits anywhere in its branch, or while a change re-read waits for its own
-folder or a direct subfolder; the next question is offered instead. Its
-identifier includes its own folder's listing signature, so a change to that
-listing replaces it and changes deeper inside, or elsewhere, do not. The
-interview's in-memory tree of a scope is rebuilt at most every five minutes
-when something deeper changed, and at once when the asked folder's own listing
-changed.
+below it. A question waits while a source re-read is pending anywhere below the folder it covers.
+A changed descendant invalidates the question ID and rebuilds the relevant counts before
+the user can answer. A change in a sibling leaves an unrelated question available. The
+reviewer reuses the scope tree and caches a short question list when its source evidence and
+journal decisions allow it. Aggregate counts for other branches can lag until the next
+scope refresh, up to five minutes.
 
 After an interval without monitoring (the app was closed, or the change log
 overflowed), every folder of the finished passes there is queued for an

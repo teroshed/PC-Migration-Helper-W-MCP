@@ -27,14 +27,11 @@ export function useUiBridge(instanceId: string | undefined, participant: UiBridg
     async function tick(): Promise<void> {
       try {
         const sent = acknowledgements;
-        await invoke('report_ui_state', { report: {
+        const response = record(await invoke('ui_pulse', { report: {
           expectedInstanceId: instanceId, uiSessionId,
           state: await latest.current.readForReport(), acknowledgements: sent,
-        } });
+        } }));
         acknowledgements = acknowledgements.filter(value => !sent.includes(value));
-        const response = record(await invoke('poll_ui_commands', {
-          expectedInstanceId: instanceId, uiSessionId,
-        }));
         if (!active) return;
         const commands = Array.isArray(response.commands) ? response.commands : [];
         for (const input of commands) {
@@ -56,7 +53,7 @@ export function useUiBridge(instanceId: string | undefined, participant: UiBridg
       } catch {
         // A disconnected shell retains drafts and acknowledgements. No commands are
         // replayed; the native channel reports stale/error until it reconnects.
-      } finally { if (active) timer = setTimeout(() => { void tick(); }, 250); }
+      } finally { if (active) timer = setTimeout(() => { void tick(); }, acknowledgements.length > 0 ? 0 : document.hidden ? 2500 : 600); }
     }
     async function register(): Promise<void> {
       let previous: string | null = null;

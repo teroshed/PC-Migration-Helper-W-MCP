@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { exportButtonState, exportKeepNote, exportStatusLine, exportTimeLabel, parseJournalExport } from '../src/journal-export.ts';
+import { exportButtonState, exportKeepNote, exportStatusLine, exportTimeLabel, parseJournalExport, readLastExport, rememberLastExport } from '../src/journal-export.ts';
 
 const reply = {
   folder: 'F:\\PC Migration Helper journal export\\2026-11-10', destination: 'F:\\', journalFile: 'migration_master_data.json',
@@ -28,10 +28,10 @@ test('exportTimeLabel shows local HH:MM and keeps unreadable text', () => {
 test('exportStatusLine reports the last export and whether the journal revision moved since', () => {
   const last = { exportedAt: new Date(2026, 10, 10, 14, 2).toISOString(), revision: 1280 };
   assert.equal(exportStatusLine(null, 1300), null);
-  assert.equal(exportStatusLine(last, 1280), 'Last exported 14:02, revision 1280');
-  assert.equal(exportStatusLine(last, 1281), 'Last exported 14:02, revision 1280 · the journal has changed since (now revision 1281)');
-  assert.equal(exportStatusLine(last, 2280), 'Last exported 14:02, revision 1280 · the journal has changed since (now revision 2280)');
-  assert.equal(exportStatusLine(last, 1200), 'Last exported 14:02, revision 1280');
+  assert.match(exportStatusLine(last, 1280) ?? '', /revision 1280.*backup and journal identity not rechecked/);
+  assert.match(exportStatusLine(last, 1281) ?? '', /journal has changed since.*1281/);
+  assert.match(exportStatusLine(last, 1200) ?? '', /current revision is older/);
+
 });
 
 test('exportKeepNote states the time and that later decisions are not included', () => {
@@ -45,4 +45,18 @@ test('exportButtonState disables with a reason in recovery or closing, and while
   assert.match(exportButtonState({ readOnly: true, recovery: true, busy: false }).reason ?? '', /recovered/);
   assert.match(exportButtonState({ readOnly: true, recovery: false, busy: true }).reason ?? '', /closing/);
   assert.equal(exportButtonState({ readOnly: true, recovery: true, busy: false }).disabled, true);
+});
+
+test('last export is scoped to journal location and rejects malformed storage', () => {
+  const values = new Map<string, string>();
+  const storage = { getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); } } as Storage;
+  const receipt = { exportedAt: reply.exportedAt, revision: reply.revision };
+  assert.equal(rememberLastExport(storage, 'E:\\one.json', receipt), true);
+  assert.deepEqual(readLastExport(storage, 'e:/one.json'), receipt);
+  assert.equal(readLastExport(storage, 'E:\\two.json'), null);
+  values.set('pcmh.last-export:e:\\one.json', '{bad');
+  assert.equal(readLastExport(storage, 'E:\\one.json'), null);
+  const denied = { setItem: () => { throw new Error('denied'); } } as unknown as Storage;
+  assert.equal(rememberLastExport(denied, 'E:\\one.json', receipt), false);
 });

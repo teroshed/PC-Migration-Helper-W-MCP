@@ -311,7 +311,7 @@ pub fn drain_exit(
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        s.index.join_stopped()?;
+        s.index.join_stopped_until(deadline)?;
         s.audit.join_stopped()?;
         s.copy_queue.join_stopped()?;
         // Join watcher dispatch before checkpointing; it writes derived audit

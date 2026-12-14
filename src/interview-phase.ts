@@ -6,6 +6,17 @@
 export const INTERVIEW_PHASES = ['idle', 'needs-scan', 'scanning', 'other-scan', 'paused', 'question', 'complete'] as const;
 export type InterviewPhase = typeof INTERVIEW_PHASES[number];
 export type InventoryPhase = 'running' | 'paused' | 'complete' | 'error' | null;
+export function ezInventoryLabel(scan: InventoryPhase, phase: InterviewPhase | undefined, verifying: boolean): string {
+  if (scan === 'running') return 'Discovering folders';
+  if (scan === 'paused') return 'Inventory paused';
+  if (scan === 'error') return 'Inventory needs attention';
+  if (scan === 'complete') {
+    if (verifying) return 'Inventory finished · checking folders after restart';
+    if (phase === 'scanning' || phase === 'other-scan') return 'Last inventory finished · review still preparing';
+    return 'Inventory finished';
+  }
+  return 'Inventory idle';
+}
 /** rescan / scan: scan the review scope; scan-generated: scan it including generated folders. */
 export type ScanAction = 'rescan' | 'scan' | 'scan-generated' | null;
 

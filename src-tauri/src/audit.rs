@@ -132,6 +132,9 @@ impl Audit {
             CREATE INDEX IF NOT EXISTS notifications_recent ON notifications(created_at DESC,id DESC);
             CREATE TABLE IF NOT EXISTS watch_changes(path TEXT PRIMARY KEY COLLATE NOCASE,changed_at TEXT,kind TEXT);
             CREATE INDEX IF NOT EXISTS watch_changes_kind_time ON watch_changes(kind,changed_at);
+            CREATE TABLE IF NOT EXISTS watch_gaps(path TEXT PRIMARY KEY COLLATE NOCASE,changed_at TEXT);
+            INSERT OR IGNORE INTO watch_gaps(path,changed_at) SELECT path,changed_at FROM watch_changes WHERE kind='coverage-gap';
+            UPDATE watch_gaps SET changed_at=max(changed_at,coalesce((SELECT changed_at FROM watch_changes WHERE watch_changes.path=watch_gaps.path AND kind='coverage-gap'),changed_at));
             UPDATE runs SET phase='paused' WHERE phase IN('discovering','hashing');
             UPDATE dirs SET state='pending' WHERE state='working';
             UPDATE files SET state='pending' WHERE state='working';").map_err(error)?;
@@ -198,7 +201,7 @@ impl Audit {
         // Transient discovery/claims recover after an application crash. NORMAL
         // may lose the newest transactions on power failure, so completed hashes
         // use a separate FULL connection below rather than paying fsync per claim.
-        db.execute_batch("PRAGMA synchronous=NORMAL;")
+        db.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864;")
             .map_err(error)?;
         Ok(db)
     }
@@ -239,6 +242,10 @@ impl Audit {
     }
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.path
     }
     pub(crate) fn evidence_sequences(&self) -> Result<(i64, i64), String> {
         self.connect()?.query_row("SELECT (SELECT cast(value AS INTEGER) FROM meta WHERE key='changeSequence'),(SELECT cast(value AS INTEGER) FROM meta WHERE key='watcherChangeSequence')",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(error)
@@ -649,12 +656,7 @@ impl Audit {
         let mut gaps = 0i64;
         for e in items {
             if e.kind == "folder" || e.kind == "gap-folder" {
-                tx.execute("INSERT INTO dirs(path,parent,run,state,changed_at,first_seen_at) VALUES(?1,?2,?3,'pending',?4,?4) ON CONFLICT(path) DO UPDATE SET parent=?2,run=?3,state=CASE WHEN run=?3 THEN state ELSE 'pending' END,discovered=CASE WHEN run=?3 THEN discovered ELSE 0 END,counted=CASE WHEN run=?3 THEN counted ELSE 0 END,hashed=CASE WHEN run=?3 THEN hashed ELSE 0 END,failed=CASE WHEN run=?3 THEN failed ELSE 0 END,logical=CASE WHEN run=?3 THEN logical ELSE 0 END,allocated=CASE WHEN run=?3 THEN allocated ELSE 0 END,unknown=CASE WHEN run=?3 THEN unknown ELSE 0 END,gaps=CASE WHEN run=?3 THEN gaps ELSE 0 END",params![e.path,parent,run,now()]).map_err(error)?;
-                tx.execute(
-                    "UPDATE dirs SET seen_token=?2 WHERE path=?1",
-                    params![e.path, token],
-                )
-                .map_err(error)?;
+                tx.prepare_cached("INSERT INTO dirs(path,parent,run,state,changed_at,first_seen_at,seen_token) VALUES(?1,?2,?3,'pending',?4,?4,?5) ON CONFLICT(path) DO UPDATE SET seen_token=?5,parent=?2,run=?3,state=CASE WHEN run=?3 THEN state ELSE 'pending' END,discovered=CASE WHEN run=?3 THEN discovered ELSE 0 END,counted=CASE WHEN run=?3 THEN counted ELSE 0 END,hashed=CASE WHEN run=?3 THEN hashed ELSE 0 END,failed=CASE WHEN run=?3 THEN failed ELSE 0 END,logical=CASE WHEN run=?3 THEN logical ELSE 0 END,allocated=CASE WHEN run=?3 THEN allocated ELSE 0 END,unknown=CASE WHEN run=?3 THEN unknown ELSE 0 END,gaps=CASE WHEN run=?3 THEN gaps ELSE 0 END").map_err(error)?.execute(params![e.path,parent,run,now(),token]).map_err(error)?;
                 if e.kind == "gap-folder" {
                     let previous: String = tx
                         .query_row("SELECT state FROM dirs WHERE path=?1", [&e.path], |r| {
@@ -710,12 +712,7 @@ impl Audit {
             } else {
                 "pending"
             };
-            tx.execute("INSERT INTO files(path,parent,kind,run,state,logical,allocated,identity,mtime,changed_at,first_run,problem,first_seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?4,?11,?10) ON CONFLICT(path) DO UPDATE SET parent=?2,kind=?3,run=?4,state=?5,logical=?6,allocated=?7,identity=?8,mtime=?9,problem=?11,changed_at=CASE WHEN identity<>?8 OR mtime<>?9 OR logical<>?6 OR kind<>?3 THEN ?10 ELSE changed_at END",params![e.path,parent,e.kind,run,state,e.logical,e.allocated,e.identity,e.mtime,now(),e.problem]).map_err(error)?;
-            tx.execute(
-                "UPDATE files SET seen_token=?2 WHERE path=?1",
-                params![e.path, token],
-            )
-            .map_err(error)?;
+            tx.prepare_cached("INSERT INTO files(path,parent,kind,run,state,logical,allocated,identity,mtime,changed_at,first_run,problem,first_seen_at,seen_token) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?4,?11,?10,?12) ON CONFLICT(path) DO UPDATE SET seen_token=?12,parent=?2,kind=?3,run=?4,state=?5,logical=?6,allocated=?7,identity=?8,mtime=?9,problem=?11,changed_at=CASE WHEN identity<>?8 OR mtime<>?9 OR logical<>?6 OR kind<>?3 THEN ?10 ELSE changed_at END").map_err(error)?.execute(params![e.path,parent,e.kind,run,state,e.logical,e.allocated,e.identity,e.mtime,now(),e.problem,token]).map_err(error)?;
         }
         let direct_gaps = items
             .iter()
@@ -802,9 +799,12 @@ impl Audit {
         volumes: &[Volume],
         workers: usize,
     ) -> Result<(), String> {
-        let (jobs, receiver) = mpsc::sync_channel::<HashJob>(workers * 2);
+        // A bounded window amortizes queue transactions while allowing every claimed job
+        // and result to fit without the coordinator blocking the worker pool.
+        const HASH_WINDOW: usize = 64;
+        let (jobs, receiver) = mpsc::sync_channel::<HashJob>(HASH_WINDOW);
         let receiver = Arc::new(Mutex::new(receiver));
-        let (results, output) = mpsc::sync_channel::<HashResult>(workers * 2);
+        let (results, output) = mpsc::sync_channel::<HashResult>(HASH_WINDOW);
         let mut pool = WorkerPool {
             jobs: Some(jobs),
             output: Some(output),
@@ -841,18 +841,19 @@ impl Audit {
         drop(results);
         let mut active = 0usize;
         let mut db = self.connect()?;
+        let mut checkpoint = self.connect_hash_checkpoint()?;
         loop {
             self.disk_guard()?;
-            if !self.cancel.load(Ordering::Relaxed) {
+            if !self.cancel.load(Ordering::Relaxed) && active < HASH_WINDOW {
                 let claimed = {
                     let tx = db
                         .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(error)?;
-                    let mut jobs_to_send = Vec::with_capacity(workers * 2 - active);
+                    let mut jobs_to_send = Vec::with_capacity(HASH_WINDOW - active);
                     {
                         let mut q=tx.prepare("SELECT id,path FROM files WHERE run=?1 AND state='pending' ORDER BY id LIMIT ?2").map_err(error)?;
                         for row in q
-                            .query_map(params![run, (workers * 2 - active) as i64], |r| {
+                            .query_map(params![run, (HASH_WINDOW - active) as i64], |r| {
                                 Ok(HashJob {
                                     id: r.get(0)?,
                                     path: r.get(1)?,
@@ -864,7 +865,7 @@ impl Audit {
                         }
                     }
                     for job in &jobs_to_send {
-                        tx.execute("UPDATE files SET state='working' WHERE id=?1", [job.id])
+                        tx.prepare_cached("UPDATE files SET state='working' WHERE id=?1").map_err(error)?.execute([job.id])
                             .map_err(error)?;
                     }
                     if let Some(last) = jobs_to_send.last() {
@@ -888,25 +889,25 @@ impl Audit {
             let first = pool.output.as_ref().unwrap().recv().map_err(error)?;
             active -= 1;
             let mut batch = vec![first];
-            while let Ok(result) = pool.output.as_ref().unwrap().try_recv() {
-                active -= 1;
-                batch.push(result);
+            while active > 0 && batch.len() < HASH_WINDOW {
+                match pool.output.as_ref().unwrap().recv_timeout(Duration::from_millis(10)) {
+                    Ok(result) => { active -= 1; batch.push(result); }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Hash workers stopped unexpectedly".into()),
+                }
             }
-            self.store_hashes(run, &batch)?;
+            self.store_hashes_with(&mut checkpoint, run, &batch)?;
         }
         pool.successful = true;
         drop(pool);
         Ok(())
     }
+    #[cfg(test)]
     fn store_hashes(&self, run: i64, results: &[HashResult]) -> Result<(), String> {
-        let mut db = if results
-            .iter()
-            .any(|result| result.digest.is_some() && !result.cancelled)
-        {
-            self.connect_hash_checkpoint()?
-        } else {
-            self.connect()?
-        };
+        let mut db = self.connect_hash_checkpoint()?;
+        self.store_hashes_with(&mut db, run, results)
+    }
+    fn store_hashes_with(&self, db: &mut Connection, run: i64, results: &[HashResult]) -> Result<(), String> {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
@@ -1010,7 +1011,7 @@ impl Audit {
         value["pendingHashFiles"] = json!(db.query_row("SELECT count(*) FROM files WHERE run=(SELECT max(id) FROM runs) AND state='pending'", [], |r| r.get::<_, i64>(0)).map_err(error)?);
         value["activeHashFiles"] = json!(db.query_row("SELECT count(*) FROM files WHERE run=(SELECT max(id) FROM runs) AND state='working'", [], |r| r.get::<_, i64>(0)).map_err(error)?);
         value["hashCheckpointUnit"] = json!("completed-file");
-        let watcher_gaps:i64=db.query_row("SELECT count(*) FROM watch_changes WHERE kind='coverage-gap' AND changed_at>coalesce((SELECT started_at FROM runs ORDER BY id DESC LIMIT 1),'')",[],|r|r.get(0)).map_err(error)?;
+        let watcher_gaps:i64=db.query_row("SELECT count(*) FROM watch_gaps WHERE changed_at>coalesce((SELECT started_at FROM runs ORDER BY id DESC LIMIT 1),'')",[],|r|r.get(0)).map_err(error)?;
         value["sourceCoverageGaps"] = value["coverageGaps"].clone();
         value["watcherCoverageGaps"] = json!(watcher_gaps);
         value["coverageGaps"] = json!(value["coverageGaps"].as_i64().unwrap_or(0) + watcher_gaps);
@@ -1168,7 +1169,7 @@ impl Audit {
     pub fn changed_below(&self, path: &str, since: &str) -> Result<bool, String> {
         let db = self.connect()?;
         let (low, high) = prefix_range(path);
-        for table in ["files", "dirs", "watch_changes"] {
+        for table in ["files", "dirs", "watch_changes", "watch_gaps"] {
             let sql=format!("SELECT 1 FROM {table} WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)) LIMIT 1");
             if db
                 .query_row(&sql, params![since, path, low, high], |r| {
@@ -1239,22 +1240,35 @@ impl Audit {
         Ok(())
     }
     pub fn record_watch_change(&self, path: &str, kind: &str) -> Result<(), String> {
-        if self.excluded(path) || self.change_log_excluded(path) {
-            return Ok(());
-        }
+        self.record_watch_changes(&[(path.to_string(), kind.to_string())])
+    }
+    pub fn record_watch_changes(&self, changes: &[(String, String)]) -> Result<(), String> {
         let volumes = self.volumes()?;
-        filesystem::identify(path, &volumes)?;
+        let mut valid = Vec::new();
+        for (path, kind) in changes {
+            if self.excluded(path) || self.change_log_excluded(path) { continue; }
+            filesystem::identify(path, &volumes)?;
+            valid.push((path, kind));
+        }
+        if valid.is_empty() { return Ok(()); }
         let mut db = self.connect()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
-        tx.execute("INSERT INTO watch_changes VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET changed_at=?2,kind=?3",params![path,now(),kind]).map_err(error)?;
+        let at = now();
+        let mut parents = HashMap::<String, i64>::new();
+        for (path, kind) in valid {
+            tx.prepare_cached("INSERT INTO watch_changes VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET changed_at=?2,kind=?3")
+                .map_err(error)?.execute(params![path, at, kind]).map_err(error)?;
+            *parents.entry(parent_path(path)).or_default() += 1;
+        }
         // Atomic with the observation, including repeated events for the same path.
         // Hash progress deliberately does not advance this source-change signal.
         touch_watcher(&tx)?;
         // In the same commit: one connection and one sync per event, not two.
-        let parent = parent_path(path);
-        Self::notify_in(&tx, &format!("watch|{parent}"),"source-change","Source changes need checksum verification","Filesystem change events were observed. These are pending verification, not proof of changed content or a completed backup.",&parent,1)?;
+        for (parent, count) in parents {
+            Self::notify_in(&tx, &format!("watch|{parent}"),"source-change","Source changes need checksum verification","Filesystem change events were observed. These are pending verification, not proof of changed content or a completed backup.",&parent,count)?;
+        }
         tx.commit().map_err(error)
     }
     pub fn record_watch_gap(&self, root: &str, reason: &str) -> Result<(), String> {
@@ -1283,7 +1297,11 @@ impl Audit {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
         for path in &roots {
-            tx.execute("INSERT INTO watch_changes VALUES(?1,?2,'coverage-gap') ON CONFLICT(path) DO UPDATE SET changed_at=?2,kind='coverage-gap'",params![path,now()]).map_err(error)?;
+            let at = now();
+            tx.execute("INSERT INTO watch_gaps VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET changed_at=?2",params![path,at]).map_err(error)?;
+            // Preserve the legacy row for older builds; the dedicated gap survives
+            // later ordinary events at the same root in this build.
+            tx.execute("INSERT INTO watch_changes VALUES(?1,?2,'coverage-gap') ON CONFLICT(path) DO UPDATE SET changed_at=?2,kind='coverage-gap'",params![path,at]).map_err(error)?;
             Self::notify_in(
                 &tx,
                 &format!("watch-gap|{path}"),
@@ -1302,7 +1320,7 @@ impl Audit {
         let (low, high) = prefix_range(path);
         if db.query_row("SELECT 1 FROM watch_changes WHERE changed_at>?1 AND (path=?2 OR (path>=?3 COLLATE NOCASE AND path<?4 COLLATE NOCASE)) LIMIT 1",params![since,path,low,high],|r|r.get::<_,i64>(0)).optional().map_err(error)?.is_some(){return Ok(true);}
         let mut q = db
-            .prepare("SELECT path FROM watch_changes WHERE changed_at>?1 AND kind='coverage-gap'")
+            .prepare("SELECT path FROM watch_gaps WHERE changed_at>?1")
             .map_err(error)?;
         for row in q
             .query_map([since], |r| r.get::<_, String>(0))
@@ -1359,7 +1377,7 @@ impl Audit {
     pub(crate) fn gap_since(&self, path: &str, since: &str) -> Result<Option<String>, String> {
         let db = self.connect()?;
         let mut q = db
-            .prepare("SELECT path,changed_at FROM watch_changes WHERE changed_at>?1 AND kind='coverage-gap'")
+            .prepare("SELECT path,changed_at FROM watch_gaps WHERE changed_at>?1")
             .map_err(error)?;
         let mut newest: Option<String> = None;
         for row in q.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(error)? {
@@ -2437,6 +2455,42 @@ mod tests {
         }
         assert!(cancel.load(Ordering::SeqCst));
         assert!(finished.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn watcher_batch_records_each_path_and_aggregates_parent_notification() {
+        let (audit, root, _) = fixture();
+        let first = root.join("one.txt").to_string_lossy().into_owned();
+        let second = root.join("two.txt").to_string_lossy().into_owned();
+        audit.record_watch_changes(&[(first.clone(), "modified".into()), (second.clone(), "created".into())]).unwrap();
+        let db = audit.connect().unwrap();
+        let count: i64 = db.query_row("SELECT count(*) FROM watch_changes WHERE path IN (?1,?2)", params![first, second], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(audit.notifications(10, 0).unwrap()["items"][0]["changeCount"], 2);
+    }
+    #[test]
+    fn root_change_cannot_erase_an_earlier_coverage_gap() {
+        let (audit, root, _) = fixture();
+        let path = root.to_string_lossy().into_owned();
+        audit.record_watch_gap(&path, "synthetic unobserved interval").unwrap();
+        audit.record_watch_change(&path, "modified").unwrap();
+        assert!(audit.gap_since(&path, "2000-01-01T00:00:00Z").unwrap().is_some());
+        assert!(audit.watch_changed(&root.join("child").to_string_lossy(), "2000-01-01T00:00:00Z").unwrap());
+        assert!(audit.status().unwrap()["watcherCoverageGaps"].as_i64().unwrap() > 0);
+    }
+    #[test]
+    fn legacy_gap_is_imported_without_overwriting_newer_gap() {
+        let (audit, root, _) = fixture();
+        let path = root.to_string_lossy().into_owned();
+        let db = audit.connect().unwrap();
+        db.execute("INSERT INTO watch_changes VALUES(?1,'2020-01-01T00:00:00Z','coverage-gap')", [&path]).unwrap();
+        drop(db);
+        let reopened = Audit::open(audit.path.clone(), audit.namespace.clone(), vec![]).unwrap();
+        assert!(reopened.gap_since(&path, "2019-01-01T00:00:00Z").unwrap().is_some());
+        let db = reopened.connect().unwrap();
+        db.execute("UPDATE watch_gaps SET changed_at='2021-01-01T00:00:00Z' WHERE path=?1", [&path]).unwrap();
+        drop(db);
+        let reopened_again = Audit::open(audit.path.clone(), audit.namespace.clone(), vec![]).unwrap();
+        assert_eq!(reopened_again.gap_since(&path, "2019-01-01T00:00:00Z").unwrap().as_deref(), Some("2021-01-01T00:00:00Z"));
     }
     #[test]
     fn busy_source_file_is_a_gap_until_a_new_full_pass() {

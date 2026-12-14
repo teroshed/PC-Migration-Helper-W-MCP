@@ -6,8 +6,77 @@ use std::{fs::File, os::windows::fs::OpenOptionsExt, path::Path, time::Duration}
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::Threading::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE},
-    UI::WindowsAndMessaging::{AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONINFORMATION, MB_OK},
+    UI::WindowsAndMessaging::{AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONINFORMATION, MB_ICONERROR, MB_OK, MB_RETRYCANCEL, IDRETRY},
 };
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{WM_CLOSE, WM_NCDESTROY}},
+};
+
+// Each process owns exactly one main window. The native close message can arrive
+// before WebView2 registers its first JavaScript listener, even for a hidden HWND.
+static CLOSE_LISTENER_READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn close_listener_ready() -> bool { CLOSE_LISTENER_READY.load(Ordering::Acquire) }
+
+pub(crate) fn set_close_listener_ready(ready: bool) { CLOSE_LISTENER_READY.store(ready, Ordering::Release); }
+
+/// WebView2 can pump the thread's message queue inside WebviewWindowBuilder::build,
+/// after the HWND exists and before build returns it to us for subclassing. Cover
+/// that interval with a thread-local hook, scoped to this process's named window.
+pub(crate) struct WindowCreationGuard(windows_sys::Win32::UI::WindowsAndMessaging::HHOOK);
+
+impl WindowCreationGuard {
+    pub(crate) fn install() -> Result<Self, String> {
+        use windows_sys::Win32::{System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{SetWindowsHookExW, WH_GETMESSAGE}};
+        let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(guard_creation_message),
+            std::ptr::null_mut(), GetCurrentThreadId()) };
+        if hook.is_null() { return Err(format!("Could not protect the starting window: {}", std::io::Error::last_os_error())); }
+        Ok(Self(hook))
+    }
+}
+
+impl Drop for WindowCreationGuard {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(self.0); }
+    }
+}
+
+unsafe extern "system" fn guard_creation_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, GetWindowTextW, MSG,
+        PM_REMOVE, SC_CLOSE, WM_NULL, WM_SYSCOMMAND};
+    if code >= 0 && wparam == PM_REMOVE as usize && lparam != 0 && !close_listener_ready() {
+        let m = &mut *(lparam as *mut MSG);
+        if m.message == WM_CLOSE || (m.message == WM_SYSCOMMAND && m.wParam & 0xfff0 == SC_CLOSE as usize) {
+            let mut title = [0u16; 80];
+            let length = GetWindowTextW(m.hwnd, title.as_mut_ptr(), title.len() as i32);
+            let title = String::from_utf16_lossy(&title[..length as usize]);
+            if title == "PC Migration Helper" || title == "PC Migration Helper — Test fixture" {
+                m.message = WM_NULL;
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+pub(crate) fn guard_starting_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let handle = window.hwnd().map_err(crate::store::error)?;
+    if unsafe { SetWindowSubclass(handle.0, Some(guard_starting_close), 1, 0) } == 0 {
+        return Err("Windows could not attach the startup close handler.".into());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn guard_starting_close(hwnd: HWND, message: u32, wparam: WPARAM,
+    lparam: LPARAM, id: usize, _data: usize) -> LRESULT {
+    if message == WM_CLOSE && !close_listener_ready() { return 0; }
+    if message == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(guard_starting_close), id); }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
 
 const LOCK_FILE: &str = "app-instance.lock";
 const SHARING_VIOLATION: i32 = 32;
@@ -16,7 +85,7 @@ const SHARING_VIOLATION: i32 = 32;
 /// ends, also after a crash or a forced stop.
 pub struct Instance {
     _lock: File,
-    show_event: usize,
+    show_event: std::sync::Arc<ShowEvent>,
 }
 
 pub enum Claim {
@@ -51,24 +120,34 @@ pub fn claim(runtime: &Path) -> Result<Claim, String> {
             // Auto-reset: each signal shows the window once. A null handle only
             // means a second launch cannot bring this window forward.
             let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-            Ok(Claim::Owner(Instance { _lock: lock, show_event: event as usize }))
+            Ok(Claim::Owner(Instance { _lock: lock, show_event: std::sync::Arc::new(ShowEvent(event as usize)) }))
         }
         Err(problem) if problem.raw_os_error() == Some(SHARING_VIOLATION) => Ok(Claim::Taken),
         Err(problem) => Err(format!("Cannot claim the data folder {}: {problem}", runtime.display())),
     }
 }
 
+struct ShowEvent(usize);
+
+impl Drop for ShowEvent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { CloseHandle(self.0 as _) };
+        }
+    }
+}
+
 impl Instance {
     /// Run `show` each time a later launch asks for this window.
     pub fn listen(&self, show: impl Fn() + Send + 'static) {
-        let event = self.show_event;
-        if event == 0 {
+        let event = self.show_event.clone();
+        if event.0 == 0 {
             return;
         }
         let _ = std::thread::Builder::new()
             .name("migration-instance-show".into())
             .spawn(move || loop {
-                if unsafe { WaitForSingleObject(event as _, INFINITE) } != WAIT_OBJECT_0 {
+                if unsafe { WaitForSingleObject(event.0 as _, INFINITE) } != WAIT_OBJECT_0 {
                     return;
                 }
                 show();
@@ -94,6 +173,18 @@ pub fn signal_owner(runtime: &Path) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     false
+}
+
+pub fn startup_notice(problem: &str) {
+    let caption = wide("PC Migration Helper could not start");
+    let text = wide(problem);
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR) };
+}
+
+pub fn retry_startup(problem: &str) -> bool {
+    let caption = wide("PC Migration Helper could not open its data");
+    let text = wide(&format!("{problem}\n\nIf another copy is open, close it normally and choose Retry. For a damaged database, choose Cancel and preserve the database and its WAL together before recovery."));
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_RETRYCANCEL | MB_ICONERROR) == IDRETRY }
 }
 
 /// Shown only when the running copy could not be asked to come forward.

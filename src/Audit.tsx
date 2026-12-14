@@ -1,3 +1,4 @@
+import { startVisiblePolling } from './visible-polling';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -62,9 +63,8 @@ export function useAuditStatus(enabled: boolean, onStatsChanged: () => boolean):
       } finally { inFlight = false; }
     }
     refreshRef.current = refresh;
-    void refresh();
-    const timer = setInterval(() => { void refresh(); }, 2000);
-    return () => { active = false; clearInterval(timer); refreshRef.current = async () => {}; };
+    const stopPolling = startVisiblePolling(() => { void refresh(); }, 2000);
+    return () => { active = false; stopPolling(); refreshRef.current = async () => {}; };
   }, [enabled]);
   async function control(action: 'start' | 'pause' | 'resume', scope: 'all' | 'here', path: string): Promise<void> {
     if (busy) return;

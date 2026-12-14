@@ -1,3 +1,4 @@
+import { startVisiblePolling } from './visible-polling';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -123,9 +124,8 @@ export function useReviewActivity(
         // Transient activity delivery cannot invalidate the saved journal or the folder controls.
       } finally { inFlight = false; }
     }
-    const interval = setInterval(() => { void poll(); }, POLL_MS);
-    void poll();
-    return () => { active = false; clearInterval(interval); };
+    const stopPolling = startVisiblePolling(() => { void poll(); }, POLL_MS);
+    return () => { active = false; stopPolling(); };
   }, [enabled]);
   return snapshot;
 }

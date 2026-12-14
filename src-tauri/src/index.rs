@@ -6,13 +6,15 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, TryLockError,
     },
+    time::{Duration, Instant},
 };
 
 pub(crate) const MISSING: &str = "Missing or changed type since the previous observation; retained for review";
@@ -26,6 +28,7 @@ const CHANGE_SETTLE_SECONDS: i64 = 2;
 /// A folder that keeps changing is re-read at most this often.
 const CHANGE_REPEAT_SECONDS: i64 = 5;
 const CHANGE_BATCH: usize = 50;
+const VISIT_PAGE: i64 = 256;
 const LINK: &str = "Reparse point/link intentionally not followed; target coverage unknown";
 pub(crate) const SCAN_OWNS_ENUMERATION: &str = "The running inventory owns directory enumeration.";
 /// A `directories` row the latest inventory recorded as a skipped generated folder, or
@@ -66,6 +69,7 @@ pub struct Index {
     pub cancel: Arc<AtomicBool>,
     refresh_locks: Arc<[Mutex<()>; 64]>,
     worker_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    scan_transition: Arc<Mutex<()>>,
     priority_plan: Arc<Mutex<PriorityPlan>>,
     priority_applied: Arc<Mutex<Option<u64>>>,
     /// Called on the inventory thread after a run ends and `running` is false.
@@ -75,8 +79,10 @@ pub struct Index {
     refresher: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     /// The folder under review: its after-restart check is read first.
     verify_focus: Arc<Mutex<Option<String>>>,
-    /// After-restart checks still being queued (the queueing runs in the background).
-    verify_queueing: Arc<std::sync::atomic::AtomicUsize>,
+    /// Coverage gaps retained until their verification jobs have been committed.
+    verify_requests: Arc<Mutex<BTreeMap<String, u64>>>,
+    verify_request_id: Arc<AtomicU64>,
+    verification_writer: Arc<Mutex<()>>,
 }
 impl Index {
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -87,15 +93,18 @@ impl Index {
             cancel: Arc::new(AtomicBool::new(false)),
             refresh_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             worker_handle: Arc::new(Mutex::new(None)),
+            scan_transition: Arc::new(Mutex::new(())),
             priority_plan: Arc::new(Mutex::new(PriorityPlan::default())),
             priority_applied: Arc::new(Mutex::new(None)),
             finished: Arc::new(Mutex::new(None)),
             refresh_stop: Arc::new(AtomicBool::new(false)),
             refresher: Arc::new(Mutex::new(None)),
             verify_focus: Arc::new(Mutex::new(None)),
-            verify_queueing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            verify_requests: Arc::default(),
+            verify_request_id: Arc::default(),
+            verification_writer: Arc::default(),
         };
-        let db = s.connect()?;
+        let mut db = s.connect()?;
         db.execute_batch("PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS directories(path TEXT PRIMARY KEY COLLATE NOCASE,signature TEXT,changed_at TEXT,observed_at TEXT,files INTEGER,folders INTEGER,bytes INTEGER,problem TEXT);
             CREATE TABLE IF NOT EXISTS directory_children(parent TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,generation TEXT,PRIMARY KEY(parent,path));
@@ -146,24 +155,23 @@ impl Index {
         // Folders checked again after an interval nobody observed (the app was closed),
         // and when that check was queued for each scan root. Separate tables, so builds
         // that write `refresh_due` and `scan_roots` by position still work after a rollback.
-        db.execute_batch("CREATE TABLE IF NOT EXISTS verify_due(path TEXT PRIMARY KEY COLLATE NOCASE,since TEXT NOT NULL);
+        db.execute_batch("CREATE TABLE IF NOT EXISTS verify_due(path TEXT PRIMARY KEY COLLATE NOCASE,since TEXT NOT NULL,generation INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS scan_root_checks(path TEXT PRIMARY KEY COLLATE NOCASE,verify_gap TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS refresh_due_order ON refresh_due(not_before);
             CREATE INDEX IF NOT EXISTS queue_lane_path ON queue(state,lane,path);
             CREATE INDEX IF NOT EXISTS directories_problem ON directories(problem) WHERE problem IS NOT NULL;
             DROP INDEX IF EXISTS queue_state;").map_err(error)?;
-        let seeded: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM scan_roots)", [], |row| row.get(0)).map_err(error)?;
-        if !seeded {
-            // Data from a build that kept one record for the last inventory.
-            let raw: String = db.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0)).map_err(error)?;
-            let scan: Value = serde_json::from_str(&raw).unwrap_or_default();
-            let finished = (scan["status"] == "complete").then(|| scan["finishedAt"].as_str()).flatten();
-            for root in scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                db.execute("INSERT OR IGNORE INTO scan_roots(path,started_at,finished_at,include_generated) VALUES(?1,?2,?3,?4)", params![
-                    root, scan["startedAt"].as_str().unwrap_or(""), finished, scan["includeGenerated"] == true,
-                ]).map_err(error)?;
-            }
+        let has_generation: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('verify_due') WHERE name='generation')",
+            [], |row| row.get(0),
+        ).map_err(error)?;
+        if !has_generation {
+            db.execute("ALTER TABLE verify_due ADD COLUMN generation INTEGER NOT NULL DEFAULT 0", []).map_err(error)?;
         }
+        db.execute("INSERT OR IGNORE INTO meta VALUES('verifySequence','0')", []).map_err(error)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        reconcile_legacy_scan(&tx)?;
+        tx.commit().map_err(error)?;
         Ok(s)
     }
     pub(crate) fn update_priority(&self, doc: &Value, volumes: &[Volume]) {
@@ -246,6 +254,36 @@ impl Index {
         }
         Ok(())
     }
+    pub fn join_stopped_until(&self, deadline: Instant) -> Result<(), String> {
+        loop {
+            match self.worker_handle.try_lock() {
+                Ok(mut worker) => {
+                    if !self.running.load(Ordering::SeqCst)
+                        && worker.as_ref().is_none_or(|handle| handle.is_finished())
+                    {
+                        match self.verification_writer.try_lock() {
+                            Ok(_verification) => {
+                                if let Some(handle) = worker.take() {
+                                    handle.join().map_err(|_| "Inventory coordinator panicked during shutdown".to_owned())?;
+                                }
+                                return Ok(());
+                            }
+                            Err(TryLockError::Poisoned(problem)) => return Err(error(problem)),
+                            Err(TryLockError::WouldBlock) => {}
+                        }
+                    }
+                }
+                Err(TryLockError::Poisoned(problem)) => return Err(error(problem)),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Inventory or change re-read is still stopping".into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+
     #[cfg(test)]
     pub fn checkpoint(&self) -> Result<(), String> {
         self.checkpoint_with_timeout(std::time::Duration::from_secs(15))
@@ -283,34 +321,31 @@ impl Index {
             .map_err(error)
     }
     pub fn scan_status(&self) -> Result<Value, String> {
+        self.read_status(false).map(|(status, _)| status)
+    }
+
+    pub(crate) fn status_with_gaps(&self) -> Result<(Value, Value), String> {
+        self.read_status(true)
+    }
+
+    fn read_status(&self, include_gaps: bool) -> Result<(Value, Value), String> {
         let mut db = self.connect()?;
-        if !self.running.load(Ordering::SeqCst) {
-            self.apply_priority(&mut db)?;
-        }
+        if !self.running.load(Ordering::SeqCst) { self.apply_priority(&mut db)?; }
         let db = db.transaction().map_err(error)?;
         let raw: String = db
             .query_row("SELECT value FROM meta WHERE key='scan'", [], |r| r.get(0))
             .map_err(error)?;
         let mut v: Value = serde_json::from_str(&raw).map_err(error)?;
-        v["pending"] = json!(db
-            .query_row(
-                "SELECT count(*) FROM queue WHERE state='pending'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .map_err(error)?);
-        v["active"] = json!(db
-            .query_row(
-                "SELECT count(*) FROM queue WHERE state='working'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .map_err(error)?);
-        let (marked_pending, marked_active): (i64, i64) = db.query_row(
-            "SELECT (SELECT count(*) FROM queue WHERE state='pending' AND priority=1),
-                    (SELECT count(*) FROM queue WHERE state='working' AND priority=1)",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(error)?;
+        let mut counts = db.prepare("SELECT state, priority, count(*) FROM queue WHERE state IN ('pending','working') GROUP BY state,priority").map_err(error)?;
+        let rows = counts.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).map_err(error)?;
+        let (mut pending, mut active, mut marked_pending, mut marked_active) = (0, 0, 0, 0);
+        for row in rows {
+            let (state, priority, n) = row.map_err(error)?;
+            if state == "pending" { pending += n; if priority == 1 { marked_pending += n; } }
+            else { active += n; if priority == 1 { marked_active += n; } }
+        }
+        v["pending"] = json!(pending);
+        v["active"] = json!(active);
         v["markedPending"] = json!(marked_pending);
         v["markedActive"] = json!(marked_active);
         v["currentPath"] = json!(db
@@ -344,10 +379,13 @@ impl Index {
             "SELECT count(*) FROM queue WHERE state='skipped'",
             [], |row| row.get::<_, i64>(0),
         ).map_err(error)?);
-        Ok(v)
+        let gaps = if include_gaps { Self::gap_rows(&db)? } else { Value::Null };
+        Ok((v, gaps))
     }
-    pub fn gaps(&self) -> Result<Value, String> {
-        let db = self.connect()?;
+    #[cfg(test)]
+    fn gaps(&self) -> Result<Value, String> { Self::gap_rows(&self.connect()?) }
+
+    fn gap_rows(db: &Connection) -> Result<Value, String> {
         let mut q = db.prepare(
             "SELECT path,problem,observed_at FROM (
                  SELECT path,problem,observed_at FROM directories WHERE problem IS NOT NULL
@@ -403,6 +441,10 @@ impl Index {
     }
     pub fn record_gap(&self, path: &str, problem: &str) -> Result<(), String> {
         let mut db = self.connect()?;
+        Self::record_gap_on(&mut db, path, problem)
+    }
+
+    fn record_gap_on(db: &mut Connection, path: &str, problem: &str) -> Result<(), String> {
         let tx = db.transaction().map_err(error)?;
         let before: Option<Option<String>> = tx.query_row("SELECT problem FROM directories WHERE path=?1 AND observed_at IS NOT NULL",
             [path], |r| r.get(0)).optional().map_err(error)?;
@@ -503,6 +545,14 @@ impl Index {
         cache_files: bool,
         entry_limit: Option<usize>,
     ) -> Result<(), String> {
+        self.refresh_with_writer(db, None, path, volumes, cancel, cache_files, entry_limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_with_writer(
+        &self, db: &mut Connection, writer: Option<&Mutex<Connection>>, path: &str,
+        volumes: &[Volume], cancel: Option<&AtomicBool>, cache_files: bool, entry_limit: Option<usize>,
+    ) -> Result<(), String> {
         // Fixed lock stripes serialize generations of the same directory without retaining a
         // growing map of every visited path. Different directories usually proceed concurrently.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -510,14 +560,15 @@ impl Index {
         let _guard = self.refresh_locks[hasher.finish() as usize % 64]
             .lock()
             .map_err(|_| "Folder refresh lock failed")?;
-        let result = self.refresh_observing_on(db, path, volumes, cancel, cache_files, entry_limit, || {});
+        let result = self.refresh_observing_on(db, writer, path, volumes, cancel, cache_files, entry_limit, || {});
         if let Err(e) = &result {
-            if e != "Paused" {
-                self.record_gap(path, e)?;
-            }
-            // Unpublished generations are never visible, even when cleanup
-            // itself is interrupted; a later complete refresh can reclaim them.
-            self.clean_observation_generations(db, path)?;
+            with_writer(db, writer, |db| {
+                if e != "Paused" {
+                    Self::record_gap_on(db, path, e)?;
+                }
+                // Unpublished generations remain invisible even if cleanup stops.
+                self.clean_observation_generations(db, path)
+            })?;
         }
         result
     }
@@ -531,12 +582,13 @@ impl Index {
         entry_limit: Option<usize>,
         before_publication: impl FnOnce(),
     ) -> Result<(), String> {
-        self.refresh_observing_on(&mut self.connect()?, path, volumes, cancel, cache_files, entry_limit, before_publication)
+        self.refresh_observing_on(&mut self.connect()?, None, path, volumes, cancel, cache_files, entry_limit, before_publication)
     }
     #[allow(clippy::too_many_arguments)]
     fn refresh_observing_on(
         &self,
         db: &mut Connection,
+        writer: Option<&Mutex<Connection>>,
         path: &str,
         volumes: &[Volume],
         cancel: Option<&AtomicBool>,
@@ -582,6 +634,8 @@ impl Index {
                     continue;
                 }
             };
+            // Windows enumeration can return an older size or modification time for
+            // an edited entry. Backup baselines require the same path stat as before.
             let e = filesystem::inspect(&item.path());
             // Order-independent full-digest metadata fingerprint; never backup content verification.
             let digest = Sha256::digest(format!("{}|{}", e.name, e.fingerprint).as_bytes());
@@ -600,16 +654,9 @@ impl Index {
             }
             chunk.push(e);
             if chunk.len() == 500 {
-                Self::flush_chunk_on(
-                    db,
-                    path,
-                    &generation,
-                    &chunk,
-                    cache_files,
-                    scanning,
-                    files,
-                    bytes,
-                )?;
+                with_writer(db, writer, |db| Self::flush_chunk_on(
+                    db, path, &generation, &chunk, cache_files, scanning, files, bytes,
+                ))?;
                 chunk.clear();
             }
         }
@@ -635,74 +682,76 @@ impl Index {
                 samples.join("; ")
             ))
         };
-        let tx = db.transaction().map_err(error)?;
-        // Publish the final batch and its summary in one commit, avoiding a redundant
-        // journal sync for the overwhelmingly common small-directory case.
-        Self::flush_chunk_in(
-            &tx,
-            path,
-            &generation,
-            &chunk,
-            cache_files,
-            scanning,
-            files,
-            bytes,
-        )?;
-        let ambiguous: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM observation_members WHERE parent=?1 AND generation=?2 GROUP BY folded_name HAVING count(*)>1)",
-            params![path.to_lowercase(),generation], |r|r.get(0),
-        ).map_err(error)?;
-        if ambiguous {
-            problem = Some("Names collide under the review identity rules; membership remains unknown until this scope is resolved".into());
-        }
-        let observed = now();
-        let (files_sql, folders_sql, bytes_sql) = (
-            sqlite_count(files)?,
-            sqlite_count(folders)?,
-            sqlite_count(bytes)?,
-        );
-        // A re-observation that differs from a published one. A first observation has
-        // nothing to differ from; its parent's changed listing already counted it.
-        let previous: Option<(Option<String>, Option<String>)> = tx.query_row(
-            "SELECT signature,problem FROM directories WHERE path=?1 AND signature IS NOT NULL",
-            [path], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(error)?;
-        let mut differs = previous.is_some_and(|(old_signature, old_problem)|
-            old_signature.as_deref() != Some(signature.as_str()) || old_problem != problem);
-        tx.execute("INSERT INTO directories(path,signature,changed_at,observed_at,files,folders,bytes,problem) VALUES(?1,?2,?3,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET changed_at=CASE WHEN signature IS NOT NULL AND signature=?2 AND coalesce(problem,'')=coalesce(?7,'') THEN changed_at ELSE ?3 END,signature=?2,observed_at=?3,files=?4,folders=?5,bytes=?6,problem=?7",params![path,signature,observed,files_sql,folders_sql,bytes_sql,problem]).map_err(error)?;
-        // Absence is established only by complete parent enumeration, never by a failed/paused scan.
-        if errors == 0 {
-            let mut missing = tx
-                .prepare("SELECT path FROM directory_children WHERE parent=?1 AND generation<>?2")
-                .map_err(error)?;
-            let rows = missing
-                .query_map(params![path, generation], |row| row.get::<_, String>(0))
-                .map_err(error)?;
-            for row in rows {
-                let absent = row.map_err(error)?;
-                let (low, high) = subtree(&absent);
-                differs |= tx.execute("UPDATE directories SET problem=?1,observed_at=?2,changed_at=?2 WHERE (path=?3 OR (path>=?4 AND path<?5)) AND coalesce(problem,'')<>?1",params![MISSING,observed,absent,low,high]).map_err(error)? > 0;
+        with_writer(db, writer, |db| {
+            let tx = db.transaction().map_err(error)?;
+            // Publish the final batch and its summary in one commit, avoiding a redundant
+            // journal sync for the overwhelmingly common small-directory case.
+            Self::flush_chunk_in(
+                &tx,
+                path,
+                &generation,
+                &chunk,
+                cache_files,
+                scanning,
+                files,
+                bytes,
+            )?;
+            let ambiguous: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observation_members WHERE parent=?1 AND generation=?2 GROUP BY folded_name HAVING count(*)>1)",
+                params![path.to_lowercase(),generation], |r|r.get(0),
+            ).map_err(error)?;
+            if ambiguous {
+                problem = Some("Names collide under the review identity rules; membership remains unknown until this scope is resolved".into());
             }
-        }
-        if differs {
-            touch_changes(&tx, path)?;
-        }
-        if cache_files && errors == 0 && !ambiguous {
-            tx.execute("INSERT INTO listing_heads VALUES(?1,?2,?3) ON CONFLICT(parent) DO UPDATE SET generation=?2,observed_at=?3",params![path,generation,observed]).map_err(error)?;
-        }
-        tx.execute("INSERT INTO observation_heads VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(parent) DO UPDATE SET source_path=?2,generation=?3,fingerprint=?4,identity=?5,observed_at=?6,problem=?7",params![path.to_lowercase(),path,generation,before.fingerprint,identity,observed,problem]).map_err(error)?;
-        touch_observations(&tx, path)?;
-        tx.commit().map_err(error)?;
-        self.clean_observation_generations(db, path)?;
-        if (errors > 0 || ambiguous) && cache_files {
-            return Err(format!(
-                "Directory listing incomplete: {}. Previous complete listing retained.",
-                problem.unwrap_or_default()
-            ));
-        }
-        if cache_files {
-            self.clean_old_generations(path)?;
-        }
-        Ok(())
+            let observed = now();
+            let (files_sql, folders_sql, bytes_sql) = (
+                sqlite_count(files)?,
+                sqlite_count(folders)?,
+                sqlite_count(bytes)?,
+            );
+            // A re-observation that differs from a published one. A first observation has
+            // nothing to differ from; its parent's changed listing already counted it.
+            let previous: Option<(Option<String>, Option<String>)> = tx.query_row(
+                "SELECT signature,problem FROM directories WHERE path=?1 AND signature IS NOT NULL",
+                [path], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(error)?;
+            let mut differs = previous.is_some_and(|(old_signature, old_problem)|
+                old_signature.as_deref() != Some(signature.as_str()) || old_problem != problem);
+            tx.execute("INSERT INTO directories(path,signature,changed_at,observed_at,files,folders,bytes,problem) VALUES(?1,?2,?3,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET changed_at=CASE WHEN signature IS NOT NULL AND signature=?2 AND coalesce(problem,'')=coalesce(?7,'') THEN changed_at ELSE ?3 END,signature=?2,observed_at=?3,files=?4,folders=?5,bytes=?6,problem=?7",params![path,signature,observed,files_sql,folders_sql,bytes_sql,problem]).map_err(error)?;
+            // Absence is established only by complete parent enumeration, never by a failed/paused scan.
+            if errors == 0 {
+                let mut missing = tx
+                    .prepare("SELECT path FROM directory_children WHERE parent=?1 AND generation<>?2")
+                    .map_err(error)?;
+                let rows = missing
+                    .query_map(params![path, generation], |row| row.get::<_, String>(0))
+                    .map_err(error)?;
+                for row in rows {
+                    let absent = row.map_err(error)?;
+                    let (low, high) = subtree(&absent);
+                    differs |= tx.execute("UPDATE directories SET problem=?1,observed_at=?2,changed_at=?2 WHERE (path=?3 OR (path>=?4 AND path<?5)) AND coalesce(problem,'')<>?1",params![MISSING,observed,absent,low,high]).map_err(error)? > 0;
+                }
+            }
+            if differs {
+                touch_changes(&tx, path)?;
+            }
+            if cache_files && errors == 0 && !ambiguous {
+                tx.execute("INSERT INTO listing_heads VALUES(?1,?2,?3) ON CONFLICT(parent) DO UPDATE SET generation=?2,observed_at=?3",params![path,generation,observed]).map_err(error)?;
+            }
+            tx.execute("INSERT INTO observation_heads VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(parent) DO UPDATE SET source_path=?2,generation=?3,fingerprint=?4,identity=?5,observed_at=?6,problem=?7",params![path.to_lowercase(),path,generation,before.fingerprint,identity,observed,problem]).map_err(error)?;
+            touch_observations(&tx, path)?;
+            tx.commit().map_err(error)?;
+            self.clean_observation_generations(db, path)?;
+            if (errors > 0 || ambiguous) && cache_files {
+                return Err(format!(
+                    "Directory listing incomplete: {}. Previous complete listing retained.",
+                    problem.unwrap_or_default()
+                ));
+            }
+            if cache_files {
+                self.clean_old_generations(db, path)?;
+            }
+            Ok(())
+        })
     }
     #[cfg(test)]
     fn flush_chunk(
@@ -760,24 +809,21 @@ impl Index {
         bytes: u64,
     ) -> Result<(), String> {
         let observed = now();
+        let parent_key = path.to_lowercase();
         for e in entries {
-            tx.execute(
-                "INSERT OR REPLACE INTO observation_members VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    path.to_lowercase(),
+            tx.prepare_cached("INSERT OR REPLACE INTO observation_members VALUES(?1,?2,?3,?4,?5,?6,?7)")
+            .map_err(error)?.execute(params![
+                    parent_key,
                     generation,
                     e.name,
                     e.name.to_lowercase(),
                     e.kind,
                     e.fingerprint,
                     e.problem
-                ],
-            )
-            .map_err(error)?;
+                ]).map_err(error)?;
             if cache_files {
-                tx.execute(
-                    "INSERT OR REPLACE INTO listing_entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![
+                tx.prepare_cached("INSERT OR REPLACE INTO listing_entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+                .map_err(error)?.execute(params![
                         path,
                         generation,
                         e.path,
@@ -787,9 +833,7 @@ impl Index {
                         e.modified,
                         e.fingerprint,
                         e.problem
-                    ],
-                )
-                .map_err(error)?;
+                    ]).map_err(error)?;
             }
             if e.kind == "folder" || e.kind == "link" || e.problem.is_some() {
                 tx.execute("INSERT INTO directory_children VALUES(?1,?2,?3) ON CONFLICT(parent,path) DO UPDATE SET generation=?3",params![path,e.path,generation]).map_err(error)?;
@@ -820,8 +864,7 @@ impl Index {
         }
         Ok(())
     }
-    fn clean_old_generations(&self, path: &str) -> Result<(), String> {
-        let db = self.connect()?;
+    fn clean_old_generations(&self, db: &Connection, path: &str) -> Result<(), String> {
         loop {
             let removed=db.execute("DELETE FROM listing_entries WHERE rowid IN (SELECT rowid FROM listing_entries WHERE parent=?1 AND generation<>coalesce((SELECT generation FROM listing_heads WHERE parent=?1),'') LIMIT 500)",[path]).map_err(error)?;
             if removed == 0 {
@@ -839,7 +882,8 @@ impl Index {
         }
         Ok(())
     }
-    // Callback can stop early; this never allocates a complete-directory Vec.
+    /// Release the SQLite snapshot before the visitor performs arbitrary read or
+    /// filesystem work. Page one published listing using its indexed kind/name order.
     pub fn each_entry(
         &self,
         path: &str,
@@ -847,13 +891,48 @@ impl Index {
         mut visit: impl FnMut(Entry) -> bool,
     ) -> Result<(), String> {
         let db = self.connect()?;
-        let mut q=db.prepare("SELECT path,name,kind,size,modified,fingerprint,problem FROM listing_entries WHERE parent=?1 AND generation=(SELECT generation FROM listing_heads WHERE parent=?1) AND instr(lower(name),lower(?2))>0 ORDER BY CASE kind WHEN 'folder' THEN 0 WHEN 'link' THEN 1 ELSE 2 END,name COLLATE NOCASE").map_err(error)?;
-        let rows = q
-            .query_map(params![path, search], entry_row)
-            .map_err(error)?;
-        for row in rows {
-            if !visit(row.map_err(error)?) {
-                break;
+        let head = |db: &Connection| db.query_row(
+            "SELECT generation FROM listing_heads WHERE parent=?1", [path], |row| row.get::<_, String>(0),
+        ).optional().map_err(error);
+        let Some(generation) = head(&db)? else { return Ok(()) };
+        for kinds in [&["folder"][..], &["link"][..], &["file", "unavailable"][..]] {
+            let mut cursor = String::new();
+            loop {
+                let tx = db.unchecked_transaction().map_err(error)?;
+                if head(&tx)?.as_deref() != Some(generation.as_str()) {
+                    return Err("The folder listing changed during review. Refresh and try again.".into());
+                }
+                let mut page = Vec::new();
+                {
+                    let mut q = tx.prepare_cached(
+                        "SELECT path,name,kind,size,modified,fingerprint,problem FROM listing_entries
+                         WHERE parent=?1 AND generation=?2 AND kind=?3 AND name COLLATE NOCASE > ?4
+                           AND instr(lower(name),lower(?5))>0 ORDER BY name COLLATE NOCASE LIMIT ?6",
+                    ).map_err(error)?;
+                    for kind in kinds {
+                        let rows = q.query_map(params![path, generation, kind, cursor, search, VISIT_PAGE], entry_row)
+                            .map_err(error)?;
+                        page.extend(rows.collect::<Result<Vec<_>, _>>().map_err(error)?);
+                    }
+                }
+                tx.commit().map_err(error)?;
+                if kinds.len() > 1 {
+                    // SQLite's NOCASE folds ASCII only. Preserve its cross-kind order.
+                    page.sort_by_cached_key(|entry| entry.name.to_ascii_lowercase());
+                    page.truncate(VISIT_PAGE as usize);
+                }
+                let full = page.len() == VISIT_PAGE as usize;
+                if let Some(last) = page.last() {
+                    cursor.clone_from(&last.name);
+                }
+                for entry in page {
+                    if !visit(entry) {
+                        return Ok(());
+                    }
+                }
+                if !full {
+                    break;
+                }
             }
         }
         Ok(())
@@ -911,27 +990,51 @@ impl Index {
         Ok(true)
     }
     pub fn known_dirs(&self, search: &str) -> Result<Vec<String>, String> {
+        // Windows paths cannot contain a NUL or exceed the Windows UTF-16 path limit.
+        if search.contains('\0') || search.encode_utf16().count() >= 32_768 {
+            return Ok(Vec::new());
+        }
         let db = self.connect()?;
-        let mut q=db.prepare("SELECT path FROM directories WHERE instr(lower(path),lower(?1))>0 ORDER BY path COLLATE NOCASE LIMIT 500").map_err(error)?;
-        let rows = q.query_map([search], |r| r.get(0)).map_err(error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(error)
+        if search.is_empty() {
+            let mut q = db.prepare("SELECT path FROM directories ORDER BY path LIMIT 500").map_err(error)?;
+            let rows = q.query_map([], |row| row.get(0)).map_err(error)?;
+            return rows.collect::<Result<_, _>>().map_err(error);
+        }
+        if let Some((low, high)) = absolute_search_range(search) {
+            let mut q = db.prepare("SELECT path FROM directories WHERE path>=?1 AND path<?2 ORDER BY path LIMIT 500").map_err(error)?;
+            let rows = q.query_map(params![low, high], |row| row.get(0)).map_err(error)?;
+            return rows.collect::<Result<_, _>>().map_err(error);
+        }
+        // An interior literal cannot use the path index to seek. Scanning it in
+        // result order still permits early exit after 500 matches without a sort.
+        let mut q = db.prepare("SELECT path FROM directories WHERE instr(lower(path),lower(?1))>0 ORDER BY path LIMIT 500").map_err(error)?;
+        let rows = q.query_map([search], |row| row.get(0)).map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)
     }
     pub fn each_directory(&self, mut visit: impl FnMut(String) -> bool) -> Result<(), String> {
         let db = self.connect()?;
-        let mut query = db
-            .prepare(
-                "SELECT path FROM directories WHERE problem IS NULL ORDER BY path COLLATE NOCASE",
-            )
-            .map_err(error)?;
-        let rows = query
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(error)?;
-        for row in rows {
-            if !visit(row.map_err(error)?) {
-                break;
+        let mut after = String::new();
+        loop {
+            let page = {
+                let mut query = db.prepare_cached(
+                    "SELECT path FROM directories WHERE path>?1 AND problem IS NULL ORDER BY path LIMIT ?2",
+                ).map_err(error)?;
+                let rows = query.query_map(params![after, VISIT_PAGE], |row| row.get::<_, String>(0)).map_err(error)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(error)?
+            };
+            let full = page.len() == VISIT_PAGE as usize;
+            if let Some(last) = page.last() {
+                after.clone_from(last);
+            }
+            for path in page {
+                if !visit(path) {
+                    return Ok(());
+                }
+            }
+            if !full {
+                return Ok(());
             }
         }
-        Ok(())
     }
     /// Add `roots` to the running inventory, ahead of its other work. A root the run
     /// already covers keeps what it has read and reads the rest first; any other root
@@ -944,9 +1047,6 @@ impl Index {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
         let raw: String = tx.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0)).map_err(error)?;
         let mut scan: Value = serde_json::from_str(&raw).map_err(error)?;
-        if (scan["includeGenerated"] == true) != include_generated {
-            return Err("The running inventory made a different choice about generated folders. Pause it or let it finish, then scan this folder.".into());
-        }
         let running: Vec<String> = scan["roots"].as_array().into_iter().flatten()
             .filter_map(Value::as_str).map(str::to_owned).collect();
         tx.execute("UPDATE queue SET lane=?1 WHERE state='pending' AND lane=?2", params![LANE_EARLIER, LANE_REQUESTED])
@@ -955,8 +1055,19 @@ impl Index {
         let mut added = Vec::new();
         for root in roots {
             let (low, high) = subtree(root);
-            if running.iter().any(|covering| filesystem::under(root, covering)) {
-                tx.execute("UPDATE queue SET lane=?1 WHERE state='pending' AND (path=?2 OR (path>=?3 AND path<?4))",
+            let covering = running.iter().any(|cover| filesystem::under(root, cover));
+            let inside_generated = if let Some((pass, _)) = scan_policy(&tx, root)? {
+                !pass.eq_ignore_ascii_case(root)
+                    && generated_ancestor(root, &[pass.as_str()], volumes)
+                        .is_some_and(|generated| !generated.eq_ignore_ascii_case(root))
+            } else {
+                false
+            };
+            if covering && !inside_generated {
+                if scan_policy(&tx, root)?.map_or(scan["includeGenerated"] == true, |(_, include)| include) != include_generated {
+                    return Err("The covering inventory made a different choice about generated folders. Pause it or let it finish, then scan this folder.".into());
+                }
+                tx.execute("UPDATE queue SET lane=?1 WHERE state='pending' AND lane<>0 AND (path=?2 OR (path>=?3 AND path<?4))",
                     params![LANE_REQUESTED, root, low, high]).map_err(error)?;
             } else {
                 tx.execute("DELETE FROM queue WHERE state<>'working' AND (path=?1 OR (path>=?2 AND path<?3))",
@@ -978,25 +1089,48 @@ impl Index {
     /// it changes becomes due for re-reading, and so does `path` itself when it is a
     /// folder the inventory has read. Folders never inventoried, links and folders the
     /// inventory skipped as generated are left alone, as a scan would.
+    #[cfg(test)]
     pub(crate) fn note_change(&self, path: &str) -> Result<(), String> {
-        let db = self.connect()?;
+        self.note_changes(&[path.to_owned()])
+    }
+
+    pub(crate) fn note_changes(&self, paths: &[String]) -> Result<(), String> {
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for path in paths {
+            let parent = Path::new(path).parent().and_then(Path::to_str);
+            let itself = Path::new(path).is_dir().then_some(path.as_str());
+            for target in parent.into_iter().chain(itself) {
+                if seen.insert(target.to_lowercase()) {
+                    targets.push(target);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
         let since = now();
         let not_before = later(CHANGE_SETTLE_SECONDS);
-        let parent = Path::new(path).parent().and_then(Path::to_str);
-        // A removed folder is not read itself: its parent's listing records the absence.
-        let itself = Path::new(path).is_dir().then_some(path);
-        for target in parent.into_iter().chain(itself) {
-            let readable: bool = db.query_row(
+        {
+            let mut readable = tx.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM directories WHERE path=?1 AND observed_at IS NOT NULL
                  AND coalesce(problem,'') NOT IN (?2,?3))",
-                params![target, LINK, MISSING], |r| r.get(0)).map_err(error)?;
-            if !readable || skipped_at_or_above(&db, target)? {
-                continue;
+            ).map_err(error)?;
+            let mut schedule = tx.prepare_cached(
+                "INSERT INTO refresh_due(path,since,not_before,reason) VALUES(?1,?2,?3,'change')
+                 ON CONFLICT(path) DO UPDATE SET since=?2",
+            ).map_err(error)?;
+            for target in targets {
+                if readable.query_row(params![target, LINK, MISSING], |r| r.get::<_, bool>(0)).map_err(error)?
+                    && !skipped_in_pass(&tx, target)?
+                {
+                    schedule.execute(params![target, since, not_before]).map_err(error)?;
+                }
             }
-            db.execute("INSERT INTO refresh_due(path,since,not_before,reason) VALUES(?1,?2,?3,'change') ON CONFLICT(path) DO UPDATE SET since=?2",
-                params![target, since, not_before]).map_err(error)?;
         }
-        Ok(())
+        tx.commit().map_err(error)
     }
 
     /// Stop change re-reads while the app exits (`true`), or let them continue.
@@ -1012,25 +1146,41 @@ impl Index {
             return;
         }
         let index = self.clone();
-        *slot = std::thread::Builder::new().name("migration-change-refresh".into()).spawn(move || loop {
-            let worked = if index.refresh_stop.load(Ordering::SeqCst) {
-                0
-            } else {
-                index.refresh_due_batch(&volumes).unwrap_or_else(|problem| {
-                    eprintln!("Change re-read failed: {problem}");
+        *slot = std::thread::Builder::new().name("migration-change-refresh".into()).spawn(move || {
+            let mut connection = None;
+            loop {
+                let worked = if index.refresh_stop.load(Ordering::SeqCst) {
                     0
-                })
-            };
-            if worked < CHANGE_BATCH {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                } else {
+                    index.queue_verification_requests();
+                    let result = if let Some(db) = &mut connection {
+                        index.refresh_due_on(db, &volumes)
+                    } else {
+                        index.connect_worker().and_then(|mut db| {
+                            let result = index.refresh_due_on(&mut db, &volumes);
+                            connection = Some(db);
+                            result
+                        })
+                    };
+                    result.unwrap_or_else(|problem| {
+                        eprintln!("Change re-read failed: {problem}");
+                        connection = None;
+                        0
+                    })
+                };
+                if worked < CHANGE_BATCH {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         }).ok();
     }
 
-    /// One pass over folders due for re-reading; how many were handled. While an
-    /// inventory runs they go to the front of its queue instead.
+    #[cfg(test)]
     pub(crate) fn refresh_due_batch(&self, volumes: &[Volume]) -> Result<usize, String> {
-        let mut db = self.connect_worker()?;
+        self.refresh_due_on(&mut self.connect_worker()?, volumes)
+    }
+
+    fn refresh_due_on(&self, db: &mut Connection, volumes: &[Volume]) -> Result<usize, String> {
         let running = self.running.load(Ordering::SeqCst);
         let mut due: Vec<String> = {
             let mut q = db.prepare("SELECT path FROM refresh_due WHERE not_before<=?1 ORDER BY not_before LIMIT ?2")
@@ -1038,36 +1188,20 @@ impl Index {
             let rows = q.query_map(params![now(), CHANGE_BATCH as i64], |r| r.get(0)).map_err(error)?;
             rows.collect::<Result<_, _>>().map_err(error)?
         };
-        // Then the check after an unobserved interval, the folder under review first. Path
-        // order reads a parent before its children and finishes one branch at a time. A
-        // running inventory reads these itself.
+        // A direct ordered index range can stop after the first page. An OR around
+        // the exact path and the range causes SQLite to sort all matching paths.
         if !running && due.len() < CHANGE_BATCH {
             let focus = self.verify_focus.lock().ok().and_then(|focus| focus.clone());
-            let mut ranges: Vec<(String, String, String)> = focus.iter().map(|focus| {
-                let (low, high) = subtree(focus);
-                (focus.clone(), low, high)
-            }).collect();
-            ranges.push((String::new(), String::new(), "\u{10ffff}".into()));
-            let mut q = db.prepare("SELECT path FROM verify_due WHERE path=?1 OR (path>=?2 AND path<?3) ORDER BY path LIMIT ?4")
-                .map_err(error)?;
-            for (exact, low, high) in ranges {
-                let room = CHANGE_BATCH - due.len();
-                if room == 0 {
-                    break;
-                }
-                let rows = q.query_map(params![exact, low, high, room as i64], |r| r.get::<_, String>(0)).map_err(error)?;
-                for row in rows {
-                    let path = row.map_err(error)?;
-                    if !due.iter().any(|known| known.eq_ignore_ascii_case(&path)) {
-                        due.push(path);
-                    }
-                }
-            }
+            append_verification_paths(db, focus.as_deref(), &mut due)?;
         }
         if due.is_empty() {
             return Ok(0);
         }
         if running {
+            let _transition = self.scan_transition.lock().map_err(error)?;
+            if !self.running.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
             for path in &due {
                 tx.execute("INSERT INTO queue(path,state,priority,lane) VALUES(?1,'pending',0,?2)
@@ -1091,30 +1225,31 @@ impl Index {
                 break;
             }
             // Generated folders the inventory skipped are not read, as a scan would not.
-            if skipped_at_or_above(&db, &path)? {
+            let verification = verification_generation(db, &path)?;
+            if skipped_in_pass(db, &path)? {
                 db.execute("DELETE FROM refresh_due WHERE path=?1", [&path]).map_err(error)?;
-                db.execute("DELETE FROM verify_due WHERE path=?1", [&path]).map_err(error)?;
+                finish_verification(db, &path, verification)?;
                 handled += 1;
                 continue;
             }
             let read_from = now();
-            let result = self.refresh_with(&mut db, &path, volumes, Some(&self.refresh_stop), false, None);
+            let result = self.refresh_with(db, &path, volumes, Some(&self.refresh_stop), false, None);
             match &result {
                 Err(problem) if problem == "Paused" => break,
-                _ => self.after_change_refresh(&mut db, &path, &read_from, &result, volumes)?,
+                _ => self.after_change_refresh(db, &path, &read_from, verification, &result, volumes)?,
             }
             handled += 1;
         }
         Ok(handled)
     }
 
-    fn after_change_refresh(&self, db: &mut Connection, path: &str, read_from: &str, result: &Result<(), String>,
+    fn after_change_refresh(&self, db: &mut Connection, path: &str, read_from: &str, verification: Option<i64>, result: &Result<(), String>,
         volumes: &[Volume]) -> Result<(), String> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
         let retry = result.as_ref().is_err_and(|problem| problem.starts_with("Directory changed during enumeration"));
         if !retry {
             tx.execute("DELETE FROM refresh_due WHERE path=?1 AND since<=?2", params![path, read_from]).map_err(error)?;
-            tx.execute("DELETE FROM verify_due WHERE path=?1 AND since<=?2", params![path, read_from]).map_err(error)?;
+            finish_verification(&tx, path, verification)?;
         }
         // Events during the read, or a folder busy being written: read again later.
         tx.execute("UPDATE refresh_due SET not_before=?2 WHERE path=?1", params![path, later(CHANGE_REPEAT_SECONDS)])
@@ -1201,29 +1336,31 @@ impl Index {
         }
     }
 
-    /// After an interval nobody observed below `root` (the app was closed, or
-    /// monitoring reconnected), queue every folder of the finished inventory passes
-    /// there to be read again and compared, instead of requiring a new pass. Folders
-    /// become current one by one; the interview uses verified branches meanwhile.
+    /// Queue the already-observed folders of every affected pass, including a
+    /// paused pass, so resuming its unread folders cannot hide a coverage gap.
     pub(crate) fn mark_unverified(&self, root: &str) -> Result<usize, String> {
-        let gap = now();
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        let gap = now();
+        let generation: i64 = tx.query_row(
+            "UPDATE meta SET value=cast(value AS INTEGER)+1 WHERE key='verifySequence' RETURNING cast(value AS INTEGER)",
+            [], |r| r.get(0),
+        ).map_err(error)?;
         let roots: Vec<String> = {
-            let mut q = tx.prepare("SELECT path FROM scan_roots WHERE finished_at IS NOT NULL").map_err(error)?;
+            let mut q = tx.prepare("SELECT path FROM scan_roots").map_err(error)?;
             let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(error)?.into_iter()
-                .filter(|pass| filesystem::under(pass, root) || filesystem::under(root, pass)).collect()
+                .filter(|pass| root.is_empty() || filesystem::under(pass, root) || filesystem::under(root, pass)).collect()
         };
         let mut queued = 0;
         for pass in roots {
-            // The narrower of the two: the pass root, or the interval's root inside it.
-            let target = if filesystem::under(&pass, root) { pass.as_str() } else { root };
+            let target = if root.is_empty() || filesystem::under(&pass, root) { pass.as_str() } else { root };
             let (low, high) = subtree(target);
-            queued += tx.execute("INSERT INTO verify_due(path,since)
-                SELECT path,?4 FROM directories WHERE (path=?1 OR (path>=?2 AND path<?3))
+            queued += tx.execute("INSERT INTO verify_due(path,since,generation)
+                SELECT path,?4,?7 FROM directories WHERE (path=?1 OR (path>=?2 AND path<?3))
                 AND observed_at IS NOT NULL AND observed_at<=?4 AND coalesce(problem,'') NOT IN (?5,?6)
-                ON CONFLICT(path) DO NOTHING", params![target, low, high, gap, LINK, MISSING]).map_err(error)?;
+                ON CONFLICT(path) DO UPDATE SET since=excluded.since,generation=excluded.generation
+                WHERE verify_due.generation<excluded.generation", params![target, low, high, gap, LINK, MISSING, generation]).map_err(error)?;
             tx.execute("INSERT INTO scan_root_checks VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET verify_gap=?2",
                 params![pass, gap]).map_err(error)?;
         }
@@ -1231,24 +1368,37 @@ impl Index {
         Ok(queued)
     }
 
-    /// `mark_unverified` on a background thread; `verifying_soon` reports it meanwhile.
-    pub(crate) fn mark_unverified_in_background(&self, root: String) {
-        let index = self.clone();
-        self.verify_queueing.fetch_add(1, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new().name("migration-verify-queue".into()).spawn(move || {
-            if let Err(problem) = index.mark_unverified(&root) {
-                eprintln!("Could not queue the check after an unobserved interval for {root}: {problem}");
+    /// The refresher keeps failed requests pending and retries after a busy database
+    /// releases its writer. The ID prevents an overlapping newer request being removed.
+    pub(crate) fn mark_unverified_in_background(&self, root: String) -> Result<(), String> {
+        let mut requests = self.verify_requests.lock().map_err(error)?;
+        let id = self.verify_request_id.fetch_add(1, Ordering::Relaxed);
+        requests.insert(root, id);
+        Ok(())
+    }
+
+    fn queue_verification_requests(&self) {
+        let next = self.verify_requests.lock().ok().and_then(|requests|
+            requests.iter().next().map(|(root, id)| (root.clone(), *id)));
+        let Some((root, id)) = next else { return };
+        let Ok(_writer) = self.verification_writer.lock() else { return };
+        if self.refresh_stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.mark_unverified(&root) {
+            Ok(_) => {
+                if let Ok(mut requests) = self.verify_requests.lock() {
+                    if requests.get(&root) == Some(&id) {
+                        requests.remove(&root);
+                    }
+                }
             }
-            index.verify_queueing.fetch_sub(1, Ordering::SeqCst);
-        });
-        if spawned.is_err() {
-            self.verify_queueing.fetch_sub(1, Ordering::SeqCst);
+            Err(problem) => eprintln!("Could not queue the check after an unobserved interval for {root}: {problem}"),
         }
     }
 
-    /// The after-restart check is still being queued.
     pub(crate) fn verifying_soon(&self) -> bool {
-        self.verify_queueing.load(Ordering::SeqCst) > 0
+        self.verify_requests.lock().map_or(true, |requests| !requests.is_empty())
     }
 
     /// Folders at or below `path` still wait for their after-restart check.
@@ -1274,31 +1424,16 @@ impl Index {
         Ok(false)
     }
 
-    /// Whether anything at or below `path` waits to be read: a change re-read or
-    /// inventory work.
-    ///
-    /// Inventory work or an after-restart check anywhere below holds the whole branch:
-    /// what it would show is not established. A change re-read holds it only when it
-    /// changes this folder's own listing or a direct subfolder's; deeper changes alter
-    /// counts, not what the question is about, so a large, busy branch is not held
-    /// back by every change inside it.
+    /// Any pending read in the branch can change the facts the interview presents.
     pub(crate) fn branch_busy(&self, db: &Connection, path: &str) -> Result<bool, String> {
-        if self.verifying_below(db, path)? || pending_at_or_below(db, path)? {
+        if self.verifying_below(db, path)? {
             return Ok(true);
         }
         let (low, high) = subtree(path);
-        let mut near = db.prepare_cached("SELECT path FROM refresh_due WHERE path=?1 OR (path>=?2 AND path<?3)
-            UNION ALL SELECT path FROM queue WHERE state IN ('pending','working') AND lane=0 AND (path=?1 OR (path>=?2 AND path<?3))")
-            .map_err(error)?;
-        let rows = near.query_map(params![path, low, high], |r| r.get::<_, String>(0)).map_err(error)?;
-        for row in rows {
-            let due = row.map_err(error)?;
-            if due.eq_ignore_ascii_case(path)
-                || Path::new(&due).parent().and_then(Path::to_str).is_some_and(|parent| parent.eq_ignore_ascii_case(path)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        db.prepare_cached("SELECT
+              EXISTS(SELECT 1 FROM refresh_due WHERE path=?1 OR (path>=?2 AND path<?3))
+              OR EXISTS(SELECT 1 FROM queue WHERE state IN ('pending','working') AND (path=?1 OR (path>=?2 AND path<?3)))")
+            .map_err(error)?.query_row(params![path, low, high], |r| r.get(0)).map_err(error)
     }
 
     pub(crate) fn pending_below(&self, db: &Connection, path: &str) -> Result<bool, String> {
@@ -1313,6 +1448,7 @@ impl Index {
         include_generated: bool,
     ) -> Result<(), String> {
         let mut coordinator = self.worker_handle.lock().map_err(error)?;
+        let _transition = self.scan_transition.lock().map_err(error)?;
         if self.running.load(Ordering::SeqCst) {
             if resume {
                 return Err("An inventory is already running".into());
@@ -1336,7 +1472,8 @@ impl Index {
         self.cancel.store(false, Ordering::Relaxed);
         let init = (|| {
             let mut db = self.connect()?;
-            let tx = db.transaction().map_err(error)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            reconcile_legacy_scan(&tx)?;
             tx.execute("UPDATE queue SET state='pending' WHERE state='working'", [])
                 .map_err(error)?;
             tx.execute("DELETE FROM scan_progress", []).map_err(error)?;
@@ -1365,6 +1502,7 @@ impl Index {
                 }
                 let all = merge_roots(earlier, &roots);
                 tx.execute("UPDATE meta SET value=?1 WHERE key='scan'",[json!({"status":"running","startedAt":started,"roots":all,"includeGenerated":include_generated,"processed":0,"files":0,"bytes":0,"currentFiles":0,"currentBytes":0}).to_string()]).map_err(error)?;
+                remember_scan_owner(&tx, &started)?;
             } else {
                 let pending: i64 = tx
                     .query_row(
@@ -1392,13 +1530,19 @@ impl Index {
         let spawn = std::thread::Builder::new().name("migration-inventory".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(&volumes)))
                 .unwrap_or_else(|_| Err("Inventory stopped unexpectedly; the durable queue can be resumed".into()));
-            if let Err(e) = result {
+            if let Err(e) = &result {
                 if let Ok(db) = worker.connect() {
                     let _ = db.execute_batch("UPDATE queue SET state='pending' WHERE state='working'; DELETE FROM scan_progress;");
                     let _=db.execute("UPDATE meta SET value=json_set(value,'$.status','error','$.error',?1) WHERE key='scan'",[e]);
                 }
             }
-            worker.running.store(false, Ordering::SeqCst);
+            // A successful run already handed off ownership while it committed its
+            // final status. Errors and recovered panics hand it off here.
+            if result.is_err() {
+                if let Ok(_transition) = worker.scan_transition.lock() {
+                    worker.running.store(false, Ordering::SeqCst);
+                }
+            }
             // No index lock is held here; the hook may start work that refreshes folders.
             let finished = worker.finished.lock().ok().and_then(|hook| hook.clone());
             if let Some(finished) = finished {
@@ -1427,163 +1571,209 @@ impl Index {
     fn run_with_workers(&self, volumes: &[Volume], workers: usize) -> Result<(), String> {
         let workers = workers.clamp(1, 8);
         let db = self.connect()?;
+        let writer = Mutex::new(self.connect_worker()?);
         db.execute(
             "UPDATE meta SET value=json_set(value,'$.workers',?1) WHERE key='scan'",
             [workers as i64],
         )
         .map_err(error)?;
-        let raw: String = db.query_row("SELECT value FROM meta WHERE key='scan'", [],
-            |row| row.get(0)).map_err(error)?;
-        let scan: Value = serde_json::from_str(&raw).map_err(error)?;
-        let filtered_roots: Vec<&str> = if scan["includeGenerated"] == true {
-            Vec::new()
-        } else {
-            // Volume roots last: a change re-read outside this inventory's roots
-            // skips generated folders the same way.
-            scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str)
-                .chain(volumes.iter().map(|volume| volume.root.as_str())).collect()
-        };
-        let filtered_roots = filtered_roots.as_slice();
-        // Like the audit pool, bound work and retain the durable queue. Workers claim one
-        // directory at a time; no growing in-memory list or unbounded thread creation.
-        let result = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for n in 0..workers {
-                let handle = std::thread::Builder::new().name(format!("migration-inventory-{n}")).spawn_scoped(scope, || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_worker(volumes, filtered_roots)))
-                        .unwrap_or_else(|_| Err("Inventory worker stopped unexpectedly; the durable queue can be resumed".into()));
-                    if result.is_err() { self.cancel.store(true, Ordering::SeqCst); }
-                    result
-                });
-                match handle {
-                    Ok(handle) => handles.push(handle),
-                    Err(e) => {
-                        self.cancel.store(true, Ordering::SeqCst);
-                        return Err(error(e));
+        // Workers enumerate concurrently. Their claim/publish writes share one
+        // connection so they do not contend through SQLite's busy-sleep loop.
+        loop {
+            let claimed = Mutex::new(VecDeque::new());
+            let result = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for n in 0..workers {
+                    let handle = std::thread::Builder::new().name(format!("migration-inventory-{n}")).spawn_scoped(scope, || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_worker(volumes, &writer, &claimed, workers as i64)))
+                            .unwrap_or_else(|_| Err("Inventory worker stopped unexpectedly; the durable queue can be resumed".into()));
+                        if result.is_err() { self.cancel.store(true, Ordering::SeqCst); }
+                        result
+                    });
+                    match handle {
+                        Ok(handle) => handles.push(handle),
+                        Err(e) => {
+                            self.cancel.store(true, Ordering::SeqCst);
+                            return Err(error(e));
+                        }
                     }
                 }
-            }
-            let mut failure = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        failure.get_or_insert(e);
-                    }
-                    Err(_) => {
-                        failure.get_or_insert("Inventory worker stopped unexpectedly".into());
+                let mut failure = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            failure.get_or_insert(e);
+                        }
+                        Err(_) => {
+                            failure.get_or_insert("Inventory worker stopped unexpectedly".into());
+                        }
                     }
                 }
+                failure.map_or(Ok(()), Err)
+            });
+            let _transition = self.scan_transition.lock().map_err(error)?;
+            let tx = db.unchecked_transaction().map_err(error)?;
+            tx.execute("UPDATE queue SET state='pending' WHERE state='working'", [])
+                .map_err(error)?;
+            tx.execute("DELETE FROM scan_progress", []).map_err(error)?;
+            let status = if result.is_err() {
+                "error"
+            } else if self.cancel.load(Ordering::Relaxed) {
+                "paused"
+            } else {
+                "complete"
+            };
+            if status == "complete" && has_pending(&tx)? {
+                // A focus arrived after the last worker checked the queue. Keep running.
+                tx.commit().map_err(error)?;
+                continue;
             }
-            failure.map_or(Ok(()), Err)
-        });
-        let tx = db.unchecked_transaction().map_err(error)?;
-        tx.execute("UPDATE queue SET state='pending' WHERE state='working'", [])
-            .map_err(error)?;
-        tx.execute("DELETE FROM scan_progress", []).map_err(error)?;
-        let status = if result.is_err() {
-            "error"
-        } else if self.cancel.load(Ordering::Relaxed) {
-            "paused"
+            let finished = now();
+            tx.execute("UPDATE meta SET value=json_set(value,'$.status',?1,'$.finishedAt',?2,'$.currentPath',null,'$.currentFiles',0,'$.currentBytes',0) WHERE key='scan'", params![status, (status == "complete").then_some(&finished)]).map_err(error)?;
+            // A root is complete once nothing at or below it waits, even when the run
+            // paused on work elsewhere.
+            let open: Vec<String> = {
+                let mut q = tx.prepare("SELECT path FROM scan_roots WHERE finished_at IS NULL").map_err(error)?;
+                let rows = q.query_map([], |r| r.get(0)).map_err(error)?;
+                rows.collect::<Result<_, _>>().map_err(error)?
+            };
+            for root in open {
+                if !pending_at_or_below(&tx, &root)? {
+                    tx.execute("UPDATE scan_roots SET finished_at=?2 WHERE path=?1", params![root, finished]).map_err(error)?;
+                }
+            }
+            tx.commit().map_err(error)?;
+            if result.is_ok() {
+                self.running.store(false, Ordering::SeqCst);
+            }
+            return result;
+        }
+    }
+    fn claim_inventory_path(
+        &self, writer: &Mutex<Connection>, claimed: &Mutex<VecDeque<String>>, workers: i64,
+    ) -> Result<(Option<String>, bool), String> {
+        let mut claimed = claimed.lock().map_err(error)?;
+        if let Some(path) = claimed.pop_front() {
+            return Ok((Some(path), true));
+        }
+        let mut db = writer.lock().map_err(error)?;
+        let equal_priority = self.apply_priority(&mut db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        let working: i64 = tx.query_row(
+            "SELECT count(*) FROM queue WHERE state='working'", [], |row| row.get(0),
+        ).map_err(error)?;
+        let room = workers.saturating_sub(working);
+        let claim = if equal_priority {
+            "SELECT path FROM queue WHERE state='pending' ORDER BY lane,length(path),path LIMIT ?1"
         } else {
-            "complete"
+            "SELECT path FROM queue WHERE state='pending' ORDER BY lane,priority,length(path),path LIMIT ?1"
         };
-        let finished = now();
-        tx.execute("UPDATE meta SET value=json_set(value,'$.status',?1,'$.finishedAt',?2,'$.currentPath',null,'$.currentFiles',0,'$.currentBytes',0) WHERE key='scan'", params![status, (status == "complete").then_some(&finished)]).map_err(error)?;
-        // A root is complete once nothing at or below it waits, even when the run
-        // paused on work elsewhere.
-        let open: Vec<String> = {
-            let mut q = tx.prepare("SELECT path FROM scan_roots WHERE finished_at IS NULL").map_err(error)?;
-            let rows = q.query_map([], |r| r.get(0)).map_err(error)?;
+        let batch: VecDeque<String> = {
+            let mut query = tx.prepare_cached(claim).map_err(error)?;
+            let rows = query.query_map([room], |r| r.get(0)).map_err(error)?;
             rows.collect::<Result<_, _>>().map_err(error)?
         };
-        for root in open {
-            if !pending_at_or_below(&tx, &root)? {
-                tx.execute("UPDATE scan_roots SET finished_at=?2 WHERE path=?1", params![root, finished]).map_err(error)?;
+        {
+            let mut mark = tx.prepare_cached("UPDATE queue SET state='working' WHERE path=?1").map_err(error)?;
+            for path in &batch {
+                mark.execute([path]).map_err(error)?;
             }
         }
         tx.commit().map_err(error)?;
-        result
+        // Prefetch is shared and bounded by the number of vacant worker slots,
+        // so there is no hidden extra work class or inflated active count.
+        *claimed = batch;
+        Ok((claimed.pop_front(), working > 0))
     }
-    fn run_worker(&self, volumes: &[Volume], filtered_roots: &[&str]) -> Result<(), String> {
+
+    fn run_worker(&self, volumes: &[Volume], writer: &Mutex<Connection>, claimed: &Mutex<VecDeque<String>>, workers: i64)
+        -> Result<(), String> {
         let mut db = self.connect_worker()?;
-        loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            // IMMEDIATE avoids concurrent read-to-write upgrades and duplicate claims.
-            let equal_priority = self.apply_priority(&mut db)?;
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(error)?;
-            let claim = if equal_priority {
-                "SELECT path FROM queue WHERE state='pending' ORDER BY lane,length(path),path LIMIT 1"
-            } else {
-                "SELECT path FROM queue WHERE state='pending' ORDER BY lane,priority,length(path),path LIMIT 1"
-            };
-            let path: Option<String> = tx.query_row(claim, [], |r| r.get(0)).optional().map_err(error)?;
-            let Some(path) = path else {
-                let working: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM queue WHERE state='working')",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(error)?;
-                tx.commit().map_err(error)?;
-                if !working {
-                    return Ok(());
+        while !self.cancel.load(Ordering::Relaxed) {
+            let (path, working) = self.claim_inventory_path(writer, claimed, workers)?;
+            if let Some(path) = path {
+                if self.cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
-            };
-            tx.execute("UPDATE queue SET state='working' WHERE path=?1", [&path])
-                .map_err(error)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO scan_progress VALUES(?1,0,0)",
-                [&path],
-            )
-            .map_err(error)?;
-            tx.commit().map_err(error)?;
-            if let Some(root) = generated_ancestor(&path, filtered_roots, volumes) {
+                self.read_inventory_path(&mut db, writer, &path, volumes)?;
+            } else if !working {
+                break;
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_inventory_path(&self, db: &mut Connection, writer: &Mutex<Connection>, path: &str, volumes: &[Volume])
+        -> Result<(), String> {
+        if !db.prepare_cached("SELECT 1 FROM queue WHERE path=?1 AND state='working'").map_err(error)?
+            .exists([path]).map_err(error)?
+        {
+            return Ok(());
+        }
+        let policy = scan_policy(db, path)?;
+        let fallback = volumes.iter().find(|volume| filesystem::under(path, &volume.root));
+        let filter_root = match &policy {
+            Some((_, true)) => None,
+            Some((root, false)) => Some(root.as_str()),
+            None => fallback.map(|volume| volume.root.as_str()),
+        };
+        if let Some(root) = filter_root.and_then(|scope| generated_ancestor(path, &[scope], volumes)) {
+            return with_writer(db, Some(writer), |db| {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
-                let descendant_start = format!("{root}\\");
-                let descendant_end = format!("{root}]");
+                if scan_policy(&tx, path)? != policy {
+                    tx.execute("UPDATE queue SET state='pending' WHERE path=?1 AND state='working'", [path]).map_err(error)?;
+                    return tx.commit().map_err(error);
+                }
+                let (low, high) = subtree(root);
                 tx.execute("UPDATE queue SET state='skipped-child'
-                    WHERE path>=?1 AND path<?2 AND state IN ('pending','working')",
-                    params![descendant_start, descendant_end]).map_err(error)?;
-                tx.execute("UPDATE queue SET state='skipped' WHERE path=?1", [root])
-                    .map_err(error)?;
-                tx.execute("DELETE FROM scan_progress WHERE path=?1 OR (path>=?2 AND path<?3)",
-                    params![root, descendant_start, descendant_end]).map_err(error)?;
-                tx.commit().map_err(error)?;
-                continue;
-            }
-            let read_from = now();
-            let result = self.refresh_with(&mut db, &path, volumes, Some(&self.cancel), false, None);
-            if result.as_ref().is_err_and(|e| e == "Paused") {
-                return Ok(());
-            }
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(error)?;
+                    WHERE path>=?1 AND path<?2 AND state IN ('pending','working')
+                    AND NOT EXISTS(SELECT 1 FROM scan_roots r WHERE r.path>=?1 AND r.path<?2
+                        AND (queue.path=r.path OR (queue.path>=r.path||'\\' AND queue.path<r.path||'\\'||char(1114111))))",
+                    params![low, high]).map_err(error)?;
+                tx.execute("UPDATE queue SET state='skipped' WHERE path=?1", [root]).map_err(error)?;
+                tx.execute("DELETE FROM scan_progress WHERE path=?1 OR (path>=?2 AND path<?3
+                    AND EXISTS(SELECT 1 FROM queue WHERE queue.path=scan_progress.path AND state='skipped-child'))",
+                    params![root, low, high]).map_err(error)?;
+                tx.commit().map_err(error)
+            });
+        }
+        let verification = verification_generation(db, path)?;
+        let read_from = now();
+        let result = self.refresh_with_writer(db, Some(writer), path, volumes, Some(&self.cancel), false, None);
+        if result.as_ref().is_err_and(|e| e == "Paused") {
+            return Ok(());
+        }
+        with_writer(db, Some(writer), |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
             // This read covers every change event recorded before it began.
             tx.execute("DELETE FROM refresh_due WHERE path=?1 AND since<=?2", params![path, read_from])
                 .map_err(error)?;
-            tx.execute("DELETE FROM verify_due WHERE path=?1 AND since<=?2", params![path, read_from])
-                .map_err(error)?;
+            if !result.as_ref().is_err_and(|problem| problem.starts_with("Directory changed during enumeration")) {
+                finish_verification(&tx, path, verification)?;
+            }
             let finished = tx.execute(
                 "UPDATE queue SET state=?2 WHERE path=?1 AND state='working'",
                 params![path, if result.is_ok() { "done" } else { "gap" }],
-            )
-            .map_err(error)?;
-            tx.execute("DELETE FROM scan_progress WHERE path=?1", [&path])
-                .map_err(error)?;
+            ).map_err(error)?;
+            tx.execute("DELETE FROM scan_progress WHERE path=?1", [path]).map_err(error)?;
             if finished != 0 {
                 tx.execute("UPDATE meta SET value=json_set(value,'$.processed',coalesce(json_extract(value,'$.processed'),0)+1,'$.files',coalesce(json_extract(value,'$.files'),0)+CASE WHEN ?2 THEN coalesce((SELECT files FROM directories WHERE path=?1),0) ELSE 0 END,'$.bytes',coalesce(json_extract(value,'$.bytes'),0)+CASE WHEN ?2 THEN coalesce((SELECT bytes FROM directories WHERE path=?1),0) ELSE 0 END) WHERE key='scan'",params![path,result.is_ok()]).map_err(error)?;
             }
-            tx.commit().map_err(error)?;
-        }
+            tx.commit().map_err(error)
+        })
+    }
+}
+
+fn with_writer<T>(local: &mut Connection, writer: Option<&Mutex<Connection>>,
+    write: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
+    if let Some(writer) = writer {
+        let mut connection = writer.lock().map_err(error)?;
+        write(&mut connection)
+    } else {
+        write(local)
     }
 }
 
@@ -1619,29 +1809,149 @@ fn pending_at_or_below(db: &Connection, path: &str) -> Result<bool, String> {
         params![path, low, high], |r| r.get(0)).map_err(error)
 }
 
-/// `path` is, or lies inside, a folder the inventory skipped as generated.
-fn skipped_at_or_above(db: &Connection, path: &str) -> Result<bool, String> {
-    let mut lookup = db.prepare_cached("SELECT 1 FROM queue WHERE path=?1 AND state='skipped'").map_err(error)?;
+/// The nearest pass owns generated-folder policy, including work retained
+/// from a paused pass and a scope added after the workers started.
+fn scan_policy(db: &Connection, path: &str) -> Result<Option<(String, bool)>, String> {
+    let mut query = db.prepare_cached("SELECT path,include_generated FROM scan_roots WHERE path=?1").map_err(error)?;
     for ancestor in Path::new(path).ancestors().filter_map(Path::to_str) {
-        if lookup.exists([ancestor]).map_err(error)? {
+        if let Some(policy) = query.query_row([ancestor], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(error)? {
+            return Ok(Some(policy));
+        }
+    }
+    Ok(None)
+}
+
+fn filters_generated(db: &Connection, path: &str) -> Result<bool, String> {
+    Ok(scan_policy(db, path)?.is_none_or(|(_, include)| !include))
+}
+
+fn skipped_in_pass(db: &Connection, path: &str) -> Result<bool, String> {
+    let covering = scan_policy(db, path)?;
+    let mut query = db.prepare_cached("SELECT 1 FROM queue WHERE path=?1 AND state='skipped'").map_err(error)?;
+    for ancestor in Path::new(path).ancestors().filter_map(Path::to_str) {
+        if covering.as_ref().is_some_and(|(scope, _)| !filesystem::under(ancestor, scope)) {
+            break;
+        }
+        if query.exists([ancestor]).map_err(error)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether the inventory pass covering `path` skips generated folders (the default).
-fn filters_generated(db: &Connection, path: &str) -> Result<bool, String> {
-    let mut q = db.prepare_cached("SELECT path,include_generated FROM scan_roots").map_err(error)?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).map_err(error)?;
-    let mut nearest: Option<(String, bool)> = None;
-    for row in rows {
-        let row = row.map_err(error)?;
-        if filesystem::under(path, &row.0) && nearest.as_ref().is_none_or(|near| row.0.len() > near.0.len()) {
-            nearest = Some(row);
+/// Drive-letter literals only match at the start of a Windows path. ASCII
+/// folds exactly as SQLite NOCASE does, so a bounded index seek preserves the
+/// original literal substring result and its ordering.
+fn absolute_search_range(search: &str) -> Option<(String, String)> {
+    let [drive, b':', b'\\', ..] = search.as_bytes() else { return None };
+    if !drive.is_ascii_alphabetic() || !search.is_ascii() {
+        return None;
+    }
+    let low = search.to_ascii_lowercase();
+    let mut high = low.as_bytes().to_vec();
+    let last = high.last_mut()?;
+    if *last >= 127 || *last == b'@' || *last == b'[' {
+        // '@' is followed by uppercase ASCII, and '[' follows uppercase 'Z'.
+        // Those successor values do not bound SQLite's NOCASE ordering.
+        return None;
+    }
+    *last += 1;
+    Some((low, String::from_utf8(high).ok()?))
+}
+
+fn has_pending(db: &Connection) -> Result<bool, String> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM queue WHERE state='pending')", [], |r| r.get(0)).map_err(error)
+}
+
+fn verification_generation(db: &Connection, path: &str) -> Result<Option<i64>, String> {
+    db.prepare_cached("SELECT generation FROM verify_due WHERE path=?1").map_err(error)?
+        .query_row([path], |r| r.get(0)).optional().map_err(error)
+}
+
+fn finish_verification(db: &Connection, path: &str, generation: Option<i64>) -> Result<(), String> {
+    if let Some(generation) = generation {
+        db.prepare_cached("DELETE FROM verify_due WHERE path=?1 AND generation=?2")
+            .map_err(error)?.execute(params![path, generation]).map_err(error)?;
+    }
+    Ok(())
+}
+
+fn append_verification_paths(db: &Connection, focus: Option<&str>, due: &mut Vec<String>) -> Result<(), String> {
+    let mut seen: HashSet<_> = due.iter().map(|path| path.to_lowercase()).collect();
+    let mut add = |paths: Vec<String>| {
+        for path in paths {
+            if due.len() >= CHANGE_BATCH {
+                break;
+            }
+            if seen.insert(path.to_lowercase()) {
+                due.push(path);
+            }
+        }
+    };
+    // Reading up to a full batch per range permits duplicate paths to be removed
+    // without hiding eligible work in the fallback range.
+    if let Some(focus) = focus {
+        if verification_generation(db, focus)?.is_some() {
+            add(vec![focus.to_owned()]);
+        }
+        let (low, high) = subtree(focus);
+        let mut range = db.prepare_cached("SELECT path FROM verify_due WHERE path>=?1 AND path<?2 ORDER BY path LIMIT ?3").map_err(error)?;
+        let rows = range.query_map(params![low, high, CHANGE_BATCH as i64], |r| r.get(0)).map_err(error)?;
+        add(rows.collect::<Result<_, _>>().map_err(error)?);
+    }
+    let mut fallback = db.prepare_cached("SELECT path FROM verify_due ORDER BY path LIMIT ?1").map_err(error)?;
+    let rows = fallback.query_map([CHANGE_BATCH as i64], |r| r.get(0)).map_err(error)?;
+    add(rows.collect::<Result<_, _>>().map_err(error)?);
+    Ok(())
+}
+
+fn remember_scan_owner(db: &Connection, started: &str) -> Result<(), String> {
+    db.execute("INSERT INTO meta VALUES('inventoryScanOwnerStarted',?1)
+        ON CONFLICT(key) DO UPDATE SET value=?1", [started]).map_err(error)?;
+    Ok(())
+}
+
+/// An older binary can replace the legacy scan and queue while leaving newer
+/// per-root tables behind. Only import when the legacy record has no matching
+/// owner; otherwise retain the finished and paused passes of other roots.
+fn reconcile_legacy_scan(db: &Connection) -> Result<(), String> {
+    let raw: String = db.query_row("SELECT value FROM meta WHERE key='scan'", [], |row| row.get(0)).map_err(error)?;
+    let scan: Value = serde_json::from_str(&raw).unwrap_or_default();
+    let Some(started) = scan["startedAt"].as_str() else { return Ok(()) };
+    let roots: Vec<_> = scan["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let owner: Option<String> = db.query_row("SELECT value FROM meta WHERE key='inventoryScanOwnerStarted'", [], |r| r.get(0))
+        .optional().map_err(error)?;
+    let existing: Vec<(String, String)> = {
+        let mut query = db.prepare("SELECT path,started_at FROM scan_roots").map_err(error)?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    let matches_roots = roots.iter().all(|root| existing.iter().any(|(path, _)| path.eq_ignore_ascii_case(root)));
+    let modern = matches_roots && (owner.as_deref() == Some(started) || existing.iter().any(|(path, time)|
+        time == started && roots.iter().any(|root| filesystem::under(path, root))));
+    let finished = (scan["status"] == "complete").then(|| scan["finishedAt"].as_str()).flatten();
+    if modern {
+        if let Some(finished) = finished {
+            // An older binary may have resumed the same queue with the same start date.
+            for root in &roots {
+                if !pending_at_or_below(db, root)? {
+                    db.execute("UPDATE scan_roots SET finished_at=?2 WHERE path=?1 AND finished_at IS NULL", params![root, finished]).map_err(error)?;
+                }
+            }
+        }
+    } else {
+        db.execute("DELETE FROM scan_roots", []).map_err(error)?;
+        db.execute("DELETE FROM scan_root_checks", []).map_err(error)?;
+        db.execute("DELETE FROM verify_due", []).map_err(error)?;
+        for root in roots {
+            db.execute("INSERT INTO scan_roots(path,started_at,finished_at,include_generated) VALUES(?1,?2,?3,?4)",
+                params![root, started, finished, scan["includeGenerated"] == true]).map_err(error)?;
         }
     }
-    Ok(nearest.is_none_or(|(_, include)| !include))
+    remember_scan_owner(db, started)
 }
 
 fn generated_ancestor<'a>(path: &'a str, roots: &[&str], volumes: &[Volume]) -> Option<&'a str> {
@@ -1862,6 +2172,29 @@ fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn exit_refuses_a_busy_rereader_within_its_deadline() {
+        use std::sync::mpsc;
+        let fixture = crate::tests::fixture();
+        let coordinator = fixture.index.worker_handle.clone();
+        let (started, held) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = coordinator.lock().unwrap();
+            started.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(3));
+        });
+        held.recv_timeout(Duration::from_secs(2)).unwrap();
+        let ticket = crate::background::begin_exit(&fixture).unwrap()["ticket"].as_u64().unwrap();
+        let start = Instant::now();
+        let result = crate::background::drain_exit(&fixture, ticket, Duration::from_millis(20));
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        holder.join().unwrap();
+        assert!(result.is_err(), "the reader still held the coordinator");
+        assert!(elapsed < Duration::from_secs(1), "20 ms deadline returned in {elapsed:?}");
+    }
+
+    #[test]
     fn marked_folders_are_deferred_and_explicit_attention_restores_normal_priority() {
         let s = crate::tests::fixture();
         let root = &s.volumes[0].root;
@@ -2039,6 +2372,190 @@ mod tests {
     }
 
     #[test]
+    fn absolute_folder_search_keeps_literal_substring_results_and_order() {
+        let (i, _, source) = fixture("absolute-search");
+        let db = i.connect().unwrap();
+        for name in ["a", "Zebra", "zed", "z%_[]", "Z%_[]next", "é", "Other"] {
+            db.execute("INSERT INTO directories(path) VALUES(?1)", [path(&source.join(name))]).unwrap();
+        }
+        for search in [path(&source), path(&source.join("Z")), path(&source.join("Z%_[]")), "%_[]".to_owned(), String::new()] {
+            let mut baseline = db.prepare("SELECT path FROM directories WHERE instr(lower(path),lower(?1))>0 ORDER BY path LIMIT 500").unwrap();
+            let expected = baseline.query_map([&search], |row| row.get(0)).unwrap().collect::<Result<Vec<String>, _>>().unwrap();
+            assert_eq!(i.known_dirs(&search).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn paged_visitors_release_wal_readers_and_preserve_listing_order() {
+        let (i, _, source) = fixture("paged-wal-visitors");
+        let parent = path(&source);
+        let mut db = i.connect().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO listing_heads VALUES(?1,'head','')", [&parent]).unwrap();
+        for n in 0..(VISIT_PAGE + 7) {
+            let name = format!("{n:04}.txt");
+            let entry = path(&source.join(&name));
+            let kind = if n % 2 == 0 { "file" } else { "unavailable" };
+            tx.execute("INSERT INTO listing_entries(parent,generation,path,name,kind,size,modified,fingerprint)
+                        VALUES(?1,'head',?2,?3,?4,0,'','')", params![parent, entry, name, kind]).unwrap();
+            tx.execute("INSERT INTO directories(path) VALUES(?1)", [&entry]).unwrap();
+        }
+        tx.commit().unwrap();
+        let checkpoint_from_visitor = || {
+            db.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='changeSequence'", []).unwrap();
+            let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+            assert_eq!(busy, 0, "no SQLite read transaction survives into the visitor");
+        };
+        let mut names = Vec::new();
+        i.each_entry(&parent, ".txt", |entry| {
+            if names.is_empty() { checkpoint_from_visitor(); }
+            names.push(entry.name);
+            true
+        }).unwrap();
+        assert_eq!(names, (0..(VISIT_PAGE + 7)).map(|n| format!("{n:04}.txt")).collect::<Vec<_>>());
+        let mut paths = Vec::new();
+        i.each_directory(|dir| {
+            if paths.is_empty() { checkpoint_from_visitor(); }
+            paths.push(dir);
+            true
+        }).unwrap();
+        assert_eq!(paths, names.iter().map(|name| path(&source.join(name))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_append_is_visible_to_the_first_metadata_read_and_then_the_signature_stays_stable() {
+        use std::io::Write;
+        let (i, volumes, source) = fixture("fresh-append-metadata");
+        let file = source.join("append.txt");
+        fs::write(&file, b"old").unwrap();
+        i.refresh(&path(&source), &volumes, None, false).unwrap();
+        let old_signature = i.signature(&path(&source)).unwrap();
+        fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b" appended").unwrap();
+        i.refresh(&path(&source), &volumes, None, false).unwrap();
+        let updated_signature = i.signature(&path(&source)).unwrap();
+        assert_ne!(old_signature, updated_signature);
+        assert_eq!(i.directory_info(&path(&source)).unwrap().unwrap()["bytes"], b"old appended".len());
+        i.refresh(&path(&source), &volumes, None, true).unwrap();
+        assert_eq!(i.signature(&path(&source)).unwrap(), updated_signature);
+    }
+
+    #[test]
+    fn resuming_a_paused_inventory_keeps_already_read_folders_due_after_a_gap() {
+        let (i, volumes, source) = fixture("verify-paused");
+        let read = source.join("Read");
+        let unread = source.join("Unread");
+        fs::create_dir_all(&read).unwrap();
+        fs::create_dir_all(&unread).unwrap();
+        fs::write(read.join("data.txt"), b"x").unwrap();
+        i.start(vec![path(&source)], volumes.clone(), false, false).unwrap();
+        finish(&i);
+        let db = i.connect().unwrap();
+        db.execute("UPDATE queue SET state='pending' WHERE path=?1", [path(&unread)]).unwrap();
+        db.execute("UPDATE scan_roots SET finished_at=NULL", []).unwrap();
+        db.execute("UPDATE meta SET value=json_set(value,'$.status','paused','$.finishedAt',null) WHERE key='scan'", []).unwrap();
+        fs::write(read.join("data.txt"), b"a longer file").unwrap();
+        assert_eq!(i.mark_unverified(&path(&source)).unwrap(), 3);
+        i.start(Vec::new(), volumes.clone(), true, false).unwrap();
+        finish(&i);
+        assert_eq!(i.scan_status().unwrap()["status"], "complete");
+        assert!(i.branch_busy(&db, &path(&read)).unwrap());
+        assert!(!i.branch_busy(&db, &path(&unread)).unwrap());
+        let basis = i.scope_basis(&db, &path(&source)).unwrap().unwrap();
+        assert!(basis.verify_gap.is_some());
+        assert!(reread_due(&i, &volumes) >= 1);
+        assert!(!i.branch_busy(&db, &path(&source)).unwrap());
+        assert_eq!(i.directory_info(&path(&read)).unwrap().unwrap()["bytes"], b"a longer file".len());
+    }
+
+    #[test]
+    fn a_read_cannot_acknowledge_a_newer_verification_generation() {
+        let (i, volumes, source) = fixture("verify-generation");
+        let root = path(&source);
+        i.start(vec![root.clone()], volumes, false, false).unwrap();
+        finish(&i);
+        let db = i.connect().unwrap();
+        assert_eq!(i.mark_unverified(&root).unwrap(), 1);
+        let first = verification_generation(&db, &root).unwrap().unwrap();
+        assert_eq!(i.mark_unverified(&root).unwrap(), 1);
+        let second = verification_generation(&db, &root).unwrap().unwrap();
+        assert!(second > first);
+        finish_verification(&db, &root, Some(first)).unwrap();
+        assert_eq!(verification_generation(&db, &root).unwrap(), Some(second));
+        finish_verification(&db, &root, Some(second)).unwrap();
+        assert!(!i.verifying_below(&db, &root).unwrap());
+    }
+
+    #[test]
+    fn a_legacy_disjoint_inventory_replaces_the_per_root_basis_on_reopen() {
+        let (i, volumes, source) = fixture("legacy-reconcile");
+        let first = source.join("First");
+        let second = source.join("Second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        i.start(vec![path(&first)], volumes, false, false).unwrap();
+        finish(&i);
+        let db = i.connect().unwrap();
+        db.execute("DELETE FROM queue", []).unwrap();
+        db.execute("INSERT INTO queue(path,state) VALUES(?1,'done')", [path(&second)]).unwrap();
+        db.execute("UPDATE meta SET value=?1 WHERE key='scan'", [json!({
+            "status":"complete","roots":[path(&second)],"startedAt":"legacy-start","finishedAt":"legacy-finish",
+            "includeGenerated":true
+        }).to_string()]).unwrap();
+        let reopened = Index::open(i.path.clone()).unwrap();
+        let db = reopened.connect().unwrap();
+        assert!(reopened.scope_basis(&db, &path(&first)).unwrap().is_none());
+        let scope = reopened.scope_basis(&db, &path(&second)).unwrap().unwrap();
+        assert_eq!(scope.finished, "legacy-finish");
+        assert_eq!(scan_policy(&db, &path(&second)).unwrap(), Some((path(&second), true)));
+    }
+
+    #[test]
+    fn focus_inside_a_generated_ancestor_reads_the_explicit_scope_and_keeps_earlier_policy() {
+        let (i, volumes, source) = fixture("explicit-generated-focus");
+        let previous = source.join("Previous");
+        let included = previous.join("node_modules").join("pkg");
+        let explicit = source.join("node_modules").join("Selected");
+        fs::create_dir_all(&included).unwrap();
+        fs::create_dir_all(&explicit).unwrap();
+        fs::write(explicit.join("data.txt"), b"fixture").unwrap();
+        let mut db = i.connect().unwrap();
+        let tx = db.transaction().unwrap();
+        claim_root(&tx, &path(&source), "current", false).unwrap();
+        // Mirror an earlier retained pass with its own generated-folder policy.
+        claim_root(&tx, &path(&previous), "earlier", true).unwrap();
+        tx.execute("INSERT INTO queue(path,state,lane) VALUES(?1,'pending',2)", [path(&included)]).unwrap();
+        tx.execute("INSERT INTO queue(path,state,lane) VALUES(?1,'skipped',1)", [path(&source.join("node_modules"))]).unwrap();
+        tx.execute("UPDATE meta SET value=?1 WHERE key='scan'", [json!({
+            "status":"running","roots":[path(&source)],"startedAt":"current","includeGenerated":false
+        }).to_string()]).unwrap();
+        tx.commit().unwrap();
+        i.focus(&[path(&explicit)], &volumes, false).unwrap();
+        i.running.store(true, Ordering::SeqCst);
+        i.run_with_workers(&volumes, 2).unwrap();
+        assert_eq!(queued(&i, &explicit).unwrap().0, "done");
+        assert_eq!(queued(&i, &included).unwrap().0, "done");
+        assert_eq!(i.directory_info(&path(&explicit)).unwrap().unwrap()["files"], 1);
+    }
+
+    #[test]
+    fn verification_selection_keeps_the_batch_bound_with_focus_and_duplicates() {
+        let (i, _, source) = fixture("verify-selection");
+        let db = i.connect().unwrap();
+        let focused = source.join("B");
+        for folder in [source.join("A"), focused.clone()] {
+            db.execute("INSERT INTO verify_due(path,since) VALUES(?1,'')", [path(&folder)]).unwrap();
+            for n in 0..60 {
+                db.execute("INSERT INTO verify_due(path,since) VALUES(?1,'')", [path(&folder.join(format!("{n:02}")))]).unwrap();
+            }
+        }
+        let mut due = vec![path(&focused), path(&focused.join("00"))];
+        append_verification_paths(&db, Some(&path(&focused)), &mut due).unwrap();
+        assert_eq!(due.len(), CHANGE_BATCH);
+        assert!(due.iter().all(|candidate| filesystem::under(candidate, &path(&focused))));
+        assert_eq!(due.iter().collect::<HashSet<_>>().len(), CHANGE_BATCH);
+    }
+
+    #[test]
     fn a_change_event_rereads_only_its_folder_and_follows_new_and_removed_folders() {
         let (i, v, p) = fixture("change");
         let work = p.join("Work");
@@ -2109,21 +2626,23 @@ mod tests {
     }
 
     #[test]
-    fn a_change_re_read_holds_only_its_own_folder_and_its_parent() {
+    fn a_change_re_read_holds_the_affected_branch() {
         let (i, v, p) = fixture("busy");
         let deep = p.join("Work").join("Child").join("Deeper");
+        let other = p.join("Other");
         fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&other).unwrap();
         fs::write(deep.join("data.txt"), b"x").unwrap();
         i.start(vec![path(&p)], v.clone(), false, false).unwrap();
         finish(&i);
         let db = i.connect().unwrap();
         i.note_change(&path(&deep.join("data.txt"))).unwrap();
-        assert!(i.branch_busy(&db, &path(&deep)).unwrap(), "the folder whose listing changes");
-        assert!(i.branch_busy(&db, &path(&p.join("Work").join("Child"))).unwrap(), "its parent");
-        assert!(!i.branch_busy(&db, &path(&p.join("Work"))).unwrap(), "two levels up is not held");
-        assert!(!i.branch_busy(&db, &path(&p)).unwrap());
+        assert!(i.branch_busy(&db, &path(&deep)).unwrap());
+        assert!(i.branch_busy(&db, &path(&p.join("Work"))).unwrap());
+        assert!(i.branch_busy(&db, &path(&p)).unwrap());
+        assert!(!i.branch_busy(&db, &path(&other)).unwrap());
         assert_eq!(reread_due(&i, &v), 1);
-        assert!(!i.branch_busy(&db, &path(&deep)).unwrap());
+        assert!(!i.branch_busy(&db, &path(&p)).unwrap());
     }
 
     #[test]
@@ -2133,7 +2652,7 @@ mod tests {
         finish(&i);
         let gone = p.join("never-existed");
         let db = i.connect().unwrap();
-        db.execute("INSERT INTO verify_due VALUES(?1,'')", [path(&gone)]).unwrap();
+        db.execute("INSERT INTO verify_due(path,since) VALUES(?1,'')", [path(&gone)]).unwrap();
         assert_eq!(reread_due(&i, &v), 1);
         assert_eq!(queued(&i, &gone), None);
         assert_eq!(db.query_row("SELECT count(*) FROM verify_due", [], |r| r.get::<_, i64>(0)).unwrap(), 0);

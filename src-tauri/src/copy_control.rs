@@ -455,6 +455,9 @@ fn control_inner(
             if current_job["phase"] != "paused" || current_job["running"] == true {
                 return Err("Only a stopped, paused job from this app session can resume. Use a new start after a restart.".into());
             }
+            if current_job["destinationId"] != destination.id {
+                return Err("Reconnect this paused job's original destination to resume, or review the current drive and start a new pass.".into());
+            }
             for volume in &s.volumes {
                 filesystem::identify(&volume.root, &s.volumes)?;
             }
@@ -498,6 +501,16 @@ fn control_inner(
         "queueSignature":expected_queue,"sourceVolumeSignature":expected_sources,
         "destinationId":expected_destination,
         "provenance":crate::agent_approval::extend(origin.provenance(s.fixture), extension)});
+    if receipt["mode"] == "auto-new" && action != "pause" {
+        // An explicit Resume retries the original Auto-copy selection. Later
+        // marks stay eligible for their own auto pass if the receipt DB is lost.
+        let previous_scope_time = previous_job.and_then(|job_id| {
+            operations(&store.doc).ok().flatten()?.values().find(|record| {
+                record["jobId"] == job_id && matches!(record["action"].as_str(), Some("start" | "resume"))
+            }).and_then(|record| record["autoScopeAt"].as_str().or_else(|| record["requestedAt"].as_str()))
+        });
+        receipt["autoScopeAt"] = previous_scope_time.map_or_else(|| receipt["requestedAt"].clone(), |time| json!(time));
+    }
     if let Some(plan) = &conflict {
         receipt["separateFile"] = json!({"sourcePath":plan.source,"originalRelative":plan.original_relative,
             "alternateRelative":plan.separate_relative,"reviewedFingerprint":plan.fingerprint});
@@ -530,6 +543,7 @@ fn control_inner(
             scope.as_deref(),
             &job_id,
             Some(launch),
+            if action == "resume" { previous_job } else { None },
         )
     };
     let release_worker = effect.is_ok() && action != "pause";
@@ -1135,6 +1149,43 @@ mod tests {
         resume["expectedRevision"] = crate::document(&s).unwrap()["revision"].clone();
         resume["expectedJobId"] = resumed["receipt"]["jobId"].clone();
         assert!(control(&s, &resume, MutationOrigin::ManualUi).is_err());
+    }
+
+    #[test]
+    fn auto_resume_uses_its_exact_paused_marks_and_original_destination() {
+        let s = fixture();
+        let original = file(&s, "Work\\original.txt");
+        mark(&s, &original, "migrate-now", "mark-original");
+        let barrier = Arc::new(Barrier::new(2));
+        s.copy_queue.hold_next_worker(barrier.clone());
+        let mut start = request(&s, "start-auto", "start");
+        start["mode"] = json!("auto-new");
+        let started = control(&s, &start, MutationOrigin::ManualUi).unwrap();
+        assert_eq!(started["receipt"]["phase"], "accepted");
+        control(&s, &request(&s, "pause-auto", "pause"), MutationOrigin::ManualUi).unwrap();
+        barrier.wait();
+        assert_eq!(wait(&s)["phase"], "paused");
+
+        let added = file(&s, "Work\\later.txt");
+        mark(&s, &added, "migrate-now", "mark-later");
+        let root = s.data_path.parent().unwrap();
+        let destination = root.join("destination");
+        let parked = root.join("destination-original");
+        fs::rename(&destination, &parked).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let wrong = control(&s, &request(&s, "resume-wrong", "resume"), MutationOrigin::ManualUi).unwrap_err();
+        assert!(wrong.contains("original destination"), "{wrong}");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        fs::rename(&destination, root.join("destination-replacement")).unwrap();
+        fs::rename(&parked, &destination).unwrap();
+
+        let resumed = control(&s, &request(&s, "resume-auto", "resume"), MutationOrigin::ManualUi).unwrap();
+        assert_eq!(resumed["receipt"]["previousJobId"], started["receipt"]["jobId"]);
+        let finished = wait(&s);
+        assert_eq!(finished["phase"], "complete", "{finished}");
+        assert_eq!(fs::read(destination.join("Work\\original.txt")).unwrap(), b"fixture payload");
+        assert!(!destination.join("Work\\later.txt").exists());
+        assert_eq!(snapshot(&s).unwrap()["autoEligibleMigrateNow"], 1);
     }
 
     #[test]

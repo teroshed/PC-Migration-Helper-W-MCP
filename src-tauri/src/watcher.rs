@@ -257,6 +257,16 @@ pub fn start(
     excluded_paths: Vec<String>,
     callback: Arc<dyn Fn(WatchEvent) + Send + Sync>,
 ) -> Result<WatchHandle, String> {
+    start_batched(roots, excluded_paths, Arc::new(move |events| {
+        for event in events { callback(event); }
+    }))
+}
+
+pub fn start_batched(
+    roots: Vec<String>,
+    excluded_paths: Vec<String>,
+    callback: Arc<dyn Fn(Vec<WatchEvent>) + Send + Sync>,
+) -> Result<WatchHandle, String> {
     if roots.is_empty() || roots.len() > 32 {
         return Err("Configure between 1 and 32 watcher roots".into());
     }
@@ -305,21 +315,23 @@ pub fn start(
             // stop flag also covers startup failure while a local sender still exists.
             let finishing = disconnected;
             if last_flush.elapsed() >= DEBOUNCE || finishing {
+                let mut batch = Vec::new();
                 for (index, signal) in dispatch_signals.iter().enumerate() {
                     if signal.overflow.swap(false,Ordering::SeqCst) {
                         gaps.insert(index,"Directory notification events were dropped or exceeded the coalescing budget; rescan required to restore coverage".into());
                     }
                     if let Ok(mut unavailable) = signal.unavailable.lock() {
-                        if let Some(reason) = unavailable.take() { callback(WatchEvent::Unavailable { root:signal.root.clone(),reason }); }
+                        if let Some(reason) = unavailable.take() { batch.push(WatchEvent::Unavailable { root:signal.root.clone(),reason }); }
                     }
                 }
                 for (root,reason) in gaps.drain() {
                     pending.retain(|(index,_),_| *index != root);
-                    callback(WatchEvent::RescanRequired { root:dispatch_signals[root].root.clone(),reason });
+                    batch.push(WatchEvent::RescanRequired { root:dispatch_signals[root].root.clone(),reason });
                 }
                 for ((root,path),kind) in pending.drain() {
-                    callback(WatchEvent::Changed { root:dispatch_signals[root].root.clone(),path,kind });
+                    batch.push(WatchEvent::Changed { root:dispatch_signals[root].root.clone(),path,kind });
                 }
+                if !batch.is_empty() { callback(batch); }
                 last_flush=Instant::now();
                 if finishing { break; }
             }

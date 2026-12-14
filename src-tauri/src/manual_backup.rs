@@ -1,3 +1,6 @@
+mod change_time;
+pub(crate) use change_time::file_change_time;
+
 use crate::filesystem::Volume;
 use crate::{filesystem, store::error, AppState};
 use serde_json::Value;
@@ -30,7 +33,7 @@ impl Monitoring {
             roots.push(root.to_string());
         }
     }
-    fn covers(&self, path: &str) -> bool {
+    pub(crate) fn covers(&self, path: &str) -> bool {
         self.unmonitored
             .lock()
             .is_ok_and(|roots| !roots.iter().any(|root| filesystem::under(path, root)))
@@ -49,10 +52,10 @@ impl Monitoring {
 ///   dated and counts. A file is otherwise judged by its live fingerprint. A folder is
 ///   covered by metadata when its baseline (a complete re-observation finished after D
 ///   with no gap in between, at T_b) precedes G, nothing differs from that baseline, and
-///   the whole subtree was re-observed after G; or by content when a checksum pass after
+///   the subtree was re-observed after G, and NTFS change times agree; or by content when a checksum pass after
 ///   G completely covered it, recorded nothing new since D, and neither the audit nor
 ///   the inventory found any difference after G.
-pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_at: &str) -> bool {
+pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_at: &str, file_baseline: Option<i64>) -> bool {
     (|| -> Result<bool, String> {
         // Changes inside a folder excluded from the change log are not observed, so an
         // assertion on such a path is never treated as covered by live monitoring.
@@ -66,6 +69,8 @@ pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_a
         if s.watcher_fault.lock().map_err(error)?.is_some()
             || !s.monitoring.covers(path)
             || s.audit.change_log_excluded(path)
+            || (folder && s.audit.change_log_exclusions().iter().any(|excluded|
+                filesystem::under(excluded, path) && !unread.iter().any(|skipped| filesystem::under(excluded, skipped))))
             || s.audit.changed_since(path, asserted_at, &unread)?
         {
             return Ok(false);
@@ -77,10 +82,12 @@ pub(crate) fn unchanged_since(s: &AppState, path: &str, folder: bool, asserted_a
             return Ok(false);
         }
         if !folder {
-            return Ok(true);
+            return Ok(file_change_time(std::path::Path::new(path)).is_some_and(|current|
+                file_baseline.map_or_else(|| change_time::cutoff(asserted_at).is_some_and(|time| current <= time),
+                    |saved| current == saved)));
         }
         if let Some(baseline) = s.index.assertion_baseline(path, asserted_at)? {
-            if baseline < gap
+            if baseline < gap && s.recheck.gap_checked(path, asserted_at, &gap) == Some(true)
                 && !s.index.changed_below(path, &baseline)?
                 && s.index.observed_after(path, &gap)?
             {
@@ -101,9 +108,17 @@ pub struct Recheck {
     cancel: AtomicBool,
     running: AtomicBool,
     again: AtomicBool,
+    // One result per asserted folder. A newer assertion or a newer gap requires another walk.
+    change_times: Mutex<HashMap<String, (String, String, bool)>>,
 }
 
 impl Recheck {
+    fn gap_checked(&self, path: &str, asserted: &str, gap: &str) -> Option<bool> {
+        let checks = self.change_times.lock().ok()?;
+        let (at, observed_gap, result) = checks.get(&path.to_lowercase())?;
+        (at == asserted && observed_gap == gap).then_some(*result)
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
@@ -233,6 +248,25 @@ fn walk(s: &AppState, scope: &str) -> Walk {
     }
 }
 
+// Uses the inventory's observed-folder pages and the same reparse-point guards as the scan.
+fn check_change_times(s: &AppState, scope: &str, asserted: &str) -> Option<bool> {
+    let cutoff = change_time::cutoff(asserted)?;
+    let mut last = String::new();
+    loop {
+        let folders = s.index.observed_folders(scope, &last, 256).ok()?;
+        if folders.is_empty() { return Some(!last.is_empty()); }
+        for folder in folders {
+            if s.recheck.cancel.load(Ordering::SeqCst) || s.index.running.load(Ordering::SeqCst) { return None; }
+            let _observation = s.background.observe().ok()?;
+            let (path, _guards) = filesystem::guard_path(&folder, &s.volumes, false).ok()?;
+            if !change_time::directory_unchanged(&path, cutoff, &s.recheck.cancel) {
+                return (!s.recheck.cancel.load(Ordering::SeqCst)).then_some(false);
+            }
+            last = folder;
+        }
+    }
+}
+
 /// One round of the background walk on the calling thread, as saving a mark starts it.
 #[cfg(test)]
 pub(crate) fn recheck_now(s: &AppState) {
@@ -252,7 +286,7 @@ fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
                 (None, None) => Some(true),
                 (Some(gap), Some(baseline)) => (baseline < gap
                     && !s.index.changed_below(&scope, &baseline)?
-                    && !s.index.observed_after(&scope, &gap)?)
+                    && s.recheck.gap_checked(&scope, &asserted_at, &gap).is_none())
                     .then_some(false),
                 _ => None,
             })
@@ -260,6 +294,7 @@ fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
         let Ok(Some(establish)) = task else {
             continue;
         };
+        let gap_before = s.audit.gap_since(&scope, &asserted_at).ok().flatten();
         let covered = walked.iter().any(|done| filesystem::under(&scope, done));
         if !covered {
             match walk(s, &scope) {
@@ -267,8 +302,13 @@ fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
                 Walk::Unreadable => continue,
                 Walk::Stopped => return,
             }
-        } else if !establish {
-            continue;
+        }
+        if let Some(gap) = gap_before.filter(|_| !establish) {
+            if let Some(result) = check_change_times(s, &scope, &asserted_at) {
+                if let Ok(mut cache) = s.recheck.change_times.lock() {
+                    cache.insert(scope.to_lowercase(), (asserted_at.clone(), gap, result));
+                }
+            }
         }
         // The baseline holds only if nothing went unobserved between D and its end.
         let unbroken = (|| -> Result<bool, String> {
@@ -287,18 +327,18 @@ fn recheck(s: &AppState, scopes: Vec<(String, String)>) {
 #[derive(Default)]
 pub struct ConfirmationCache(
     RefCell<HashMap<String, bool>>,
-    RefCell<Option<Option<HashMap<String, bool>>>>,
+    RefCell<Option<Option<HashMap<String, &'static str>>>>,
 );
 
 impl ConfirmationCache {
     /// Whether the Migrate now mark with decision `key` has a complete pass for the
     /// current copy destination under its current pass signature. Looked up once per
     /// operation; None when the destination is unavailable or the state is unknown.
-    pub fn copy_checked(&self, s: &AppState, doc: &Value, key: &str) -> Option<bool> {
+    pub fn copy_state(&self, s: &AppState, doc: &Value, key: &str) -> Option<&'static str> {
         let mut checked = self.1.borrow_mut();
         let checked = checked.get_or_insert_with(|| {
             let destination = crate::copy_destination(s);
-            destination.available.then(|| s.copy_queue.migrate_now_checked(doc, &s.volumes, &destination).ok()).flatten()
+            destination.available.then(|| s.copy_queue.migrate_now_states(doc, &s.volumes, &destination).ok()).flatten()
         });
         checked.as_ref()?.get(key).copied()
     }
@@ -335,7 +375,7 @@ impl ConfirmationCache {
                 let observed = filesystem::inspect(&path);
                 observed.problem.is_none()
                     && observed.fingerprint == fingerprint
-                    && unchanged_since(s, &source, observed.kind == "folder", asserted_at)
+                    && unchanged_since(s, &source, observed.kind == "folder", asserted_at, decision["snapshot"]["ntfsChangeTime"].as_str().and_then(|t| t.parse().ok()))
             });
         self.0.borrow_mut().insert(key, current);
         current
@@ -412,6 +452,7 @@ mod generated_folder_tests {
             gap(&s);
             assert_eq!(status(&s, &work), "attention", "{name}");
             scan(&s, &work, false);
+            recheck_now(&s);
             assert_eq!(status(&s, &work), name,
                 "{name}: everything the app reads is unchanged; the skipped generated folder is not checked");
         }
@@ -466,6 +507,7 @@ mod generated_folder_tests {
             for folder in [&modules, &modules.join("pkg")] {
                 s.index.refresh(&text(folder), &s.volumes, None, false).unwrap();
             }
+            recheck_now(&s);
             assert_eq!(status(&s, &work), name, "{name}");
         }
     }

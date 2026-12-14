@@ -47,6 +47,7 @@ import { useUiBridge } from './UIBridge';
 import type { UiParticipant, UiCommand, UiRequest } from './UIBridge';
 import { inspectPending, pendingFingerprint, pendingMetadata, textHash } from './pending-inspection';
 import type { PendingSnapshot } from './pending-inspection';
+import { startVisiblePolling } from './visible-polling';
 import { assertNewCloseAllowed, CloseSession } from './close-session';
 import type { CloseState } from './close-session';
 import { SelectionReview } from './SelectionReview';
@@ -58,7 +59,7 @@ import {
 } from './review-selection';
 import type { SavedGroup, SelectionSets } from './review-selection';
 import { canPersistEntry, clampedPage, describeOperation, detailsFetchPath, entryActionState, isPersistablePath, isUndoShortcut, persistablePathOrNull, persistableViewPatch, unsupportedSelectionPanel, migrateNowCopySuffix, noteEditState, plural, GENERATED_FOLDERS_NOTE, showsGeneratedFoldersNote, toastDismissDelay } from './ui-rules';
-import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport } from './journal-export';
+import { exportButtonState, exportKeepNote, exportStatusLine, parseJournalExport, readLastExport, rememberLastExport } from './journal-export';
 import type { JournalExport } from './journal-export';
 import { answerFollowUp, categoryLabel, expiredNote, expiresLabel, NO_APPROVALS, OUTCOME_LINE_MS, outcomeLine, parseApprovalCounts, parseApprovalList, reasonExcerpt, sameCounts, shouldAutoOpen, waitingLabel } from './agent-approval';
 import type { AgentApproval, AnsweredOutcome, ApprovalCounts } from './agent-approval';
@@ -304,19 +305,22 @@ export default function App() {
   const reviewContent = useMemo(() => reviewContentKey(document), [document]);
   // Observe watcher/audit changes even while visible-row refresh is deferred during
   // editing. A later navigation must never reuse the superseded snapshot.
-  const folderReadScope = JSON.stringify([boot?.dataPath, boot?.volumes, reviewContent,
-    dataTick, refreshTick, appStatus.scan.error, audit.problem, appStatus.mirrorEvidenceStamp]);
+  const folderReadScope = useMemo(() => JSON.stringify([boot?.dataPath, boot?.volumes, reviewContent,
+    dataTick, refreshTick, appStatus.scan.error, audit.problem, appStatus.mirrorEvidenceStamp]),
+    [boot?.dataPath, boot?.volumes, reviewContent, dataTick, refreshTick, appStatus.scan.error, audit.problem, appStatus.mirrorEvidenceStamp]);
   // A source event or missed-watcher interval requires fresh immediate metadata,
   // while hashes and decision edits only need the derived listing recomputed.
-  const folderSourceScope = JSON.stringify([boot?.dataPath, boot?.volumes,
-    audit.status?.watcherChangeSequence, audit.status?.reconciliationRequired, audit.problem]);
+  const folderSourceScope = useMemo(() => JSON.stringify([boot?.dataPath, boot?.volumes,
+    audit.status?.watcherChangeSequence, audit.status?.reconciliationRequired, audit.problem]),
+    [boot?.dataPath, boot?.volumes, audit.status?.watcherChangeSequence, audit.status?.reconciliationRequired, audit.problem]);
+  const folderCacheContext = useMemo(() => ({ derived: folderReadScope, source: folderSourceScope }), [folderReadScope, folderSourceScope]);
   useLayoutEffect(() => {
     folderReads.configure({ derived: folderReadScope, source: folderSourceScope });
   }, [folderReads, folderReadScope, folderSourceScope]);
   const folderProgressScope = JSON.stringify([appStatus.scan.status, appStatus.scan.processed, appStatus.scan.files,
     appStatus.scan.bytes, appStatus.scan.pending, audit.status ? auditRefreshKey(audit.status) : null]);
   useLayoutEffect(() => { folderReads.expireValues(); }, [folderReads, folderProgressScope]);
-  const folderRefreshToken = JSON.stringify([folderReadScope, folderSourceScope, auditDataTick, appStatus.scan.status]);
+  const folderRefreshToken = useMemo(() => JSON.stringify([folderReadScope, folderSourceScope, auditDataTick, appStatus.scan.status]), [folderReadScope, folderSourceScope, auditDataTick, appStatus.scan.status]);
   const reviewActivity = useReviewActivity(Boolean(boot), receiveReviewActivity);
   useReviewSurface(columnStripRef, view && document ? { view, appliedRevision: document.revision, followAi, following: localFollowView.current, knownSearch, loading } : null);
 
@@ -454,7 +458,12 @@ export default function App() {
       await queue.current?.flush();
       const result = parseJournalExport(await invoke<unknown>('export_journal'));
       if (!mounted.current) return;
-      setLastExport({ exportedAt: result.exportedAt, revision: result.revision });
+      const receipt = { exportedAt: result.exportedAt, revision: result.revision };
+      setLastExport(receipt);
+      let remembered = false;
+      try { remembered = Boolean(boot?.dataPath && rememberLastExport(window.localStorage, boot.dataPath, receipt)); }
+      catch { /* Storage access can be blocked by the webview. */ }
+      if (!remembered) setMessage('Journal exported, but the last-export record could not be remembered for the next launch.', 'notice');
       setExportOutcome({ result });
     } catch (cause) {
       if (mounted.current) setExportOutcome({ failure: cause instanceof Error ? cause.message : String(cause) });
@@ -1076,7 +1085,7 @@ export default function App() {
   }
   async function refreshStatus(): Promise<void> {
     const result = parseAppStatus(await invoke<unknown>('get_status'));
-    if (mounted.current) setAppStatus(result);
+    if (mounted.current) setAppStatus(previous => JSON.stringify(previous) === JSON.stringify(result) ? previous : result);
   }
 
   useEffect(() => {
@@ -1089,6 +1098,8 @@ export default function App() {
     void invoke<unknown>('get_boot').then(parseBoot).then(result => {
       if (!active) return;
       setBoot(result);
+      try { setLastExport(readLastExport(window.localStorage, result.dataPath)); }
+      catch { setLastExport(null); }
       setDocument(result.document);
       documentRef.current = result.document;
       setGateway(result.gateway);
@@ -1114,17 +1125,19 @@ export default function App() {
       if (inFlight) return;
       inFlight = true;
       try {
-        const raw = await invoke<unknown>('get_boot');
-        const result = parseBoot(raw);
+        const raw = record(await invoke<unknown>('get_boot', { knownRevision: queue.current?.revision ?? null }));
         if (!active) return;
         failedReads = 0;
         const waiting = parseApprovalCounts(raw);
         setApprovalCounts(previous => sameCounts(previous, waiting) ? previous : waiting);
+        const nextGateway = parseGateway(raw.gateway);
+        setGateway(previous => JSON.stringify(previous) === JSON.stringify(nextGateway) ? previous : nextGateway);
+        if (raw.unchanged === true) return;
+        const result = parseBoot(raw);
         if (!result.problem) {
           observedSuggestions.current = { revision: result.document.revision, suggestions: result.document.suggestions };
           setObservedRevision(result.document.revision);
         }
-        setGateway(previous => JSON.stringify(previous) === JSON.stringify(result.gateway) ? previous : result.gateway);
         const writer = queue.current;
         if (!writer || result.problem || result.document.revision <= writer.revision) return;
         if (writer.state.error && !conflictReviewOpen.current) setExternalDocument(result.document);
@@ -1147,8 +1160,8 @@ export default function App() {
       } finally { inFlight = false; }
     }
     pollExternalNow.current = () => { void pollExternal(); };
-    const interval = setInterval(pollExternalNow.current, 1500);
-    return () => { active = false; pollExternalNow.current = () => {}; clearInterval(interval); };
+    const stopPolling = startVisiblePolling(pollExternalNow.current, 1500);
+    return () => { active = false; pollExternalNow.current = () => {}; stopPolling(); };
   }, [boot?.dataPath]);
   // The poll above carries the count and revision of waiting AI requests; the list is read only
   // when they change. A new request opens the dialog unless the owner is typing or in a dialog.
@@ -1236,8 +1249,8 @@ export default function App() {
     if (!boot) return;
     let active = true;
     const refresh = (): void => { void refreshStatus().catch(cause => { if (active) report(cause); }); };
-    const interval = setInterval(refresh, appStatus.scan.status === 'running' ? 1200 : 5000);
-    return () => { active = false; clearInterval(interval); };
+    const stopPolling = startVisiblePolling(refresh, appStatus.scan.status === 'running' ? 1200 : 5000);
+    return () => { active = false; stopPolling(); };
   }, [boot, appStatus.scan.status]);
 
   useEffect(() => {
@@ -1293,7 +1306,7 @@ export default function App() {
   }, [selectedPath, boot, dataTick, auditDataTick, refreshTick, appStatus.scan.status, appStatus.mirrorEvidenceStamp]);
 
   useEffect(() => {
-    if (!boot) return;
+    if (!('__TAURI_INTERNALS__' in window)) return;
     let disposed = false;
     const stops: (() => void)[] = [];
     const session = new CloseSession({
@@ -1323,13 +1336,17 @@ export default function App() {
       });
     };
     void getCurrentWindow().onCloseRequested(event => { event.preventDefault(); request(); })
-      .then(stop => { if (disposed) stop(); else stops.push(stop); }).catch(report);
+      .then(stop => {
+        if (disposed) { stop(); return; }
+        stops.push(stop);
+        return invoke('show_initialized_window');
+      }).catch(report);
     void listen('background-exit-requested', event => {
       const ticket = record(event.payload).ticket;
       if (typeof ticket === 'number' && Number.isSafeInteger(ticket) && ticket > 0) request(ticket);
     }).then(stop => { if (disposed) stop(); else stops.push(stop); }).catch(report);
     return () => { disposed = true; for (const stop of stops) stop(); if (closeSession.current === session) closeSession.current = null; };
-  }, [boot]);
+  }, []);
 
   async function classify(status: Status): Promise<void> {
     if (!selectedPath) return;
@@ -1970,7 +1987,7 @@ export default function App() {
         <div className="folder-strip-frame" data-column-filled={fillDepth !== null || undefined}><div className="folder-columns-strip" ref={columnStripRef} aria-label="Folder preview columns" onScroll={event => { if (fillDepth === null && !appRef.current?.hasAttribute('data-resize-active') && !isRestoredScroll(event.currentTarget, 'scrollLeft')) updateView({ previewScrollLeft: event.currentTarget.scrollLeft }); }}>
           <DirectoryColumn {...columnActions} previewPath={view.previewColumns[0]?.path} path={view.path} depth={0} page={view.page} scrollTop={view.scrollTop} width={view.browserColumnWidth} listing={listing} loading={loading} error={!loading && !listing ? 'This location could not be read. Its coverage gap is recorded; you can continue elsewhere.' : null} knownResults={knownResults} knownSearch={knownSearch} listRef={listRef} onBack={canUp ? () => backFolder() : undefined} onScroll={scrollTop => updateView({ scrollTop })} onPage={page => updateView({ page, scrollTop: 0 }, true)} onRefresh={() => { void refreshVisible().catch(report); }}/>
           {fillDepth === null && !view.previewColumns.length && <div className="preview-placeholder" aria-hidden="true"><ChevronRight size={27}/><h3>Look one layer deeper</h3><p>Click a folder to preview its contents in the next column.</p><p>Right-click for the folder actions and decision menu.</p></div>}
-          {view.previewColumns.slice(0, fillDepth ?? undefined).map((column, index) => <PreviewFolderColumn key={reviewPathKey(column.path)} {...columnActions} previewPath={view.previewColumns[index + 1]?.path} column={column} depth={index + 1} cache={folderReads} cacheContext={{ derived: folderReadScope, source: folderSourceScope }} refreshToken={folderRefreshToken} onChange={patch => changePreview(index + 1, patch)} onBack={() => backFolder(index + 1)} backPreservesBranch={index === 0 && canUp} onClose={() => closePreview(index + 1)}/>)}
+          {view.previewColumns.slice(0, fillDepth ?? undefined).map((column, index) => <PreviewFolderColumn key={reviewPathKey(column.path)} {...columnActions} previewPath={view.previewColumns[index + 1]?.path} column={column} depth={index + 1} cache={folderReads} cacheContext={folderCacheContext} refreshToken={folderRefreshToken} onChange={patch => changePreview(index + 1, patch)} onBack={() => backFolder(index + 1)} backPreservesBranch={index === 0 && canUp} onClose={() => closePreview(index + 1)}/>)}
         </div>
         <OverflowIndicators targetRef={columnStripRef} axis="horizontal" refreshKey={view.previewColumns}/>
         {fillDepth !== null && <button ref={restoreColumnsRef} className="review-restore-columns"
@@ -2005,7 +2022,7 @@ export default function App() {
         <p className="compact-safety">{effective.status === 'manual-pending'
           ? 'Manual copy is still pending. Confirm it after you finish copying.'
           : effective.status === 'manual-confirmed'
-            ? 'Your confirmation for this path. Review children separately. Checksums and restore testing supply separate evidence.'
+            ? 'Your assertion covers this path. Review children separately. Unmonitored contents or a monitoring gap can require a source recheck. Verify destination bytes and restore separately.'
             : 'Purple = pending copy. Green = your manual F: assertion, unverified.'}</p>
       </div>
       <div className="data-location"><Database size={14}/><span title={boot.dataPath}>migration_master_data.json<small>Native JSON · version {document.schemaVersion} · revision {document.revision}</small></span></div>
@@ -2073,7 +2090,17 @@ export default function App() {
       <EzAssistance currentPath={view.path} revision={Math.max(document.revision, observedRevision)}
         scanSignal={appStatus.scan.status + ':' + appStatus.mirrorEvidenceStamp} readOnly={readOnly}
         onEdit={editAssistance} control={ezControl} onWorking={setEzWorking} cache={folderReads}
-        cacheContext={{ derived: folderReadScope, source: folderSourceScope }}
+        cacheContext={folderCacheContext}
+        onCorrect={path => {
+          setShowEz(false);
+          const parent = parentPath(path);
+          navigate(parent ?? path, parent ? path : null);
+          setShowDecisionPicker(true);
+        }}
+        onOpenCopy={() => {
+          setShowEz(false);
+          requestAnimationFrame(() => window.dispatchEvent(new Event('migration-open-copy-queue')));
+        }}
         onOpenMirror={path => { setShowEz(false); setMirrorReviewPath(path); setShowMirror(true); }}/>
     </Modal>}
     {showMirror && <Modal title="Manual mirror comparison" onClose={() => { setShowMirror(false); setMirrorReviewPath(null); }}>
